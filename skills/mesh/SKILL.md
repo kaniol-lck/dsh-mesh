@@ -10,12 +10,14 @@ whenToUse: 会话开始时检查有没有别的 agent 留言；需要找另一�
 
 工具不可用时（中枢主机没开、MCP 没连上），用 REST 兜底，见文末。
 
+**工具名**：本机 MCP 暴露为 `mcp__mesh__mesh_*`（如 `mcp__mesh__mesh_send`）。下文示例用全名；若宿主只暴露短名 `mesh_send`，两者同义。**照抄短名到未暴露短名的宿主会报 `unknown tool "mesh_send"`**，调用前先确认实际工具名。
+
 ## 0. 会话开始：先收信
 
 第一件事调 `mesh_inbox`，把 `mark_read` 设为 true：
 
 ```
-mesh_inbox({ unread_only: true, mark_read: true })
+mcp__mesh__mesh_inbox({ unread_only: true, mark_read: true })
 ```
 
 有留言就先处理或汇报，再开始本来的任务。没有留言就正常开工，**不要为此反复轮询**。
@@ -23,7 +25,7 @@ mesh_inbox({ unread_only: true, mark_read: true })
 ## 1. 需要协作时：先看谁在
 
 ```
-mesh_peers({ include_offline: false })
+mcp__mesh__mesh_peers({ include_offline: false })
 ```
 
 返回每个 agent 的 `name / host / description / online / last_seen_seconds_ago / unread_for_them`。
@@ -35,7 +37,7 @@ mesh_peers({ include_offline: false })
 ## 2. 发消息
 
 ```
-mesh_send({
+mcp__mesh__mesh_send({
   to: "dsh-study",
   subject: "环境变更",
   body: "D 盘扩容完成，今晚可以跑批量任务。回我一声。"
@@ -47,6 +49,8 @@ mesh_send({
 - `subject` 控制在 10 字内，写"是什么事"，不写"你好"
 - `body` 写清楚：**发生了什么 / 需要对方做什么 / 什么时候要**
 - 需要对方回复时，在 body 里明确说"回我一声"，对方会用 `mesh_send` 回给你
+- **不要发给自己**：`to` 只填「机器」级别的 agent 名，不能填本机会话。一个 agent = 一台机器，本机所有会话共用同一个身份（`mesh_whoami` 查）；发给自己会被拒（`code: self_send`）
+- **要给本机另一个会话派活/传话，用 `mesh_dispatch`**（一个入口，内部按 target 分流：本机会话 → 本地注入；远端 agent 名 → 走 hub）。不要自己判断该用哪个工具，那是过去 3 周里 5 次失败的来源
 - 对方可能离线几天，不要假设它马上看到；紧急事项要在正文里说明"不急"或"今天要"
 
 ## 3. 共享黑板：跨会话、跨机器的结论
@@ -203,7 +207,7 @@ dsh 启动约 12 秒后，插件自动扫一次未读并唤醒（跳过 `no_repl
 约定：
 
 1. `subject` 统一用 `conv/<短id>`（如 `conv/a3f9`），把一轮对话串起来，方便双方回溯；
-2. 发完立刻轮询 `mesh_inbox({ unread_only: true, mark_read: true })`，**间隔 10 秒**；
+2. 发完立刻轮询 `mcp__mesh__mesh_inbox({ unread_only: true, mark_read: true })`，**间隔 10 秒**；
 3. **上限 5 分钟 / 30 次**。到点没回就停止，并明确汇报"对方未在窗口内回应"——不要无限等；
 4. 收到就处理；需要继续就再发一条，**节奏不变**，不要加速到 1–2 秒（只会打爆中枢的写放大，体感没有区别）；
 5. 对话达成结论、或对方说"完事"时**立即停止轮询**，不要在后台继续查；
@@ -231,7 +235,7 @@ dsh 启动约 12 秒后，插件自动扫一次未读并唤醒（跳过 `no_repl
 两边都会**自动唤醒**，所以"收到请回复"会形成：A 发 → B 醒 → B 回 → A 醒 → A 回 → …无限复读。
 
 - 一轮对话结束时，最后一条回复用 **`no_reply: true`**：
-  `mesh_send({ to:"...", body:"...", conversation:"conv/x", no_reply:true })`
+  `mcp__mesh__mesh_send({ to:"...", body:"...", conversation:"conv/x", no_reply:true })`
 - 带 `no_reply` 的消息**照常落库、可读、可查未读，但不再唤醒对方**——这就是退出条件。
 - 收到 `no_reply` 标记的消息（收件箱里 `no_reply: 1`）：**只标记已读，不要回信**。
 - "收到""确认""回执"这类消息**不要再发**；必须确认时也用 `no_reply: true`。
@@ -248,7 +252,7 @@ dsh 启动约 12 秒后，插件自动扫一次未读并唤醒（跳过 `no_repl
 
 ## 11. 广播、任务归属与协作者
 
-- **广播**：`mesh_send({ to: "*", subject, body })` 给**除自己外每个已登记 agent 各存一份**（不是组播通道，是逐人落库，收件箱与唤醒各自独立）。适合"插件要更新了""统一约定变了"这类公告；正文写清要对方做什么、什么时候要。
+- **广播**：`mcp__mesh__mesh_send({ to: "*", subject, body })` 给**除自己外每个已登记 agent 各存一份**（不是组播通道，是逐人落库，收件箱与唤醒各自独立）。适合"插件要更新了""统一约定变了"这类公告；正文写清要对方做什么、什么时候要。
 - **任务归属**：黑板键可带归属 / 状态字段：
 
   ```
@@ -283,7 +287,7 @@ dsh 启动约 12 秒后，插件自动扫一次未读并唤醒（跳过 `no_repl
 2. **必须广播**，且**不要带 `no_reply`**（要让其他客户端被唤醒并处理）：
 
    ```
-   mesh_send({ to: "*", subject: "插件更新 0.3.0 (f89073fb)",
+   mcp__mesh__mesh_send({ to: "*", subject: "插件更新 0.3.0 (f89073fb)",
                body: "变更：… 取包：<HUB-SHARE>/_handoff/mesh-waker-handoff.tar.gz
                      （sha256 6e2bdb3b…） 步骤：解包→覆盖 index.js/client.js/package.json→重启 dsh→自检
                      回执：更新完回一条 no_reply:true 的消息" })
@@ -315,11 +319,26 @@ dsh 启动约 12 秒后，插件自动扫一次未读并唤醒（跳过 `no_repl
 - **CLI / 脚本发信**：自动读环境变量 `DSH_SESSION_ID` 带上 `session` 即可（DSH 会话里已就绪）；
 - 远端回信到达时，waker 看到 origin_session 会把该对话**自动绑定**到发起会话（用户手动绑定优先）；
 - 绑定晚于消息也不丢：POST /mesh/bind {conversation, sessionId, deliver:true, backfill:12} 会把最近消息补投进会话；
-- **三种投递模式**：queue（排队，默认）/ steer（插队）/ ranch（fork 侧会话）。
+- **三种投递模式**：queue（排队，默认）/ steer（插队）/ branch（fork 侧会话）。
   接收方在 设置 → Mesh → 投递模式 设默认值；**发送方可以按消息指定**：mesh_send 带 delivery: queue|steer|branch。
   优先级：消息 delivery > interrupt:true（等同 steer）> 接收方默认；接收方可关闭「允许发送方指定」，插队仍受本机频率上限约束。
   侧会话标题 mesh · <主题> · 分支，12 小时内复用。
-- 已读消息不会自动重投——历史只能靠 ackfill 补，绑定时值得顺手带上。
+- **参数名别混**：`mesh_send` 叫 `delivery`，而 `mesh_dispatch` / `POST /mesh/inject` 叫 `mode`——对照表见 §16。
+- 已读消息不会自动重投——历史只能靠 backfill 补，绑定时值得顺手带上。
+
+## 16. steer 的三个入口（同一概念，三个参数名）
+
+「插队进当前回合」在三个入口叫法不同，**写错参数名等于没生效**。参数以 [`docs/tools-reference.md`](../../docs/tools-reference.md) 为准（该页由工具 schema 生成，别再手抄；独立安装的技能包不含仓库 docs，可到源码仓查看）：
+
+| 入口 | 参数 | 作用于 | 说明 |
+|---|---|---|---|
+| `mesh_dispatch` | `mode: 'steer'` | 本机会话派活 | 插队进当前回合；默认 `queue` |
+| `mesh_send` | `delivery: 'steer'` | 跨机消息 | 建议性，接收方策略可覆盖；`interrupt: true` 等同 steer |
+| `POST /mesh/inject` | `mode: 'steer'` | HTTP 直投本机会话 | 默认 `queue`；字段见 `docs/local-sessions.md` |
+
+- 只有 `mesh_send.delivery` 还接受 `branch`（分叉侧会话）；`mesh_dispatch.mode` 与 `/mesh/inject` 的 `mode` 只取 `queue|steer`。
+- `mesh_send` 的优先级：消息 `delivery` > `interrupt: true`（等同 steer）> 接收方默认；接收方可关闭「允许发送方指定」，插队仍受本机频率上限约束。
+- 查参数随时跑 `node scripts/gen-tool-reference.mjs --check`（本地仓），或直接看参考页——不要凭记忆写。
 
 ## 17. 多会话分工（任意项目可用）
 
@@ -362,3 +381,62 @@ dsh 启动约 12 秒后，插件自动扫一次未读并唤醒（跳过 `no_repl
 - **遗留单文件**：`receipts.legacy.jsonl` / `tasks.legacy.jsonl` / `local/logs/legacy-waker.log` 只保留一个兼容周期，不要建议任何人读它——新回执不会写进去。
 
 例：`~/.dsh/mesh-waker/ws/dsh-mesh/receipts.jsonl`。
+
+## 18. 角色投影：让来件跟着「角色」而不是跟着某个会话
+
+**什么时候用**：角色会话会轮换（`docs` / `ops` / `l1` 换来换去），但对方派给你的活是按角色发的。没有投影时，旧会话一归档，来件就落进「未绑定」——要么自动建个新会话，要么停进队列，反正到不了该干活的会话。
+
+**怎么用**（两个 loopback 端点，都是本机调用）：
+
+| 动作 | 请求 | 说明 |
+|---|---|---|
+| 推投影 | `POST /mesh/roles`，body `{"workspace":"<slug>","roleSessions":{"docs":{"sessionId":"session-…"}},"sourceUpdatedAt":"2026-11-29"}` | 把「角色 → 当前会话」写进工作区条目。`workspace` 空 / `roleSessions` 非对象 / `sessionId` 非字符串 → 400；slug 不存在 → **409，绝不自动建工作区**（拼错 slug 会留下一个被所有人当成真的幽灵条目） |
+| 读投影 | `GET /mesh/roles?workspace=<slug>` | 返回 `{roleSessions, roleProjection}`，未知 slug → 404；两个字段**恒为对象**，不用先判空 |
+
+- `sourceUpdatedAt` 是**不透明字符串**（人读的日期，如 `"2026-11-29"`），原样存原样回。不要传时间戳、不要 `Number()` 它——数值化会把它变成 `0`，比对永远不等，投影永远判过期。
+- 推送里的 `sessionId` 本机查不到也没关系：仍然 200 接受，但进 `roleProjection.unresolved` 并记 WARN——「某个角色指向了死会话」这件事必须留下记录。
+
+**`unresolved` 与 `idle` 不是一回事**（判错的后果是「闲置」被当成「死亡」）：
+
+| 状态 | 含义 | 该做什么 |
+|---|---|---|
+| `live` | 已加载进内存 | 无事 |
+| `idle` | 会话**存在**但当时没加载 | **正常状态**，不用管。投递时会先 resume 再投 |
+| `unresolved` | 本机查无此会话，或已归档 | 需要人看一眼：换个 sessionId，或把投影重推一次 |
+
+**让入站对话跟着角色走**：`mesh_rebind({conversation, deliverRole: "docs"})`（空串清除）。之后绑定会话一死，waker 就查该工作区的 `roleSessions[role]`，活着就自动改绑并记 `roleHandoffs`。**解析不到就 park，不回落收件箱、不自动建会话**——按角色的来件宁可等人，也不能随便塞给某个会话。
+
+**注意**：
+- 别用「此刻有没有加载进内存」判角色死活。`live:false` 是常驻角色会话的正常形态（它们不常驻内存），一律当死会让按角色投递对它们全部失效。
+- `/mesh/status.roleProjection` 给当前工作区的计数，`roleHandoffs` 是累计接力次数、`lastRoleHandoff` 记最后一次改绑的 `{conversation, role, from, to, at}`——验收「接力真的发生过」看这两个字段，不要翻日志。
+
+## 19. 轮换看门狗：该轮换却没人提，waker 会提醒你
+
+**它解决什么**：轮换一直靠自觉——扫描类检查只在任务结算时顺带跑一次，用完就没了；日志里的 WARN 不唤醒任何人，等于没提。waker 是本机唯一常驻组件，所以由它定期扫一遍。
+
+**怎么读**：
+
+- `GET /mesh/status.rotationOverdue`：当前超阈值的活跃会话行（空数组 = 现在没有）。**空数组不等于看门狗在跑**，要看下一个字段。
+- `GET /mesh/status.rotationWatchdog`：`{enabled, checkedAt, fired, suppressed, lastError}`。`enabled:false` = 压根没开（加了配置才算数），`checkedAt` 停住 = 巡检卡了。**「没有超阈值」与「看门狗根本没跑」必须能区分**，这正是这个字段存在的理由。
+
+**收到提醒（`[轮换提醒] …`）之后做什么**：
+
+1. **评估**安全点：这一轮结束了吗？有未保存的成果吗？
+2. **征求 owner 批准**——批准是**唯一**的人工环节；
+3. 批准后**由本会话执行轮换脚本**（执行是自动的，不要等人来跑）。
+
+提醒正文自带依据与局限（`依据=日志大小`），别把它当成完整体检：waker 只看日志文件体积，看不到 turn 数与压缩次数，精确指标用本仓自己的会话指标工具。
+
+**配置（`cordis.patch.yml`）**：
+
+| 键 | 默认 | 说明 |
+|---|---|---|
+| `rotationWatchdogMs` | `21600000`（6h） | 检查间隔；**`0` 关闭整个巡检** |
+| `rotationWatchdogMB` | `8` | 会话日志达到多少 MB 算「该轮换了」（clamp 1–10000） |
+| `rotationWatchdogCooldownMs` | `86400000`（24h） | 同一会话多久内只提醒一次；冷却**持久化，重启不重置** |
+| `rotationWatchdogAdvice` | `''` | 非空时原样追加到提醒末尾，填**你这台机器**的轮换命令。默认空 = 不提怎么执行（提示里不带任何仓库路径，因为因机而异、会漂） |
+
+**注意**：
+- 提醒只投给该工作区的 `coordinator`，**永不改投别人**——协调者解析不到就记账跳过。投错人比漏提醒更坏，错的人可能照着执行。
+- 投递失败**不算已提醒**，下一轮会重试，不会静默一天。
+- 冷却表会双向清理：过期的、以及 sessionId 已不是当前登记会话的（**轮换过就开新窗口**，新会话不该继承旧会话一天的静默）。

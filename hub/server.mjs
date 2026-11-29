@@ -1,3 +1,4 @@
+#!/usr/bin/env node
 /**
  * dsh-mesh — LAN agent mesh hub.
  *
@@ -38,7 +39,7 @@ import { TOKENS } from './console/tokens.mjs'
 // Hub version. Advisory: it drives drift hints in /api/peers and /api/status, never
 // authorization. Keep this literal here — scripts/check-version-sync.mjs reads it
 // with a regex against this file.
-const HUB_VERSION = '0.8.1'
+const HUB_VERSION = '0.8.2'
 
 const {
   MIN_WAKER, VIEW_TOKEN, CONSOLE_ALLOW,
@@ -318,6 +319,8 @@ function purgeExpired() {
 
 // ---------------------------------------------------------------- wake
 const wakeRecent = new Map()
+// T-486: wake pushes that never landed. Total + last, surfaced on /api/status.
+const wakePushFailures = { total: 0, last: null }
 
 /** Validate a self-registered wake endpoint: absolute http(s) URL, bounded length. */
 function wakeUrlOf(value) {
@@ -423,6 +426,9 @@ function wakeAgent(agentName, conversation, meta = {}) {
   const agentSecret = row.wake_secret || ensureWakeSecret(agentName)
   const secret = agentSecret || WAKE_SECRET
   const signature = createHmac('sha256', secret).update(body).digest('hex')
+  // T-486: a failed push used to be swallowed (`.catch(() => {})`). The receiver falls back
+  // to polling, so the message is not lost - but nobody could see that the wake never landed.
+  // Count it and log it; `/api/status` reports the counter so a stuck receiver is visible.
   fetch(row.wake_url, {
     method: 'POST',
     headers: {
@@ -433,7 +439,19 @@ function wakeAgent(agentName, conversation, meta = {}) {
     },
     body,
     signal: AbortSignal.timeout(WAKE_TIMEOUT_MS),
-  }).catch(() => {})
+  })
+    .then((response) => {
+      if (!response.ok) {
+        wakePushFailures.total += 1
+        wakePushFailures.last = { agent: agentName, status: response.status, at: ts }
+        console.warn(`[hub] wake push to ${agentName} failed: HTTP ${response.status}`)
+      }
+    })
+    .catch((error) => {
+      wakePushFailures.total += 1
+      wakePushFailures.last = { agent: agentName, error: String(error?.message ?? error).slice(0, 120), at: ts }
+      console.warn(`[hub] wake push to ${agentName} failed: ${error?.message ?? error}`)
+    })
 }
 
 /**
@@ -922,7 +940,19 @@ function buildServer(agentName, agentHost, publicUrl) {
           note: extras.note ?? 'broadcast to every other registered agent',
         }
       }
-      if (to === agentName) throw new Error('refusing to send a message to yourself')
+      if (to === agentName) {
+        // T-487: the bare "refusing to send to yourself" left the caller with nowhere to go,
+        // and this fired five times over three weeks. Name the actual mistake: a mesh agent is
+        // a *machine*, and every session on that machine shares one identity — so "tell the
+        // session on my own box" is not a hub operation. Give the local route instead.
+        throw new BadRequest(
+          `"${to}" is this machine's own agent id, and every session here shares it — a hub message cannot target a local session. ` +
+            'To hand work to another session on this machine use the local dispatch path ' +
+            '(`mesh_dispatch` with a session id, or scripts/mesh-dispatch.mjs --session <id>); ' +
+            'mesh_send is only for a different agent (another machine).',
+          { code: 'self_send', to, hint: 'local_dispatch', agent: agentName },
+        )
+      }
       const target = db.prepare('SELECT name FROM agents WHERE name = ?').get(to)
       const id = randomUUID()
       db.prepare('INSERT INTO messages (id, sender, recipient, subject, body, created_at, reply_to, conversation, no_reply, pinned, interrupt, origin_session, delivery_mode) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)')
@@ -2399,6 +2429,9 @@ async function handleRest(req, res, url) {
         hub: { version: HUB_VERSION, min_waker: MIN_WAKER },
         plugin_versions: pluginVersions,
         outdated: outdatedAgents,
+        // T-486: a non-zero total means a receiver was not actually woken; it falls back
+        // to polling, so this is a visibility signal, not data loss.
+        wake_push_failures: wakePushFailures,
       })
     }
 

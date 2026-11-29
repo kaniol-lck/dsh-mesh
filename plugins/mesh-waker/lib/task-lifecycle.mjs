@@ -6,6 +6,7 @@ import { dirname, join } from 'node:path'
 
 import { messageText } from './text.mjs'
 import { buildReceipt, classifyTurnEnd } from './receipt.mjs'
+import { CLAIM_OK, CLAIM_STALL, CLAIM_WARN, claimState } from './digest-claim.mjs'
 import { normalizeThread } from './session.mjs'
 
 
@@ -25,6 +26,7 @@ export class TaskIdCollisionError extends Error {
  *
  * deps:
  *   pendingTasks        Map：在飞任务（taskId → task）
+ *   taskRows            Map：任务库内存索引（claimSweep 直接遍历）
  *   receiptTimers       Set：看门狗 / dormant 定时器（unref 后也登记，便于统一清理）
  *   liveness            Map：会话活跃账本（openTurn 等）
  *   assistantText       Map：最近一条 assistant 正文（结算摘要）
@@ -112,6 +114,122 @@ export function createTaskLifecycle(deps) {
     return timer
   }
 
+  /**
+   * Digest claim watchdog (T-mwgtchp6). A declaredOnly task is announced by a digest and is
+   * only closed by mesh_complete, so "announced but never declared" is invisible without
+   * this: at `digestClaimWarnMs` log WARN and send the dispatcher an advisory receipt
+   * (status unclaimed) without settling; at twice the window mark the row stalled and keep
+   * it. Nothing here ever settles a task on the worker's behalf.
+   */
+  let claimSweepTimer = null
+
+  /**
+   * `stalled` used to be a one-way door (L2-20261124-03): the sweep wrote it and nothing ever
+   * wrote it back, so a task the worker had already picked up stayed "stuck" forever — and
+   * because `stalled` is treated as terminal by the cancel paths, it could never be closed by
+   * anyone. 5 of the 7 stalled rows on this machine had `startedAt` or `ackedAt`, i.e. the
+   * worker had in fact claimed them.
+   *
+   * The criteria are tiered because "claimed" has two different shapes (T-mwurolzr):
+   *
+   *   1. `startedAt > stalledAt` — the worker began *after* the alarm: a late claim, resume.
+   *   2. `ackedAt > 0` (and no start after the stall) — the row was *already signed for* when the
+   *      sweep called it "nobody claimed it" (T-mwumb28l: acked 12:37, stalled 12:36+59m). That
+   *      is "claimed but not delivered", not "unseen"; resume it too, with its own reason.
+   *   3. neither — genuinely announced-and-never-touched, stays stalled.
+   *
+   * `stalledAt` is kept on purpose — `claimState()` treats it as "already escalated", which is
+   * exactly why a resumed row is not immediately stalled again on the next sweep.
+   */
+  function resumeClaimedStalls(now) {
+    const resumed = []
+    for (const [taskId, row] of deps.taskRows) {
+      if (row.status !== 'stalled') continue
+      // Settled rows are history: the two historical cases (T4F-20261101-11 / T-278) must stay
+      // untouched, and a real not-started settlement also carries settledAt.
+      if (row.settledAt) continue
+      const stalledAt = Number(row.stalledAt) || 0
+      const startedAt = Number(row.startedAt) || 0
+      const ackedAt = Number(row.ackedAt) || 0
+      let reason = null
+      if (startedAt > 0 && startedAt > stalledAt) reason = 'started-after-stall'
+      else if (ackedAt > 0) reason = 'acked-not-delivered'
+      if (!reason) continue
+      deps.taskRegistry.updateTaskRow(taskId, { status: 'pending', resumedAt: now, resumedReason: reason })
+      deps.fileLog(
+        `digest task resumed task=${taskId} session=${row.targetSessionId} reason=${reason} stalledAt=${row.stalledAt ?? '-'} startedAt=${startedAt || '-'} ackedAt=${ackedAt || '-'}`,
+      )
+      resumed.push(taskId)
+    }
+    return resumed
+  }
+
+  function claimSweep() {
+    const windowMs = Number(deps.config.digestClaimWarnMs)
+    if (!Number.isFinite(windowMs) || windowMs <= 0) return
+    const now = Date.now()
+    // Resume first: a row that was claimed must leave `stalled` before this pass decides what
+    // to warn about, otherwise the same sweep would keep reporting it as stuck.
+    resumeClaimedStalls(now)
+    for (const [taskId, row] of deps.taskRows) {
+      // Only `pending` needs watching: `claimState` already returns CLAIM_OK once the row shows
+      // `startedAt`, so a started digest row adds nothing here. A stalled row that was in fact
+      // claimed is handled above by resumeClaimedStalls().
+      if (row.status !== 'pending' || !row.declaredOnly) continue
+      const task = deps.pendingTasks.get(taskId) ?? null
+      const claimStatus = claimState(row, {
+        now,
+        windowMs,
+        warnedAt: row.claimWarnedAt ?? 0,
+        stalledAt: row.stalledAt ?? 0,
+      })
+      if (claimStatus === CLAIM_OK) continue
+      const waited = now - Number(row.notifiedAt)
+      if (claimStatus === CLAIM_WARN) {
+        deps.fileLog(
+          `WARN digest task unclaimed task=${taskId} session=${row.targetSessionId} waited=${waited}ms started=${row.startedAt ? 'yes' : 'no'} acked=${row.ackedAt ? 'yes' : 'no'}`
+        )
+        deps.taskRegistry.updateTaskRow(taskId, { claimWarnedAt: now })
+        try {
+          deps.sendUnclaimedNotice?.(taskId, task ?? { sessionId: row.targetSessionId }, {
+            waitedMs: waited,
+            started: Boolean(row.startedAt),
+          })
+        } catch (error) {
+          deps.fileLog(`digest claim advisory failed task=${taskId}: ${error?.message ?? error}`)
+        }
+      } else {
+        // Twice the window and still nothing. Two very different situations share this point
+        // (T-mwurolzr): a row the worker never touched, and one it signed for and then did not
+        // deliver (T-mwumb28l: acked 12:37, stalled 13:36). Only the first is "unclaimed"; the
+        // second must not be recorded as if nobody had seen it.
+        const ackedAt = Number(row.ackedAt) || 0
+        if (ackedAt > 0) {
+          if (Number(row.unfulfilledAt) > 0) continue
+          deps.taskRegistry.updateTaskRow(taskId, { unfulfilledAt: now, stalledReason: 'acked-not-settled' })
+          deps.fileLog(
+            `WARN digest task unfulfilled task=${taskId} session=${row.targetSessionId} waited=${waited}ms reason=acked-not-settled ackedAt=${ackedAt} — signed for but never declared; not a stall`,
+          )
+          continue
+        }
+        // Genuinely announced and never touched: mark it stalled so triage can see it.
+        // death-allowed: not a restart verdict — claimState() read the row's own markers
+        deps.taskRegistry.updateTaskRow(taskId, { status: 'stalled', stalledAt: now, stalledReason: 'unclaimed' })
+        deps.fileLog(`WARN digest task stalled task=${taskId} session=${row.targetSessionId} waited=${waited}ms reason=unclaimed`)
+      }
+    }
+  }
+
+  function armClaimWatchdog() {
+    if (claimSweepTimer) return claimSweepTimer
+    const interval = Number(deps.config.claimSweepMs)
+    if (!Number.isFinite(interval) || interval <= 0) return null
+    claimSweepTimer = setInterval(claimSweep, interval)
+    claimSweepTimer.unref?.()
+    deps.receiptTimers.add(claimSweepTimer)
+    return claimSweepTimer
+  }
+
   function settleTask(taskId, task, details) {
     if (!task || task.settled) return null
     // A not-started receipt is advisory: the task may still run later, so keep it in
@@ -162,6 +280,10 @@ export function createTaskLifecycle(deps) {
       source: details.source ?? task.source ?? 'observed',
       routedTo: task.routedTo ?? null,
       noticeSummary: task.noticeSummary === true,
+      // T-487: the declared answer rides in the receipt; summary stays the ≤300-char signal.
+      answer: details.answer ?? null,
+      answerChars: details.answerChars ?? 0,
+      answerTruncated: details.answerTruncated === true,
       git: settleGit,
       artifacts: settleArtifacts,
       warnings: [...(Array.isArray(details.warnings) ? details.warnings : []), ...settleWarnings],
@@ -174,9 +296,16 @@ export function createTaskLifecycle(deps) {
     deps.taskRegistry.updateTaskRow(taskId, {
       status: receipt.status === 'not-started' ? 'stalled' : 'settled',
       settledAt: receipt.endedAt,
+      // The receipt's own status (completed/error/lost/…), kept separate from the registry
+      // status so a receipt digest can name it (T-467).
+      receiptStatus: receipt.status,
       durationMs: Math.max(0, receipt.endedAt - registryStartedAt),
       receiptRef: deps.config.receiptFile,
       receiptSummary: Array.from(receipt.summary ?? '').slice(0, 500).join(''),
+      // T-487: the answer is served from the task API too, so "read the full reply" needs
+      // no filesystem access on the dispatcher side.
+      receiptAnswer: receipt.answer ?? null,
+      receiptAnswerChars: receipt.answer ? receipt.answerChars : 0,
     })
     const receiptMirror = { taskId: receipt.taskId, status: receipt.status, at: receipt.endedAt, deliveredTo: null }
     deps.setLastReceipt(receiptMirror)
@@ -198,7 +327,7 @@ export function createTaskLifecycle(deps) {
     return receipt
   }
 
-  function registerPendingTask(target, meta, mode = 'queue', text = '') {
+  function registerPendingTask(target, meta, mode = 'queue', text = '', options = {}) {
     const taskId = String(meta?.taskId ?? '').trim()
     // A namespaced cross-workspace id may carry one `<slug>/` prefix (T-301). `.`/`..`
     // segments are rejected so an id can never double as a path.
@@ -255,7 +384,12 @@ export function createTaskLifecycle(deps) {
     // Receipts go back to whoever dispatched the task; receiptTo is only the fallback.
     const requester = deps.receiptFlow.resolveRequester(meta?.requester, target)
     // LCA routing (T-282): same workspace -> ws/<slug>/, cross-workspace -> local/.
-    const route = deps.routeForCwds(target.cwd ?? deps.sessionCwdOf(target.id), requester.sessionId ? deps.sessionCwdOf(requester.sessionId) : null)
+    // T-mws1zens: a caller that already resolved the target's directory (createIfMissing just
+    // made it) passes it as `options.targetCwd`. Without that, `sessionCwdOf()` reads the host
+    // index, which does not know a session created moments ago, and the first task of a new
+    // session silently landed in local/ (scopeUncertain) while the response said nothing.
+    const targetCwd = options.targetCwd ?? target.cwd ?? deps.sessionCwdOf(target.id)
+    const route = deps.routeForCwds(targetCwd, requester.sessionId ? deps.sessionCwdOf(requester.sessionId) : null)
     // Same-layer uniqueness (T-301): findRecord only sees this workspace + local, so a
     // duplicate id in the same file is ambiguous and silently resolves to the last row.
     // A retry/re-dispatch to the SAME target keeps working; a different target is rejected.
@@ -327,8 +461,13 @@ export function createTaskLifecycle(deps) {
       routedTo: meta?.routedTo ? String(meta.routedTo).slice(0, 120) : null,
       settled: false,
       stallTimer: null,
+      // Digest mode (T-459): the task is announced but never injected, so only an explicit
+      // mesh_complete may settle it. Observed turn/end settlement is skipped entirely.
+      declaredOnly: meta?.declaredOnly === true,
       // T-416: settlement compares the branch the worker ended on and stats declared files.
-      cwd: target.cwd ?? deps.sessionCwdOf(target.id) ?? null,
+      // T-mws1zens: the dispatch-resolved cwd wins, so a session created moments ago still has
+      // one (the host index has not indexed it yet).
+      cwd: targetCwd ?? null,
       expectBranch: meta?.expectBranch ? String(meta.expectBranch).slice(0, 200) : null,
       artifacts: Array.isArray(meta?.artifacts)
         ? meta.artifacts
@@ -360,12 +499,23 @@ export function createTaskLifecycle(deps) {
       // Persist the actual mode so a restart can still notify the dispatcher (T-273).
       receiptMode,
       noticeSummary: task.noticeSummary === true,
+      declaredOnly: task.declaredOnly === true,
+      mode: task.mode,
       cwd: task.cwd ?? null,
       expectBranch: task.expectBranch ?? null,
       artifacts: task.artifacts ?? [],
     })
-    const timer = armStallTimer(taskId, task)
-    task.stallTimer = timer
+    if (task.declaredOnly) {
+      // No prompt was injected, so the not-started watchdog would be a false alarm. The
+      // risk here is the opposite one: the digest was announced, the worker runs, and a
+      // forgotten mesh_complete leaves the task pending forever with no receipt and no
+      // alarm (T-mwgtchp6). Track it with the claim watchdog instead.
+      task.stallTimer = null
+      armClaimWatchdog()
+    } else {
+      const timer = armStallTimer(taskId, task)
+      task.stallTimer = timer
+    }
     deps.fileLog(
       `task ${taskId} pending on ${target.id} baselineTurn=${task.baselineTurn ?? 'unknown'} duringTurn=${injectedDuringTurn} mode=${task.mode} receipt=${receiptMode} requester=${task.requester ?? '-'}${batchId ? ` batch=${batchId}` : ''}`,
     )
@@ -464,13 +614,18 @@ export function createTaskLifecycle(deps) {
           const resumed = task.dormant === true
           const withinWindow =
             Number.isFinite(task.injectedAt) && now - task.injectedAt <= deps.config.startedClaimWindowMs
-          const ownsTurn = resumed
-            ? turn !== null &&
-              (task.baselineTurn === null ||
-                (task.mode === 'steer' ? turn >= task.baselineTurn : turn > task.baselineTurn))
-            : task.baselineTurn !== null
-              ? turn !== null && (task.mode === 'steer' ? turn >= task.baselineTurn : turn > task.baselineTurn)
-              : turn !== null && withinWindow
+          // A digest task was never injected as a prompt, so there is no baseline turn to
+          // own: any turn observed after the announcement is evidence the worker started
+          // (T-mwgtchp6). It still never settles the task.
+          const ownsTurn = task.declaredOnly
+            ? turn !== null
+            : resumed
+              ? turn !== null &&
+                (task.baselineTurn === null ||
+                  (task.mode === 'steer' ? turn >= task.baselineTurn : turn > task.baselineTurn))
+              : task.baselineTurn !== null
+                ? turn !== null && (task.mode === 'steer' ? turn >= task.baselineTurn : turn > task.baselineTurn)
+                : turn !== null && withinWindow
           if (!ownsTurn) continue
           if (resumed) {
             task.dormant = false
@@ -482,7 +637,7 @@ export function createTaskLifecycle(deps) {
             }
             deps.fileLog(`task ${taskId} resumed at turn=${turn} (not-started was advisory)`)
           }
-          if (task.baselineTurn === null) {
+          if (task.baselineTurn === null && !task.declaredOnly) {
             // A queued task owns strictly later turns; the claim turn itself is the start.
             task.baselineTurn = turn - 1
             deps.fileLog(
@@ -490,11 +645,15 @@ export function createTaskLifecycle(deps) {
             )
           }
           task.startedAt = now
+          // A digest task is also `started` once the worker opens a turn for it: `startedAt`
+          // alone left the status field saying `pending`, so "was this picked up at all?" could
+          // only be answered by inspecting a field (L2-20261124-03). Settlement stays
+          // declared-only (T-459) — the status describes reality, it grants no licence to settle.
           deps.taskRegistry.updateTaskRow(taskId, { status: 'started', startedAt: now })
           deps.fileLog(`task ${taskId} started turn=${turn} baselineTurn=${task.baselineTurn}`)
         }
         for (const task of deps.pendingTasks.values()) {
-          if (task.sessionId !== sessionId || task.settled) continue
+          if (task.sessionId !== sessionId || task.settled || task.declaredOnly) continue
           if (task.baselineTurn === null || (turn !== null && turn > task.baselineTurn)) clearPending(task)
         }
         if (turn !== null) {
@@ -527,6 +686,8 @@ export function createTaskLifecycle(deps) {
         ledger.ownedTaskIds = null
         for (const [taskId, task] of [...deps.pendingTasks]) {
           if (task.sessionId !== sessionId || task.settled) continue
+          // Digest tasks only settle when the worker declares completion (T-459).
+          if (task.declaredOnly) continue
           if (ownedIds && !ownedIds.has(taskId)) continue
           if (task.baselineTurn !== null && turn !== null) {
             // queue: the task only started in a strictly later turn; steer was inserted into
@@ -597,5 +758,18 @@ export function createTaskLifecycle(deps) {
     return delivered
   }
 
-  return { clearPending, settleTask, registerPendingTask, cancelPendingTask, handleSessionEvent, deferForLock, flushWaitingTasks }
+  return {
+    clearPending,
+    settleTask,
+    registerPendingTask,
+    cancelPendingTask,
+    handleSessionEvent,
+    deferForLock,
+    flushWaitingTasks,
+    // Starts the digest-claim sweep; called once at boot so rows loaded from a previous
+    // process are watched too (T-mwgtchp6). claimSweep is exported so the policy can be
+    // exercised without waiting a real 30-minute window.
+    armClaimWatchdog,
+    claimSweep,
+  }
 }

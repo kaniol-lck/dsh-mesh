@@ -151,6 +151,10 @@ export function createTaskRegistry(deps) {
       routedTo: extra.routedTo ?? null,
       // Per-dispatch summary opt-in (T-404); persists so the batch can honour it after settle.
       ...(extra.noticeSummary === true ? { noticeSummary: true } : {}),
+      // Delivery mode (T-460): only queue tasks are eligible for a digest.
+      ...(extra.mode ? { mode: String(extra.mode) } : {}),
+      // Digest mode (T-459): the row is announced, never injected.
+      ...(extra.declaredOnly === true ? { declaredOnly: true } : {}),
       // Git/artifact context (T-416): persisted so a later reader can audit branch and files.
       ...(extra.cwd ? { cwd: String(extra.cwd) } : {}),
       ...(extra.expectBranch ? { expectBranch: String(extra.expectBranch) } : {}),
@@ -191,6 +195,8 @@ export function createTaskRegistry(deps) {
       ...(row.scopeUncertain === true ? { scopeUncertain: true } : {}),
       ...(row.workspace ? { workspace: row.workspace } : {}),
       routedTo: row.routedTo ?? null,
+      // Delivery mode (T-460 / T-mwnpxik9): steer vs queue, so an audit never guesses.
+      mode: row.mode ?? null,
       requester: row.requester ?? null,
       targetSessionId: row.targetSessionId ?? null,
       targetTitle: row.targetTitle ?? null,
@@ -204,10 +210,43 @@ export function createTaskRegistry(deps) {
       durationMs: row.durationMs ?? null,
       receiptRef: row.receiptRef ?? null,
       receiptSummary: row.receiptSummary ?? null,
+      // T-487: a consultation answer that cannot fit in a 300-char summary.
+      receiptAnswer: row.receiptAnswer ?? null,
+      receiptAnswerChars: row.receiptAnswerChars ?? 0,
       refs: Array.isArray(row.refs) ? row.refs : [],
       reusedId: row.reusedId === true,
       textRef: row.textRef ?? null,
       hasTextFile: Boolean(row.textRef || row.textPath),
+      // Digest + ack fields (T-459): orthogonal to status; acked is a board marker only.
+      notifiedAt: row.notifiedAt ?? null,
+      notifyCount: Number(row.notifyCount) || 0,
+      ackedAt: row.ackedAt ?? null,
+      ackBy: row.ackBy ?? null,
+      ...(row.declaredOnly === true ? { declaredOnly: true } : {}),
+      // Receipt digest (T-467): which requester the merged notice goes to, and when it was sent.
+      receiptStatus: row.receiptStatus ?? null,
+      // T-484: a lost row that got a late declaration keeps both timestamps.
+      recoveredAt: row.recoveredAt ?? null,
+      lostAt: row.lostAt ?? null,
+      // T-mwxjfvwn: restart reconciliation no longer judges a task dead just because the new
+      // process has no memory of it. These fields say what it decided and why, so "why is this
+      // row still pending after a restart" is answerable from the API alone.
+      deferredAt: row.deferredAt ?? null,
+      deferredReason: row.deferredReason ?? null,
+      resurrectedAt: row.resurrectedAt ?? null,
+      resurrectedReason: row.resurrectedReason ?? null,
+      // T-485: the claim watchdog state, so "why is nobody warning me" is answerable.
+      claimWarnedAt: row.claimWarnedAt ?? null,
+      claimDismissedAt: row.claimDismissedAt ?? null,
+      claimDismissedBy: row.claimDismissedBy ?? null,
+      receiptDigestSessionId: row.receiptDigestSessionId ?? null,
+      receiptNotifiedAt: row.receiptNotifiedAt ?? null,
+      // 首次投递与最近一次分开记：只留 receiptNotifiedAt 时，重投会覆盖审计线索，
+      // 而冻结时间戳又让「重复提醒」与「延迟的首次提醒」无法区分（2026-11-23 dogfood，T-MWT7FKP7）。
+      firstReceiptNotifiedAt: row.firstReceiptNotifiedAt ?? null,
+      receiptNotifyCount: Number(row.receiptNotifyCount) || 0,
+      receiptAckedAt: row.receiptAckedAt ?? null,
+      receiptAckBy: row.receiptAckBy ?? null,
     }
     if (!withText) return base
     return { ...base, text: resolveTaskText(row, deps.taskTextsDir) }

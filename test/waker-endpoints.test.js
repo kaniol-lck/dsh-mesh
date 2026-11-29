@@ -150,8 +150,14 @@ async function startHarness({ seedSessions = [], conversations = null, config = 
   fs.mkdirSync(sessionsRoot, { recursive: true })
   fs.mkdirSync(tokenDir, { recursive: true })
   fs.mkdirSync(home, { recursive: true })
+  fs.mkdirSync(path.join(tmp, 'inbox'), { recursive: true })
 
-  const seeded = seedSessions.map((seed) => ({ ...seedSession(sessionsRoot, seed), cwd: seed.cwd ?? null }))
+  const seeded = seedSessions.map((seed) => {
+    // A session's cwd normally exists — a dispatch into it must pass the new "cwd gone"
+    // guard (T-mws1zens). Fixtures that need a deleted worktree pass cwdMissing: true.
+    if (seed.cwd && seed.cwdMissing !== true && path.isAbsolute(seed.cwd)) fs.mkdirSync(seed.cwd, { recursive: true })
+    return { ...seedSession(sessionsRoot, seed), cwd: seed.cwd ?? null }
+  })
   const sessionIndex = {}
   // Seed cwd when the case needs workspace-scoped behaviour (e.g. requester inference).
   for (const seed of seeded) sessionIndex[seed.id] = { mtime: seed.mtime, title: seed.title, cwd: seed.cwd }
@@ -320,6 +326,7 @@ async function startHarness({ seedSessions = [], conversations = null, config = 
     catchUpDelayMs: 600000,
     historySyncIntervalMs: 3600000,
     registerIntervalMs: 3600000,
+    allowTitleAddressing: true,
     ...config,
   }
   for (const key of Object.keys(merged)) {
@@ -436,6 +443,7 @@ async function startHarness({ seedSessions = [], conversations = null, config = 
  * Minimal hub for bootstrap + pull: /api/bootstrap, /api/enroll, /api/inbox, /api/read,
  * /api/conversations, /api/peers. Messages stay unread until /api/read, like the real hub.
  */
+
 async function startFakeHub({ token = 'tok-' + 'selftest', messages = [], sendDelayMs = 0, sendStatus = 201, onSend = null, failTaskStatus = 0 } = {}) {
   const requests = []
   const readIds = []
@@ -1027,7 +1035,9 @@ async function main() {
 
   // 15. task receipts: a completed turn settles once with a code-point-safe summary.
   await runCase('receipt: completed turn writes one truncated receipt', async (boot) => {
-    const h = await boot({ seedSessions: [{ id: 'session-receipt', title: 'receipt target' }], config: { receiptSummaryChars: 20 } })
+    // T-483: receipt notifications are now the default; this case pins the quiet file-only
+    // behaviour explicitly via receiptMode:'file'.
+    const h = await boot({ seedSessions: [{ id: 'session-receipt', title: 'receipt target' }], config: { receiptSummaryChars: 20, receiptMode: 'file' } })
     const injected = await request(h.base, '/mesh/inject', {
       method: 'POST',
       body: { title: 'receipt target', text: 'do the thing', meta: { taskId: 'T-completed' } },
@@ -1373,6 +1383,31 @@ async function main() {
     report('title resolution still refuses two live namesakes, with the archived hint', ok, `status=${res.status} hint=${/archived/.test(res.json?.error ?? '')}`)
   })
 
+  await runCase('title resolution is disabled by default', async (boot) => {
+    const h = await boot({
+      config: { allowTitleAddressing: false },
+      seedSessions: [{ id: 'session-no-title', title: 'mesh · 协调' }],
+    })
+    const res = await request(h.base, '/mesh/inject', { method: 'POST', body: { title: 'mesh · 协调', text: 'nope' } })
+    const ok = res.status === 400 && /title addressing is disabled/.test(res.json?.error ?? '') && h.state.prompts.length === 0
+    report('title resolution is disabled by default', ok, `status=${res.status} prompts=${h.state.prompts.length}`)
+  })
+
+  // T-478 regression: a client that sends the session id plus a title field (the CLI used to
+  // mirror the target into `title`) must still deliver — the id is the address.
+  await runCase('a session id plus a redundant title still delivers', async (boot) => {
+    const h = await boot({
+      config: { allowTitleAddressing: false },
+      seedSessions: [{ id: 'session-id-with-title', title: 'mesh · 协调' }],
+    })
+    const res = await request(h.base, '/mesh/inject', {
+      method: 'POST',
+      body: { session: 'session-id-with-title', title: 'mesh · 协调', text: 'delivered' },
+    })
+    const ok = res.status === 200 && h.state.prompts.length === 1
+    report('a session id plus a redundant title still delivers', ok, `status=${res.status} prompts=${h.state.prompts.length}`)
+  })
+
   await runCase('GET /mesh/sessions?live=1 lists only non-archived sessions', async (boot) => {
     const h = await boot({
       seedSessions: [
@@ -1403,6 +1438,40 @@ async function main() {
       /thread/.test(MESH_DISPATCH_TOOL.description) &&
       /不要轮询|do NOT poll/i.test(MESH_DISPATCH_TOOL.description)
     report('mesh_dispatch: tool metadata and schema', ok, `name=${MESH_DISPATCH_TOOL.name} required=${MESH_DISPATCH_TOOL.required.join(',')}`)
+  })
+
+  // T-mwtaoe4s (dogfood 2026-11-23): a session created a moment ago is not in the host index
+  // yet, so the first task asked `sessionCwdOf()` and got null — the row landed in local/
+  // (machine ledger, scopeUncertain) while the response said nothing about it.
+  await runCase('dispatch: createIfMissing puts the first task in the new session workspace', async (boot) => {
+    const wsPath = path.join(os.tmpdir(), 'Projects', 'first-task-ws')
+    fs.mkdirSync(wsPath, { recursive: true })
+    const h = await boot({ seedSessions: [{ id: 'session-caller-first', title: 'caller', cwd: wsPath }] })
+    await waitFor(() => h.state.tools.length > 0, 5000)
+    const result = await h.state.tools[0].execute(
+      { target: 'fresh worker', text: 'first task', taskId: 'T-FIRST-1', createIfMissing: true },
+      { sessionId: 'session-caller-first' },
+    )
+    const registry = path.join(h.home, '.dsh', 'mesh-waker')
+    const wsFile = path.join(registry, 'ws', 'first-task-ws', 'tasks.jsonl')
+    const localFile = path.join(registry, 'local', 'tasks.jsonl')
+    const wsRows = fs.existsSync(wsFile) ? fs.readFileSync(wsFile, 'utf8').split('\n').filter((line) => line.trim()).length : 0
+    const localRows = fs.existsSync(localFile) ? fs.readFileSync(localFile, 'utf8').split('\n').filter((line) => line.trim()).length : 0
+    const detail = await request(h.base, '/mesh/tasks/T-FIRST-1')
+    const ok =
+      result.ok === true &&
+      result.created === true &&
+      result.ledgerScope === 'workspace' &&
+      result.ledgerWorkspace === 'first-task-ws' &&
+      detail.json?.task?.scope === 'workspace' &&
+      detail.json?.task?.scopeUncertain !== true &&
+      wsRows === 1 &&
+      localRows === 0
+    report(
+      'dispatch: createIfMissing puts the first task in the new session workspace',
+      ok,
+      `ledgerScope=${result.ledgerScope ?? '-'} ledgerWorkspace=${result.ledgerWorkspace ?? '-'} taskScope=${detail.json?.task?.scope ?? '-'} uncertain=${detail.json?.task?.scopeUncertain ?? false} wsRows=${wsRows} localRows=${localRows}`,
+    )
   })
 
   await runCase('mesh_dispatch: createIfMissing=false reports the option name', async (boot) => {
@@ -1704,7 +1773,7 @@ async function main() {
       result.dryRun === true &&
       result.routedTo === 'workspace:dsh-mesh' &&
       result.payload.session === 'session-coord-1' &&
-      result.payload.title === 'session-coord-1' &&
+      result.payload.title === undefined &&
       result.resolvedCoordinator.coordinator === 'session-coord-1'
     report('CLI: --coordinator resolves the coordinator and records routedTo', ok, `target=${result.payload.session} routedTo=${result.routedTo}`)
   })
@@ -2151,9 +2220,14 @@ async function main() {
     }
   })
 
-  // T-426: an unbound conversation must not get an inbox session, and its messages stay
-  // unread so a human can bind it (/mesh.bind).
-  await runCase('origin routing: an unresolvable reply is deferred, not consumed by an inbox session', async (boot) => {
+  // T-490 replaced T-426's "leave it unread forever". Leaving it unread made pull re-claim the
+  // same messages every few seconds, each round deferring without delivering and nothing ever
+  // telling a human (2026-11-18: 62 rounds, 0 deliveries, two conversations, no alert).
+  //
+  // Owner chose option B: still no inbox session is created (that part of T-426 was right), but
+  // the messages are marked read AND parked in a durable queue, so the loop terminates and the
+  // mail stays recoverable by binding the conversation later.
+  await runCase('origin routing: an unresolvable reply is parked, not consumed by an inbox session', async (boot) => {
     const conversation = `test-reply-unknown-${Date.now()}`
     const logFile = path.join(os.tmpdir(), `waker-defer-${process.pid}-${Date.now()}.log`)
     const fake = await startFakeHub({
@@ -2162,22 +2236,26 @@ async function main() {
     })
     let h = null
     try {
-      h = await boot({ config: { logFile, hubUrl: fake.url, pollIntervalMs: 5000, pollBusyIntervalMs: 1000, pollIdleIntervalMs: 5000 } })
+      // T-mwzfxyb7: auto-create is the default now; this case pins the park branch it tests.
+      h = await boot({ config: { logFile, hubUrl: fake.url, pollIntervalMs: 5000, pollBusyIntervalMs: 1000, pollIdleIntervalMs: 5000, unboundDeliveryMode: 'park' } })
       const decision = await waitFor(() => {
         if (!fs.existsSync(logFile)) return null
         const text = fs.readFileSync(logFile, 'utf8')
-        return /target=deferred reason=unbound/.test(text) ? text : null
+        return /target=parked reason=unbound/.test(text) ? text : null
       }, 15000)
       const logText = decision ?? ''
       const ok =
-        /conversation=\S+ target=deferred reason=unbound messages=1/.test(logText) &&
+        /conversation=\S+ target=parked reason=unbound messages=1/.test(logText) &&
+        // Still no inbox session: parking must not resurrect the auto-created session T-426 removed.
         h.state.created.length === 0 &&
         h.state.prompts.length === 0 &&
-        !fake.readIds.includes('m-e2e-unknown')
+        // Parked means read + queued. The read is what stops pull from re-claiming it.
+        fake.readIds.includes('m-e2e-unknown') &&
+        (await request(h.base, '/mesh/status')).json?.unboundPending >= 1
       report(
-        'origin routing: an unresolvable reply is deferred, not consumed by an inbox session',
+        'origin routing: an unresolvable reply is parked, not consumed by an inbox session',
         ok,
-        `deferred=${/reason=unbound/.test(logText)} created=${h.state.created.length} prompts=${h.state.prompts.length} read=${fake.readIds.length}`,
+        `parked=${/reason=unbound/.test(logText)} created=${h.state.created.length} prompts=${h.state.prompts.length} read=${fake.readIds.length} pending=${(await request(h.base, '/mesh/status')).json?.unboundPending}`,
       )
     } finally {
       if (h) h.close()
@@ -3069,6 +3147,106 @@ async function main() {
     report('receipt: without a requester the receiptTo fallback still works', ok, `deliveredTo=${status.json?.lastReceipt?.deliveredTo ?? '-'}`)
   })
 
+  // ── T-mwxx12b8: a declared settlement on a DISK row must reach its requester ──
+  // The incident: three xiajiang completions were delivered to session-7fa21aa4 (`mesh · 协调`,
+  // a stale session from another workspace) instead of session-9127441f (the real dispatcher).
+  // index.js read `row.requesterSessionId`, a field task ROWS never carry — only in-memory task
+  // objects do — so it was always null, the digest branch was skipped, and deliverNotice fell
+  // back to config.receiptTo. The cases above exercise the in-memory path and therefore never
+  // caught it; these seed the row on disk and go through settleRowByDeclaration.
+  const diskRow = (taskId, requester) => {
+    const now = Date.now()
+    return {
+      taskId,
+      status: 'pending',
+      targetSessionId: 'session-worker',
+      targetTitle: 'worker',
+      requester,
+      receiptMode: 'queue',
+      subject: `disk row ${taskId}`,
+      createdAt: now - 600_000,
+      settledAt: now - 300_000,
+    }
+  }
+
+  await runCase('receipt: a disk row settled by declaration reaches its requester, not receiptTo', async (boot) => {
+    const h = await boot({
+      seedSessions: receiptSeeds,
+      config: receiptConfig,
+      tasksSeed: [diskRow('T-disk-req', 'session-orch')],
+    })
+    const tool = h.state.tools.find((entry) => entry.name === 'mesh_complete')
+    const result = await tool.execute({ taskId: 'T-disk-req', status: 'done', summary: 'done' }, { sessionId: 'session-worker' })
+    const delivered = await waitFor(() => h.state.prompts.find((prompt) => prompt.sessionId === 'session-orch'), 4000)
+    await sleep(200)
+    const holderPrompts = h.state.prompts.filter((prompt) => prompt.sessionId === 'session-holder').length
+    const ok = result?.ok === true && Boolean(delivered) && holderPrompts === 0
+    report(
+      'receipt: a disk row settled by declaration reaches its requester, not receiptTo',
+      ok,
+      `ok=${result?.ok} orch=${h.state.prompts.filter((p) => p.sessionId === 'session-orch').length} holder=${holderPrompts}`,
+    )
+  })
+
+  await runCase('receipt: a disk row whose requester is a title still reaches that session', async (boot) => {
+    const h = await boot({
+      seedSessions: receiptSeeds,
+      config: receiptConfig,
+      // `requester` given as a TITLE: resolveRequesterSessionId must resolve id-or-title.
+      tasksSeed: [diskRow('T-disk-title', 'orchestrator')],
+    })
+    const tool = h.state.tools.find((entry) => entry.name === 'mesh_complete')
+    await tool.execute({ taskId: 'T-disk-title', status: 'done', summary: 'done' }, { sessionId: 'session-worker' })
+    const delivered = await waitFor(() => h.state.prompts.find((prompt) => prompt.sessionId === 'session-orch'), 4000)
+    await sleep(200)
+    const holderPrompts = h.state.prompts.filter((prompt) => prompt.sessionId === 'session-holder').length
+    const ok = Boolean(delivered) && holderPrompts === 0
+    report(
+      'receipt: a disk row whose requester is a title still reaches that session',
+      ok,
+      `orch=${h.state.prompts.filter((p) => p.sessionId === 'session-orch').length} holder=${holderPrompts}`,
+    )
+  })
+
+  await runCase('receipt: a disk row with an unresolvable requester falls back without throwing', async (boot) => {
+    const h = await boot({
+      seedSessions: receiptSeeds,
+      config: receiptConfig,
+      tasksSeed: [diskRow('T-disk-ghost', 'ghost session')],
+    })
+    const tool = h.state.tools.find((entry) => entry.name === 'mesh_complete')
+    // Must not throw: an unresolvable requester degrades to the receiptTo fallback.
+    const result = await tool.execute({ taskId: 'T-disk-ghost', status: 'done', summary: 'done' }, { sessionId: 'session-worker' })
+    const delivered = await waitFor(() => h.state.prompts.find((prompt) => prompt.sessionId === 'session-holder'), 4000)
+    const ok = result?.ok === true && Boolean(delivered)
+    report(
+      'receipt: a disk row with an unresolvable requester falls back without throwing',
+      ok,
+      `ok=${result?.ok} holder=${h.state.prompts.filter((p) => p.sessionId === 'session-holder').length}`,
+    )
+  })
+
+  // The boot counter at index.js used the same phantom field, so it always logged 0 and hid the
+  // migration backlog. It must now count the rows that genuinely lack a digest target.
+  await runCase('receipt: the boot migration counter counts rows with a requester but no digest target', async (boot) => {
+    const logFile = path.join(os.tmpdir(), `waker-migration-count-${process.pid}-${Date.now()}.log`)
+    const h = await boot({
+      seedSessions: receiptSeeds,
+      config: { ...receiptConfig, logFile },
+      tasksSeed: [diskRow('T-count-1', 'session-orch'), diskRow('T-count-2', 'session-orch')],
+    })
+    await sleep(200)
+    const log = fs.existsSync(logFile) ? fs.readFileSync(logFile, 'utf8') : ''
+    const match = /receipt-digest migration: (\d+) settled row\(s\) without a receipt-digest target/.exec(log)
+    const counted = Number(match?.[1] ?? -1)
+    const ok = counted >= 2
+    report(
+      'receipt: the boot migration counter counts rows with a requester but no digest target',
+      ok,
+      `counted=${counted} (was always 0 before the fix)`,
+    )
+  })
+
   await runCase('receipt: batch aggregate goes to the batch requester', async (boot) => {
     const h = await boot({ seedSessions: receiptSeeds, config: receiptConfig })
     for (const target of ['worker', 'orchestrator']) {
@@ -3264,12 +3442,98 @@ async function main() {
     const delivered = await waitFor(() => h.state.prompts.find((prompt) => prompt.sessionId === 'session-hdr'), 4000)
     const text = promptText(delivered ?? {})
     const header = '[TASK T-hdr · THREAD - · BATCH B-hdr · FROM worker] '
+    // T-mwxn99u7: the preamble is now TWO lines — the [TASK …] line plus one REPLY line saying
+    // how to answer and which tools cannot reach a local session. The body still starts after
+    // exactly one blank line, and is byte-for-byte unchanged.
+    const lines = text.split('\n')
+    const replyLine = lines[1] ?? ''
+    const preambleLines = text.split('\n\n')[0].split('\n')
+    const body = text.split('\n\n').slice(1).join('\n\n')
     const ok =
       text.startsWith(header) &&
-      /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}[+-]\d{2}:\d{2}\n\n/.test(text.slice(header.length)) &&
-      text.endsWith(original) &&
-      text.slice(text.length - original.length) === original
-    report('inject: a [TASK …] header names the task and keeps the body verbatim', ok, `firstLine=${JSON.stringify(text.split('\n')[0])} verbatim=${text.endsWith(original)}`)
+      /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}[+-]\d{2}:\d{2}$/.test(lines[0].slice(header.length)) &&
+      preambleLines.length === 2 &&
+      replyLine.startsWith('REPLY: ') &&
+      replyLine.includes("mesh_complete({taskId:'T-hdr'})") &&
+      replyLine.includes('mesh_tasks') &&
+      replyLine.includes('mesh_send') &&
+      replyLine.includes('mesh_inbox') &&
+      !replyLine.includes('<taskId>') &&
+      body === original &&
+      text.endsWith(original)
+    report('inject: a [TASK …] header names the task and keeps the body verbatim', ok, `firstLine=${JSON.stringify(lines[0])} reply=${replyLine.startsWith('REPLY: ')} preambleLines=${preambleLines.length} verbatim=${text.endsWith(original)}`)
+  })
+
+  // ── T-mwxn99u7: mesh_tasks must say who sent the task ───────────────────────
+  // Owner asked why a worker has to ask a human "which session do I reply to". The row always
+  // carried `requester`; only the tool's projection dropped it.
+  await runCase('tasks: mesh_tasks exposes requester, requesterTitle and targetSessionId', async (boot) => {
+    const h = await boot({
+      seedSessions: [
+        { id: 'session-who-worker', title: 'who worker' },
+        // A real, resolvable requester, so requesterTitle is exercised rather than left null.
+        { id: 'session-who-req', title: 'L1 综合管理' },
+      ],
+    })
+    await request(h.base, '/mesh/inject', {
+      method: 'POST',
+      body: {
+        title: 'who worker',
+        text: 'who sent this',
+        meta: { taskId: 'T-who' },
+        requester: 'session-who-req',
+      },
+    })
+    await waitFor(() => h.state.prompts.some((prompt) => prompt.sessionId === 'session-who-worker'), 4000)
+    const tool = h.state.tools.find((entry) => entry.name === 'mesh_tasks')
+    const board = await tool.execute({ session: 'session-who-worker', status: 'all' }, { sessionId: 'session-who-worker' })
+    const row = board?.tasks?.find((task) => task.taskId === 'T-who')
+    const ok =
+      Boolean(row) &&
+      'requester' in row &&
+      'requesterTitle' in row &&
+      'targetSessionId' in row &&
+      row.requester === 'session-who-req' &&
+      row.requesterTitle === 'L1 综合管理' &&
+      row.targetSessionId === 'session-who-worker'
+    report(
+      'tasks: mesh_tasks exposes requester, requesterTitle and targetSessionId',
+      ok,
+      `requester=${JSON.stringify(row?.requester ?? null)} requesterTitle=${JSON.stringify(row?.requesterTitle ?? null)} targetSessionId=${JSON.stringify(row?.targetSessionId ?? null)}`,
+    )
+  })
+
+  // A requester that no longer exists (or was archived) must not break the whole board: the
+  // title is null, the call still succeeds.
+  await runCase('tasks: an unresolvable requester yields requesterTitle=null instead of failing', async (boot) => {
+    const now = Date.now()
+    const h = await boot({
+      seedSessions: [{ id: 'session-ghost-worker', title: 'ghost worker' }],
+      archivedIds: ['session-ghost-requester'],
+      tasksSeed: [
+        {
+          taskId: 'T-ghost',
+          status: 'pending',
+          targetSessionId: 'session-ghost-worker',
+          targetTitle: 'ghost worker',
+          requester: 'session-ghost-requester',
+          requesterSessionId: 'session-ghost-requester',
+          receiptMode: 'file',
+          subject: 'requester is archived',
+          createdAt: now - 60_000,
+          settledAt: null,
+        },
+      ],
+    })
+    const tool = h.state.tools.find((entry) => entry.name === 'mesh_tasks')
+    const board = await tool.execute({ session: 'session-ghost-worker', status: 'all' }, { sessionId: 'session-ghost-worker' })
+    const row = board?.tasks?.find((task) => task.taskId === 'T-ghost')
+    const ok = board?.ok === true && Boolean(row) && row.requester === 'session-ghost-requester' && row.requesterTitle === null
+    report(
+      'tasks: an unresolvable requester yields requesterTitle=null instead of failing',
+      ok,
+      `ok=${board?.ok} requester=${JSON.stringify(row?.requester ?? null)} requesterTitle=${JSON.stringify(row?.requesterTitle ?? null)}`,
+    )
   })
 
   await runCase('inject: injectHeader=false delivers the body byte-identically', async (boot) => {
@@ -3515,6 +3779,97 @@ async function main() {
       task.durationMs >= 0 &&
       alive.status === 200
     report('tasks: turn/end without a start settles without inventing startedAt', ok, `status=${task.status ?? '-'} startedAt=${task.startedAt === null ? 'null' : task.startedAt} durationMs=${task.durationMs ?? '-'} alive=${alive.status}`)
+  })
+
+  // Delivery mode must survive on the row: without it an auditor cannot tell a steer
+  // correction from a queued follow-up after the fact (T-mwnpxik9). The field was silently
+  // commented out of recordTaskPending, so no existing test could see it disappear.
+  const taskRowsInRegistry = (h) => {
+    const root = path.join(h.home, '.dsh', 'mesh-waker')
+    const files = []
+    const walk = (dir) => {
+      let entries = []
+      try {
+        entries = fs.readdirSync(dir, { withFileTypes: true })
+      } catch {
+        return
+      }
+      for (const entry of entries) {
+        const full = path.join(dir, entry.name)
+        if (entry.isDirectory()) walk(full)
+        else if (entry.name === 'tasks.jsonl') files.push(full)
+      }
+    }
+    walk(root)
+    return files.flatMap((file) => {
+      try {
+        return fs
+          .readFileSync(file, 'utf8')
+          .split('\n')
+          .filter((line) => line.trim())
+          .map((line) => JSON.parse(line))
+      } catch {
+        return []
+      }
+    })
+  }
+
+  await runCase('tasks: mesh_dispatch records the steer delivery mode on the row', async (boot) => {
+    const cwd = path.join(os.tmpdir(), 'Projects', 'mode-steer')
+    const logFile = path.join(fs.mkdtempSync(path.join(os.tmpdir(), 'waker-mode-log-')), 'waker.log')
+    const h = await boot({ seedSessions: [{ id: 'session-mode-steer', title: 'steer target', cwd }], config: { logFile } })
+    await waitFor(() => h.state.tools.length > 0, 5000)
+    const tool = h.state.tools.find((entry) => entry.name === 'mesh_dispatch')
+    const result = await tool.execute(
+      { target: 'session-mode-steer', text: 'correct the running plan', taskId: 'T-MODE-STEER', mode: 'steer' },
+      { sessionId: 'session-mode-requester' },
+    )
+    const detail = await request(h.base, '/mesh/tasks/T-MODE-STEER')
+    const row = taskRowsInRegistry(h).find((entry) => entry.taskId === 'T-MODE-STEER')
+    const log = fs.readFileSync(logFile, 'utf8')
+    const logged = /task=T-MODE-STEER mode=steer/.test(log)
+    const ok = result?.ok === true && row?.mode === 'steer' && detail.json?.task?.mode === 'steer' && logged
+    report('tasks: mesh_dispatch records the steer delivery mode on the row', ok, `rowMode=${row?.mode ?? '-'} apiMode=${detail.json?.task?.mode ?? '-'} hasModeKey=${row ? 'mode' in row : false} logged=${logged}`)
+  })
+
+  await runCase('tasks: mesh_dispatch without a mode records queue on the row', async (boot) => {
+    const cwd = path.join(os.tmpdir(), 'Projects', 'mode-queue')
+    const h = await boot({ seedSessions: [{ id: 'session-mode-queue', title: 'queue target', cwd }] })
+    await waitFor(() => h.state.tools.length > 0, 5000)
+    const tool = h.state.tools.find((entry) => entry.name === 'mesh_dispatch')
+    const result = await tool.execute(
+      { target: 'session-mode-queue', text: 'ordinary follow-up', taskId: 'T-MODE-QUEUE' },
+      { sessionId: 'session-mode-requester' },
+    )
+    const detail = await request(h.base, '/mesh/tasks/T-MODE-QUEUE')
+    const row = taskRowsInRegistry(h).find((entry) => entry.taskId === 'T-MODE-QUEUE')
+    const ok = result?.ok === true && row?.mode === 'queue' && detail.json?.task?.mode === 'queue'
+    report('tasks: mesh_dispatch without a mode records queue on the row', ok, `rowMode=${row?.mode ?? '-'} apiMode=${detail.json?.task?.mode ?? '-'} hasModeKey=${row ? 'mode' in row : false}`)
+  })
+
+  await runCase('tasks: a steer task keeps its mode after settling on the running turn', async (boot) => {
+    const cwd = path.join(os.tmpdir(), 'Projects', 'mode-turn')
+    const h = await boot({ seedSessions: [{ id: 'session-mode-turn', title: 'turn target', cwd }] })
+    await waitFor(() => h.state.tools.length > 0, 5000)
+    const tool = h.state.tools.find((entry) => entry.name === 'mesh_dispatch')
+    h.emit('session/event', { id: 'session-mode-turn' }, { type: 'turn/start', turn: 5 })
+    const steer = await tool.execute(
+      { target: 'session-mode-turn', text: '插队更正', taskId: 'T-MODE-TURN', mode: 'steer' },
+      { sessionId: 'session-mode-turn-req' },
+    )
+    const askedModes = h.state.prompts.filter((entry) => entry.sessionId === 'session-mode-turn').map((entry) => entry.mode)
+    h.emit('session/event', { id: 'session-mode-turn' }, { type: 'turn/end', turn: 5, reason: { kind: 'completed' } })
+    const settled = await waitFor(async () => {
+      const snapshot = await request(h.base, '/mesh/tasks/T-MODE-TURN')
+      return snapshot.json?.task?.status === 'settled' ? snapshot : null
+    }, 4000)
+    const receipt = await waitFor(() => readReceipts(h.receiptsPath).find((entry) => entry.taskId === 'T-MODE-TURN'), 4000)
+    const ok =
+      steer?.ok === true &&
+      askedModes[0] === 'steer' &&
+      settled?.json?.task?.mode === 'steer' &&
+      receipt?.turn === 5
+    report('tasks: a steer task keeps its mode after settling on the running turn', ok, `askedModes=${askedModes.join(',')} settled=${settled?.json?.task?.status ?? '-'} settledMode=${settled?.json?.task?.mode ?? '-'} receiptTurn=${receipt?.turn ?? '-'}`)
   })
 
   // 113-117. Readable task titles: explicit meta.subject wins; inferred subjects are cleaned.
@@ -3926,7 +4281,7 @@ async function main() {
       second?.targetSessionId === 'session-ops' &&
       first?.requester === 'session-coord' &&
       second?.requester === 'session-coord' &&
-      /-> session-ops \(mesh · ops\) task=T-TH-2 thread=TH-1/.test(log) &&
+      /-> session-ops \(mesh · ops\) task=T-TH-2 mode=queue thread=TH-1/.test(log) &&
       /via-thread/.test(log)
     report(
       'threads: a follow-up without target resolves from the thread binding',
@@ -4290,8 +4645,10 @@ async function main() {
     const ok =
       stored.json?.task?.requester === 'pilot · 协调' &&
       stored.json?.task?.requester !== null &&
-      /requester inferred from workspace: pilot · 协调/.test(log)
-    report('receipt: a missing requester is inferred from the unique coordinator in the same cwd', ok, `requester=${JSON.stringify(stored.json?.task?.requester ?? null)} inferredLine=${/requester inferred/.test(log)}`)
+      // T-mwwdyc7i: titles are no longer identity, so this now goes through the last-resort
+      // path and must say so out loud. The registry has no approved claim for this cwd here.
+      /WARN requester inferred from workspace by TITLE \(deprecated, source=title-fallback\): pilot · 协调/.test(log)
+    report('receipt: a missing requester is inferred from the unique coordinator in the same cwd', ok, `requester=${JSON.stringify(stored.json?.task?.requester ?? null)} deprecated=${/source=title-fallback/.test(log)}`)
   })
 
   await runCase('receipt: two coordinators in the same cwd stay ambiguous and are not guessed', async (boot) => {
@@ -4320,9 +4677,9 @@ async function main() {
     const log = threadLog(logFile)
     const ok =
       stored.json?.task?.requester === null &&
-      /requester inference ambiguous: 2 coordinator sessions share cwd/.test(log) &&
+      /requester inference ambiguous \(source=title-fallback\): 2 candidates share cwd/.test(log) &&
       /nobody was notified/.test(log)
-    report('receipt: two coordinators in the same cwd stay ambiguous and are not guessed', ok, `requester=${String(stored.json?.task?.requester)} ambiguous=${/requester inference ambiguous: 2/.test(log)} warn=${/nobody was notified/.test(log)}`)
+    report('receipt: two coordinators in the same cwd stay ambiguous and are not guessed', ok, `requester=${String(stored.json?.task?.requester)} ambiguous=${/requester inference ambiguous/.test(log)} warn=${/nobody was notified/.test(log)}`)
   })
 
   await runCase('receipt: a reused taskId is flagged on the row and in the log', async (boot) => {
@@ -4420,11 +4777,17 @@ async function main() {
     }
   }
 
-  await runCase('restart: pending and started orphans both become lost and get receipts', async (boot) => {
+  await runCase('restart: pending and started orphans whose session is gone both become lost', async (boot) => {
     const logFile = fileLogFile()
+    // T-mwxjfvwn: a row whose session still EXISTS is now held for the restart grace window
+    // instead of being declared lost at boot — that is the T-MWXHO5U1 fix. A row whose session
+    // is gone has no such ambiguity, so these point at an absent session.
     const h = await boot({
       seedSessions: [{ id: 'session-orphan-target', title: 'orphan target' }],
-      tasksSeed: [seedOrphan('T-ORPH-P', { status: 'pending' }), seedOrphan('T-ORPH-S', { status: 'started', startedAt: Date.now() - 30 * 1000 })],
+      tasksSeed: [
+        seedOrphan('T-ORPH-P', { status: 'pending', targetSessionId: 'session-orphan-gone' }),
+        seedOrphan('T-ORPH-S', { status: 'started', startedAt: Date.now() - 30 * 1000, targetSessionId: 'session-orphan-gone' }),
+      ],
       config: { logFile, receiptMode: 'file' },
     })
     const pending = await waitFor(async () => {
@@ -4446,7 +4809,7 @@ async function main() {
       /task T-ORPH-P marked lost after restart/.test(log) &&
       /task T-ORPH-S marked lost after restart/.test(log)
     report(
-      'restart: pending and started orphans both become lost and get receipts',
+      'restart: pending and started orphans whose session is gone both become lost',
       ok,
       `pending=${pending?.json?.task?.status}/${String(pending?.json?.task?.settledAt)} started=${started?.json?.task?.status} receipts=${receipts.length}`,
     )
@@ -4491,6 +4854,9 @@ async function main() {
         { id: 'session-orph-coord', title: 'orphan · 协调', cwd },
       ],
       tasksSeed: [seedOrphan('T-ORPH-INFER', { status: 'pending' })],
+      // T-mwxjfvwn: an archived session is still judged lost immediately (it cannot finish),
+      // and it keeps its cwd, so the requester-inference path under test is unchanged.
+      archivedIds: ['session-orphan-target'],
       config: { logFile, receiptMode: 'queue', receiptTo: '' },
     })
     const delivered = await waitFor(
@@ -4498,7 +4864,7 @@ async function main() {
       5000,
     )
     const log = threadLog(logFile)
-    const ok = Boolean(delivered) && /requester inferred from workspace: orphan · 协调/.test(log)
+    const ok = Boolean(delivered) && /WARN requester inferred from workspace by TITLE \(deprecated, source=title-fallback\): orphan · 协调/.test(log)
     report('restart: a requester-less orphan uses the unique coordinator from its cwd', ok, `deliveredTo=${delivered?.sessionId ?? '-'} inferred=${/requester inferred/.test(log)}`)
   })
 
@@ -4514,6 +4880,7 @@ async function main() {
         { id: 'session-orph-b', title: 'orphan · coordinator', cwd, mtime: sameTime },
       ],
       tasksSeed: [seedOrphan('T-ORPH-AMB', { status: 'pending' })],
+      archivedIds: ['session-orphan-target'],
       config: { logFile, receiptMode: 'queue', receiptTo: '' },
     })
     const lost = await waitFor(async () => {
@@ -4525,7 +4892,7 @@ async function main() {
     const receipts = orphanReceipts(h).filter((receipt) => receipt.taskId === 'T-ORPH-AMB')
     const ok =
       lost?.json?.task?.status === 'lost' &&
-      /requester inference ambiguous: 2 coordinator sessions share cwd/.test(log) &&
+      /requester inference ambiguous \(source=title-fallback\): 2 candidates share cwd/.test(log) &&
       // No requester survives inference -> the lost receipt falls back to file-only + WARN.
       /receipt T-ORPH-AMB lost → file only \(requester=无/.test(log) &&
       /nobody was notified/.test(log) &&
@@ -5108,7 +5475,6 @@ async function main() {
       wsRow?.workspace === 'wt-same-zone' &&
       localRows.length === 0 &&
       registry.workspaces?.['wt-same-zone']?.cwd === cwd &&
-      registry.workspaces?.['wt-same-zone']?.coordinator === 'session-coord' &&
       api.json?.count === 1
     report('storage: same-workspace tasks stay in ws/<slug>/', ok, `wsRow=${Boolean(wsRow)} localRows=${localRows.length} workspaces=${api.json?.count ?? '-'}`)
   })
@@ -5906,7 +6272,9 @@ async function main() {
 
   await runCase('workspaces: one realpath under two spellings collapses to one entry', async (boot) => {
     const cwd = path.join(os.tmpdir(), 'Projects', 'same-repo')
-    const variant = `${cwd.toUpperCase()}${path.sep}`
+    // 两种拼写必须**在两个平台上都等价**：大小写只在不敏感文件系统上等价，POSIX 上
+    // /tmp/.../SAME-REPO 是另一个真实路径（且 /TMP 不可创建，CI 报 EACCES）。
+    const variant = process.platform === 'win32' ? `${cwd.toUpperCase()}${path.sep}` : `${cwd}${path.sep}.${path.sep}`
     const h = await boot({
       seedSessions: [
         { id: 'session-spell-a', title: 'worker a', cwd },
@@ -5938,7 +6306,7 @@ async function main() {
     report('workspaces: an all-selftest cwd is dropped and its empty ws directory pruned', ok, `entries=${Object.keys(registry.workspaces ?? {}).join(',')}`)
   })
 
-  await runCase('workspaces: coordinator is the most recently active matching session', async (boot) => {
+  await runCase('workspaces: a title never makes a coordinator', async (boot) => {
     const cwd = path.join(os.tmpdir(), 'Projects', 'coord-repo')
     const now = Date.now()
     const h = await boot({
@@ -5949,11 +6317,11 @@ async function main() {
       ],
     })
     const entry = registryOf(h).workspaces?.['coord-repo']
-    const ok = entry?.coordinator === 'session-coord-new' && entry?.coordinatorStale !== true && JSON.stringify(entry?.roles) === JSON.stringify(['ops'])
-    report('workspaces: coordinator is the most recently active matching session', ok, `coordinator=${entry?.coordinator ?? '-'} stale=${entry?.coordinatorStale ?? false}`)
+    const ok = !entry?.coordinator && JSON.stringify(entry?.roles) === JSON.stringify(['ops'])
+    report('workspaces: a title never makes a coordinator', ok, `coordinator=${entry?.coordinator ?? '-'} roles=${JSON.stringify(entry?.roles ?? [])}`)
   })
 
-  await runCase('workspaces: a coordinator idle for over a week is marked stale', async (boot) => {
+  await runCase('workspaces: an idle title is not a coordinator', async (boot) => {
     const cwd = path.join(os.tmpdir(), 'Projects', 'stale-coord-repo')
     const logFile = path.join(os.tmpdir(), `waker-ws-stale-${process.pid}-${Date.now()}.log`)
     const h = await boot({
@@ -5962,14 +6330,13 @@ async function main() {
     })
     const registry = registryOf(h)
     const entry = registry.workspaces?.['stale-coord-repo']
-    const log = fs.readFileSync(logFile, 'utf8')
-    const ok = entry?.coordinator === 'session-coord-idle' && entry?.coordinatorStale === true && /coordinator idle for 8d/.test(log)
-    report('workspaces: a coordinator idle for over a week is marked stale', ok, `coordinator=${entry?.coordinator ?? '-'} stale=${entry?.coordinatorStale ?? false} warned=${/coordinator idle/.test(log)}`)
+    const ok = !entry?.coordinator && entry?.coordinatorStale !== true
+    report('workspaces: an idle title is not a coordinator', ok, `coordinator=${entry?.coordinator ?? '-'} stale=${entry?.coordinatorStale ?? false}`)
   })
 
   // T-376: an archived session can still be live and have the newest last_active (DSH refuses
   // to delete live sessions), so derivation must exclude archived ones instead of picking them.
-  await runCase('workspaces: an archived coordinator is never derived', async (boot) => {
+  await runCase('workspaces: an archived title is not a coordinator', async (boot) => {
     const cwd = path.join(os.tmpdir(), 'Projects', 'archived-coord-repo')
     const now = Date.now()
     const h = await boot({
@@ -5980,11 +6347,11 @@ async function main() {
       archivedIds: ['session-coord-archived'],
     })
     const entry = registryOf(h).workspaces?.['archived-coord-repo']
-    const ok = entry?.coordinator === 'session-coord-live' && entry?.coordinator !== 'session-coord-archived'
-    report('workspaces: an archived coordinator is never derived', ok, `coordinator=${entry?.coordinator ?? '-'}`)
+    const ok = !entry?.coordinator
+    report('workspaces: an archived title is not a coordinator', ok, `coordinator=${entry?.coordinator ?? '-'}`)
   })
 
-  await runCase('workspaces: only archived coordinators leave the field empty', async (boot) => {
+  await runCase('workspaces: an archived-only title leaves no coordinator', async (boot) => {
     const cwd = path.join(os.tmpdir(), 'Projects', 'only-archived-coord-repo')
     const h = await boot({
       seedSessions: [{ id: 'session-coord-gone', title: 'mesh · 协调', cwd, mtime: Date.now() }],
@@ -5992,10 +6359,10 @@ async function main() {
     })
     const entry = registryOf(h).workspaces?.['only-archived-coord-repo']
     const ok = entry !== undefined && !entry?.coordinator
-    report('workspaces: only archived coordinators leave the field empty', ok, `coordinator=${entry?.coordinator ?? '(none)'}`)
+    report('workspaces: an archived-only title leaves no coordinator', ok, `coordinator=${entry?.coordinator ?? '(none)'}`)
   })
 
-  await runCase('workspaces: an archived session is never derived as a worker', async (boot) => {
+  await runCase('workspaces: workers are explicit, never derived from titles', async (boot) => {
     const cwd = path.join(os.tmpdir(), 'Projects', 'archived-worker-repo')
     const now = Date.now()
     const h = await boot({
@@ -6006,8 +6373,8 @@ async function main() {
       archivedIds: ['session-docs-archived'],
     })
     const entry = registryOf(h).workspaces?.['archived-worker-repo']
-    const ok = entry?.workers?.docs?.sessionId === 'session-docs-live'
-    report('workspaces: an archived session is never derived as a worker', ok, `docs=${entry?.workers?.docs?.sessionId ?? '-'}`)
+    const ok = !entry?.workers?.docs
+    report('workspaces: workers are explicit, never derived from titles', ok, `docs=${entry?.workers?.docs?.sessionId ?? '-'}`)
   })
 
   await runCase('workspaces: a human slug and roles survive restarts', async (boot) => {
@@ -6088,6 +6455,152 @@ async function main() {
   })
 
 
+  // T-mws1zens: a dispatch into a session whose cwd was removed (git worktree remove) used to
+  // answer ok:true and file the task in the machine ledger, where nobody ever ran it.
+  await runCase('dispatch: a session whose cwd was deleted is refused and writes no row', async (boot) => {
+    const cwd = path.join(os.tmpdir(), 'Projects', 'cwd-gone-target')
+    const h = await boot({ seedSessions: [{ id: 'session-cwd-gone', title: 'gone worker', cwd, cwdMissing: true }] })
+    await waitFor(() => h.state.tools.length > 0, 5000)
+    const tool = h.state.tools.find((entry) => entry.name === 'mesh_dispatch')
+    let thrown = null
+    try {
+      await tool.execute({ target: 'session-cwd-gone', text: 'work in a deleted tree', taskId: 'T-CWD-GONE' }, { sessionId: 'session-cwd-caller' })
+    } catch (error) {
+      thrown = error
+    }
+    const injected = await request(h.base, '/mesh/inject', {
+      method: 'POST',
+      body: { session: 'session-cwd-gone', text: 'same via HTTP', meta: { taskId: 'T-CWD-GONE-2' } },
+    })
+    const listed = await request(h.base, '/mesh/tasks')
+    const localFile = path.join(h.home, '.dsh', 'mesh-waker', 'local', 'tasks.jsonl')
+    const localRows = fs.existsSync(localFile) ? fs.readFileSync(localFile, 'utf8').split('\n').filter((line) => line.trim()).length : 0
+    const registryFile = path.join(h.home, '.dsh', 'mesh-waker', 'workspaces.json')
+    const registry = fs.existsSync(registryFile) ? JSON.parse(fs.readFileSync(registryFile, 'utf8')) : { workspaces: {} }
+    const ok =
+      Boolean(thrown) &&
+      /does not exist/.test(thrown.message) &&
+      thrown.message.includes(cwd) &&
+      /session-cwd-gone/.test(thrown.message) &&
+      /archive that session/i.test(thrown.message) &&
+      injected.status === 409 &&
+      injected.json?.ok === false &&
+      injected.json?.details?.reason === 'cwd-missing' &&
+      listed.json?.total === 0 &&
+      localRows === 0 &&
+      !registry.workspaces?.['cwd-gone-target']
+    report(
+      'dispatch: a session whose cwd was deleted is refused and writes no row',
+      ok,
+      `throw=${Boolean(thrown)} mentions=${Boolean(thrown && thrown.message.includes(cwd))} inject=${injected.status} rows=${listed.json?.total ?? '-'} localRows=${localRows} zombieSlug=${Boolean(registry.workspaces?.['cwd-gone-target'])}`,
+    )
+  })
+
+  await runCase('dispatch: a session with no recorded cwd still dispatches but warns', async (boot) => {
+    const h = await boot({ seedSessions: [{ id: 'session-cwd-unknown', title: 'unknown cwd worker' }] })
+    await waitFor(() => h.state.tools.length > 0, 5000)
+    const tool = h.state.tools.find((entry) => entry.name === 'mesh_dispatch')
+    const result = await tool.execute({ target: 'session-cwd-unknown', text: 'no cwd recorded', taskId: 'T-CWD-UNK' }, { sessionId: 'session-cwd-caller' })
+    const injected = await request(h.base, '/mesh/inject', {
+      method: 'POST',
+      body: { session: 'session-cwd-unknown', text: 'same via HTTP', meta: { taskId: 'T-CWD-UNK-2' } },
+    })
+    const ok =
+      result?.ok === true &&
+      (result.warnings ?? []).some((warning) => /cwd/.test(warning)) &&
+      injected.status === 200 &&
+      /cwd/.test(injected.json?.cwdWarning ?? '')
+    report('dispatch: a session with no recorded cwd still dispatches but warns', ok, `warnings=${JSON.stringify(result?.warnings ?? [])} injectWarning=${JSON.stringify(injected.json?.cwdWarning ?? '')}`)
+  })
+
+  // T-mws1zens A2/A3: prune zombie workspaces (registry-only, conservative) and report cwdExists.
+  await runCase('workspaces: prune keeps UNC/members/ephemeral and removes only dead local cwds', async (boot) => {
+    const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'waker-ws-prune-'))
+    const aliveCwd = path.join(tmpRoot, 'prune-alive')
+    fs.mkdirSync(aliveCwd, { recursive: true })
+    const goneCwd = path.join(tmpRoot, 'prune-gone')
+    const occupiedCwd = path.join(tmpRoot, 'prune-occupied')
+    const ephemeralCwd = path.join(tmpRoot, 'prune-ephemeral')
+    const uncCwd = '\\\\offline-host\\share\\proj'
+    const registry = {
+      machine: 'm',
+      workspaces: {
+        'prune-alive': { cwd: aliveCwd, slug: 'prune-alive', roles: [] },
+        'prune-gone': { cwd: goneCwd, slug: 'prune-gone', roles: [] },
+        'prune-occupied': { cwd: occupiedCwd, slug: 'prune-occupied', workers: { docs: { sessionId: 'session-occupied-docs' } } },
+        'prune-network': { cwd: uncCwd, slug: 'prune-network', roles: [] },
+        'prune-ephemeral': { cwd: ephemeralCwd, slug: 'prune-ephemeral', ephemeral: true },
+      },
+    }
+    const writeRegistry = (home) => {
+      const dir = path.join(home, '.dsh', 'mesh-waker')
+      fs.mkdirSync(dir, { recursive: true })
+      fs.writeFileSync(path.join(dir, 'workspaces.json'), `${JSON.stringify(registry, null, 2)}\n`)
+    }
+    try {
+      // Each entry needs a live session: convergeWorkspaces() already drops a registry entry that
+      // has no sessions and no directory (the ephemeral rule). The real zombies survive precisely
+      // because their sessions are still alive, so the fixture must mirror that.
+      const seedSessions = [
+        { id: 'session-prune-alive', title: 'alive worker', cwd: aliveCwd },
+        { id: 'session-prune-ghost', title: 'ghost of a worktree', cwd: goneCwd, cwdMissing: true },
+        { id: 'session-prune-occupied', title: 'occupied worker', cwd: occupiedCwd, cwdMissing: true },
+        { id: 'session-prune-network', title: 'network worker', cwd: uncCwd, cwdMissing: true },
+        { id: 'session-prune-ephemeral', title: 'ephemeral worker', cwd: ephemeralCwd, cwdMissing: true },
+      ]
+      const first = await boot({ tmpRoot, seedSessions, prepareHome: writeRegistry })
+      const view = await request(first.base, '/mesh/workspaces')
+      const aliveEntry = view.json?.workspaces?.['prune-alive']
+      const goneView = view.json?.workspaces?.['prune-gone']
+      const networkView = view.json?.workspaces?.['prune-network']
+      const beforeBytes = fs.readFileSync(path.join(first.home, '.dsh', 'mesh-waker', 'workspaces.json'), 'utf8')
+      const dry = await request(first.base, '/mesh/workspaces/prune', { method: 'POST', body: {} })
+      const afterDryBytes = fs.readFileSync(path.join(first.home, '.dsh', 'mesh-waker', 'workspaces.json'), 'utf8')
+      const applied = await request(first.base, '/mesh/workspaces/prune', { method: 'POST', body: { apply: true } })
+      const registryAfter = registryOf(first)
+      const backupExists = Boolean(applied.json?.backup) && fs.existsSync(applied.json.backup)
+      const forced = await request(first.base, '/mesh/workspaces/prune', { method: 'POST', body: { apply: true, force: true } })
+      const registryForced = registryOf(first)
+      first.close()
+      // A restart must not resurrect what was pruned: the boot re-registers session cwds, and a
+      // deleted cwd must be refused by ensureWorkspace instead of minting a slug again.
+      const second = await boot({ tmpRoot, seedSessions })
+      const registrySecond = registryOf(second)
+      const secondSlugs = Object.keys(registrySecond.workspaces ?? {})
+      const ok =
+        aliveEntry?.cwdExists === true &&
+        goneView?.cwdExists === false &&
+        networkView?.cwdExists === null &&
+        /unc/i.test(networkView?.cwdExistsReason ?? '') &&
+        dry.json?.dryRun === true &&
+        beforeBytes === afterDryBytes &&
+        (dry.json?.stale ?? []).map((item) => item.slug).join(',') === 'prune-gone' &&
+        (dry.json?.skipped ?? []).some((item) => item.slug === 'prune-network' && item.reason.startsWith('unc:')) &&
+        (dry.json?.skipped ?? []).some((item) => item.slug === 'prune-occupied' && item.reason.startsWith('has-members:')) &&
+        (dry.json?.skipped ?? []).some((item) => item.slug === 'prune-ephemeral' && item.reason.startsWith('ephemeral:')) &&
+        applied.json?.applied === true &&
+        applied.json?.removed?.join(',') === 'prune-gone' &&
+        backupExists &&
+        !registryAfter.workspaces?.['prune-gone'] &&
+        Boolean(registryAfter.workspaces?.['prune-occupied']) &&
+        Boolean(registryAfter.workspaces?.['prune-network']) &&
+        forced.json?.removed?.join(',') === 'prune-occupied' &&
+        !registryForced.workspaces?.['prune-occupied'] &&
+        // Converge already dropped the ephemeral entry; prune never touches it either way.
+        !secondSlugs.includes('prune-gone') &&
+        !secondSlugs.includes('prune-occupied') &&
+        // The offline share must survive the restart: it was never pruned.
+        secondSlugs.includes('prune-network')
+      report(
+        'workspaces: prune keeps UNC/members/ephemeral and removes only dead local cwds',
+        ok,
+        `cwdExists=${aliveEntry?.cwdExists}/${goneView?.cwdExists}/${networkView?.cwdExists}x dry=${(dry.json?.stale ?? []).map((i) => i.slug).join(',')} skipped=${(dry.json?.skipped ?? []).map((i) => `${i.slug}:${String(i.reason).split(':')[0]}`).join(',')} removed=${(applied.json?.removed ?? []).join(',')} backup=${backupExists} afterRestart=${secondSlugs.join(',')}`,
+      )
+    } finally {
+      fs.rmSync(tmpRoot, { recursive: true, force: true })
+    }
+  })
+
   // 224-229. Role white list (T-295): only known role names reach `roles`; title fragments
   // are parked in `rolesUnrecognized`, cleanup is idempotent, and human roles survive it.
   await runCase('roles: a coordinator title contributes no role', async (boot) => {
@@ -6097,7 +6610,7 @@ async function main() {
     const roles = entry?.roles ?? []
     const ok =
       Boolean(entry) &&
-      entry?.coordinator === 'session-coord' &&
+      !entry?.coordinator &&
       !roles.includes('协调 2') &&
       !roles.includes('协调') &&
       (entry?.rolesUnrecognized ?? []).length === 0
@@ -6161,9 +6674,15 @@ async function main() {
     }
   })
 
-  await runCase('roles: a human role survives alongside inferred roles', async (boot) => {
+  // T-mwwdyc7i changes the contract this case used to assert. It used to require that a title
+  // (`mesh · waker`) be merged INTO an explicit roles list; that is title-as-identity, and it is
+  // how a renamed session used to rewrite the registry. The hand-written role must still survive
+  // (T-286), and the title-derived one must now stay out — reported instead of applied.
+  await runCase('roles: an explicit roles list is not overwritten by title derivation', async (boot) => {
     const cwd = path.join(os.tmpdir(), 'Projects', 'roles-human')
+    const logFile = path.join(os.tmpdir(), `waker-roles-human-${process.pid}-${Date.now()}.log`)
     const h = await boot({
+      config: { logFile },
       seedSessions: [{ id: 'session-waker', title: 'mesh · waker', cwd }],
       prepareHome: (home) => {
         const registryDir = path.join(home, '.dsh', 'mesh-waker')
@@ -6175,8 +6694,16 @@ async function main() {
       },
     })
     const entry = registryOf(h).workspaces?.['roles-human']
-    const ok = JSON.stringify(entry?.roles) === JSON.stringify(['custom-role', 'waker'])
-    report('roles: a human role survives alongside inferred roles', ok, `roles=${JSON.stringify(entry?.roles ?? [])}`)
+    const log = fs.readFileSync(logFile, 'utf8')
+    const ok =
+      JSON.stringify(entry?.roles) === JSON.stringify(['custom-role']) &&
+      JSON.stringify(entry?.rolesUnrecognized) === JSON.stringify(['waker']) &&
+      /title-derived roles waker not applied \(roles are registry-explicit\)/.test(log)
+    report(
+      'roles: an explicit roles list is not overwritten by title derivation',
+      ok,
+      `roles=${JSON.stringify(entry?.roles ?? [])} unrecognized=${JSON.stringify(entry?.rolesUnrecognized ?? [])} logged=${/not applied/.test(log)}`,
+    )
   })
 
   await runCase('roles: cleanup is idempotent across restarts', async (boot) => {
@@ -6242,7 +6769,7 @@ async function main() {
     report('coordinator: plain titles still match and body mentions do not', ok, `plain=${isCoordinatorTitle('mesh · 协调')} body=${isCoordinatorTitle('任务（协调会话，abc）：请处理')}`)
   })
 
-  await runCase('coordinator: the newest numbered coordinator wins in the registry', async (boot) => {
+  await runCase('coordinator: a legacy scalar is kept, not overwritten by titles', async (boot) => {
     const cwd = path.join(os.tmpdir(), 'Projects', 'coord2-repo')
     const now = Date.now()
     const h = await boot({
@@ -6260,11 +6787,11 @@ async function main() {
       },
     })
     const entry = registryOf(h).workspaces?.['coord2-repo']
-    const ok = entry?.coordinator === 'session-coord2-new'
-    report('coordinator: the newest numbered coordinator wins in the registry', ok, `coordinator=${entry?.coordinator ?? '-'}`)
+    const ok = entry?.coordinator === 'session-coord2-old'
+    report('coordinator: a legacy scalar is kept, not overwritten by titles', ok, `coordinator=${entry?.coordinator ?? '-'}`)
   })
 
-  await runCase('coordinator: a retired binding is rewritten and logged', async (boot) => {
+  await runCase('coordinator: a legacy scalar is not rewritten by titles', async (boot) => {
     const cwd = path.join(os.tmpdir(), 'Projects', 'coord3-repo')
     const logFile = path.join(os.tmpdir(), `waker-coord3-${process.pid}-${Date.now()}.log`)
     const h = await boot({
@@ -6284,10 +6811,219 @@ async function main() {
     })
     const entry = registryOf(h).workspaces?.['coord3-repo']
     const log = fs.readFileSync(logFile, 'utf8')
+    const ok = entry?.coordinator === 'session-coord3-old' && !/coordinator session-coord3-old ->/.test(log)
+    report('coordinator: a legacy scalar is not rewritten by titles', ok, `coordinator=${entry?.coordinator ?? '-'} rewritten=${/coordinator session-coord3-old ->/.test(log)}`)
+  })
+
+  // ── T-mwwdyc7i: the registry is the identity source; titles are a deprecated last resort ──
+  // The real incident: session-7fa21aa4 (title `mesh · 协调`) kept receiving every unattributed
+  // receipt because it was the only unarchived title-ish session in the repo root. A registered
+  // approval must win over that, and the title path must say so when it is used.
+  const registryWithCoordinator = (cwd, coordinators) => ({
+    machine: 'm',
+    workspaces: { 'reg-ws': { cwd, coordinators, roles: [] } },
+  })
+  const approvedMember = (sessionId, overrides = {}) => ({
+    sessionId,
+    status: 'approved',
+    isPrimary: true,
+    claimedAt: Date.now() - 60_000,
+    approvedBy: 'owner',
+    requestedAt: Date.now() - 120_000,
+    permanent: true,
+    leaseUntil: null,
+    ...overrides,
+  })
+
+  await runCase('receipt: the registry coordinator wins over a title-matching session', async (boot) => {
+    const cwd = path.join(os.tmpdir(), 'Projects', 'reg-wins-repo')
+    const logFile = path.join(os.tmpdir(), `waker-regwin-${process.pid}-${Date.now()}.log`)
+    const h = await boot({
+      config: { logFile, receiptMode: 'queue' },
+      seedSessions: [
+        { id: 'session-reg-target', title: 'worker', cwd },
+        // B: looks like a coordinator, is NOT registered. The old code picked this one.
+        { id: 'session-reg-imposter', title: 'mesh · 协调', cwd },
+        // A: registered primary.
+        { id: 'session-reg-real', title: 'reg lead', cwd },
+      ],
+      prepareHome: (home) => {
+        const dir = path.join(home, '.dsh', 'mesh-waker')
+        fs.mkdirSync(dir, { recursive: true })
+        fs.writeFileSync(
+          path.join(dir, 'workspaces.json'),
+          `${JSON.stringify(registryWithCoordinator(cwd, [approvedMember('session-reg-real')]), null, 2)}\n`,
+        )
+      },
+    })
+    await request(h.base, '/mesh/inject', {
+      method: 'POST',
+      body: { title: 'worker', text: 'registry wins', meta: { taskId: 'T-REG-WIN' } },
+    })
+    h.emit('session/event', { id: 'session-reg-target' }, { type: 'turn/start', turn: 1 })
+    h.emit('session/event', { id: 'session-reg-target' }, { type: 'turn/end', turn: 1, reason: { kind: 'completed' } })
+    const delivered = await waitFor(() => h.state.prompts.find((prompt) => prompt.sessionId === 'session-reg-real'), 4000)
+    const toImposter = h.state.prompts.some((prompt) => prompt.sessionId === 'session-reg-imposter')
+    const row = await request(h.base, '/mesh/tasks/T-REG-WIN')
+    const log = fs.readFileSync(logFile, 'utf8')
     const ok =
-      entry?.coordinator === 'session-coord3-new' &&
-      /coordinator session-coord3-old -> session-coord3-new/.test(log)
-    report('coordinator: a retired binding is rewritten and logged', ok, `coordinator=${entry?.coordinator ?? '-'} logged=${/coordinator session-coord3-old -> session-coord3-new/.test(log)}`)
+      Boolean(delivered) &&
+      !toImposter &&
+      row.json?.task?.requester === 'reg lead' &&
+      /requester inferred from workspace: reg lead \(session-reg-real\) source=registry why=primary/.test(log) &&
+      !/source=title-fallback/.test(log)
+    report(
+      'receipt: the registry coordinator wins over a title-matching session',
+      ok,
+      `deliveredTo=${delivered ? 'session-reg-real' : '-'} imposter=${toImposter} requester=${JSON.stringify(row.json?.task?.requester ?? null)} registry=${/source=registry/.test(log)}`,
+    )
+  })
+
+  await runCase('receipt: an expired lease falls back to the title path and says so', async (boot) => {
+    const cwd = path.join(os.tmpdir(), 'Projects', 'reg-expired-repo')
+    const logFile = path.join(os.tmpdir(), `waker-regexp-${process.pid}-${Date.now()}.log`)
+    const h = await boot({
+      config: { logFile, receiptMode: 'queue' },
+      seedSessions: [
+        { id: 'session-exp-target', title: 'worker', cwd },
+        { id: 'session-exp-coord', title: 'mesh · 协调', cwd },
+      ],
+      prepareHome: (home) => {
+        const dir = path.join(home, '.dsh', 'mesh-waker')
+        fs.mkdirSync(dir, { recursive: true })
+        fs.writeFileSync(
+          path.join(dir, 'workspaces.json'),
+          `${JSON.stringify(
+            registryWithCoordinator(cwd, [
+              approvedMember('session-exp-gone', { isPrimary: true, permanent: false, leaseUntil: Date.now() - 60_000 }),
+            ]),
+            null,
+            2,
+          )}\n`,
+        )
+      },
+    })
+    await request(h.base, '/mesh/inject', {
+      method: 'POST',
+      body: { title: 'worker', text: 'expired lease', meta: { taskId: 'T-REG-EXP' } },
+    })
+    h.emit('session/event', { id: 'session-exp-target' }, { type: 'turn/start', turn: 1 })
+    h.emit('session/event', { id: 'session-exp-target' }, { type: 'turn/end', turn: 1, reason: { kind: 'completed' } })
+    const delivered = await waitFor(() => h.state.prompts.find((prompt) => prompt.sessionId === 'session-exp-coord'), 4000)
+    const log = fs.readFileSync(logFile, 'utf8')
+    const ok =
+      Boolean(delivered) &&
+      /WARN requester inferred from workspace by TITLE \(deprecated, source=title-fallback\): mesh · 协调 \(session-exp-coord\)/.test(log) &&
+      /titles are not identity/.test(log)
+    report(
+      'receipt: an expired lease falls back to the title path and says so',
+      ok,
+      `deliveredTo=${delivered ? 'session-exp-coord' : '-'} deprecatedWarn=${/titles are not identity/.test(log)}`,
+    )
+  })
+
+  await runCase('receipt: several live claims without a primary stay ambiguous and are not guessed', async (boot) => {
+    const cwd = path.join(os.tmpdir(), 'Projects', 'reg-amb-repo')
+    const logFile = path.join(os.tmpdir(), `waker-regamb-${process.pid}-${Date.now()}.log`)
+    const h = await boot({
+      config: { logFile, receiptMode: 'queue' },
+      seedSessions: [
+        { id: 'session-ramb-target', title: 'worker', cwd },
+        { id: 'session-ramb-a', title: 'mesh · 协调', cwd },
+        { id: 'session-ramb-b', title: 'mesh · 协调 2', cwd },
+      ],
+      prepareHome: (home) => {
+        const dir = path.join(home, '.dsh', 'mesh-waker')
+        fs.mkdirSync(dir, { recursive: true })
+        // Two approved, permanent claims and NO primary flag: the loader re-derives isPrimary
+        // from claimedAt, so seeding two primaries cannot survive a round trip. What must not
+        // happen is picking one of them by recency — the registry says "several", not "this one".
+        fs.writeFileSync(
+          path.join(dir, 'workspaces.json'),
+          `${JSON.stringify(
+            registryWithCoordinator(cwd, [
+              approvedMember('session-ramb-a', { isPrimary: false, claimedAt: Date.now() - 200_000 }),
+              approvedMember('session-ramb-b', { isPrimary: false, claimedAt: Date.now() - 100_000 }),
+            ]),
+            null,
+            2,
+          )}\n`,
+        )
+      },
+    })
+    await request(h.base, '/mesh/inject', {
+      method: 'POST',
+      body: { title: 'worker', text: 'two claims', meta: { taskId: 'T-REG-AMB' } },
+    })
+    h.emit('session/event', { id: 'session-ramb-target' }, { type: 'turn/start', turn: 1 })
+    h.emit('session/event', { id: 'session-ramb-target' }, { type: 'turn/end', turn: 1, reason: { kind: 'completed' } })
+    await sleep(600)
+    const toA = h.state.prompts.some((prompt) => prompt.sessionId === 'session-ramb-a')
+    const toB = h.state.prompts.some((prompt) => prompt.sessionId === 'session-ramb-b')
+    const row = await request(h.base, '/mesh/tasks/T-REG-AMB')
+    const log = fs.readFileSync(logFile, 'utf8')
+    const ok =
+      !toA &&
+      !toB &&
+      row.json?.task?.requester === null &&
+      /requester inference ambiguous \(source=registry why=no-primary\)/.test(log) &&
+      /receipt stays file-only/.test(log)
+    report(
+      'receipt: several live claims without a primary stay ambiguous and are not guessed',
+      ok,
+      `toA=${toA} toB=${toB} requester=${String(row.json?.task?.requester)} registryAmbiguous=${/why=no-primary/.test(log)}`,
+    )
+  })
+
+  await runCase('coordinator: liveRequesterOf refuses to pick among several live claims', async () => {
+    const { liveRequesterOf } = await import(pathToFileURL(path.join(REPO, 'plugins', 'mesh-waker', 'lib', 'coordinators.mjs')).href)
+    const now = Date.now()
+    // Two members both flagged primary: the pure helper must report ambiguity, never a winner.
+    const twoPrimaries = liveRequesterOf(
+      {
+        coordinators: [
+          { sessionId: 'session-x', status: 'approved', isPrimary: true, permanent: true, leaseUntil: null },
+          { sessionId: 'session-y', status: 'approved', isPrimary: true, permanent: true, leaseUntil: null },
+        ],
+      },
+      { now },
+    )
+    // No primary flag but two live claims: also ambiguous (do not fall back to recency).
+    const noPrimary = liveRequesterOf(
+      {
+        coordinators: [
+          { sessionId: 'session-x', status: 'approved', isPrimary: false, permanent: true, leaseUntil: null },
+          { sessionId: 'session-y', status: 'approved', isPrimary: false, permanent: true, leaseUntil: null },
+        ],
+      },
+      { now },
+    )
+    // One live primary plus one expired: the live one wins.
+    const oneLive = liveRequesterOf(
+      {
+        coordinators: [
+          { sessionId: 'session-live', status: 'approved', isPrimary: true, permanent: true, leaseUntil: null },
+          { sessionId: 'session-dead', status: 'approved', isPrimary: false, permanent: false, leaseUntil: now - 1000 },
+        ],
+      },
+      { now },
+    )
+    // Nothing live, no legacy scalar: none.
+    const none = liveRequesterOf({ coordinators: [] }, { now })
+    const ok =
+      twoPrimaries.kind === 'ambiguous' &&
+      twoPrimaries.why === 'multiple-primaries' &&
+      noPrimary.kind === 'ambiguous' &&
+      noPrimary.why === 'no-primary' &&
+      oneLive.kind === 'one' &&
+      oneLive.sessionId === 'session-live' &&
+      oneLive.why === 'primary' &&
+      none.kind === 'none'
+    report(
+      'coordinator: liveRequesterOf refuses to pick among several live claims',
+      ok,
+      `twoPrimaries=${twoPrimaries.kind}/${twoPrimaries.why} noPrimary=${noPrimary.kind}/${noPrimary.why} oneLive=${oneLive.kind}/${oneLive.why} none=${none.kind}`,
+    )
   })
 
   await runCase('coordinator: requester inference reaches the numbered coordinator', async (boot) => {
@@ -6308,7 +7044,7 @@ async function main() {
     h.emit('session/event', { id: 'session-coord4-worker' }, { type: 'turn/end', turn: 1, reason: { kind: 'completed' } })
     const delivered = await waitFor(() => h.state.prompts.find((prompt) => prompt.sessionId === 'session-coord4'), 4000)
     const log = fs.readFileSync(logFile, 'utf8')
-    const ok = Boolean(delivered) && /requester inferred from workspace: mesh · 协调 2 \(session-coord4\)/.test(log)
+    const ok = Boolean(delivered) && /WARN requester inferred from workspace by TITLE \(deprecated, source=title-fallback\): mesh · 协调 2 \(session-coord4\)/.test(log)
     report('coordinator: requester inference reaches the numbered coordinator', ok, `deliveredTo=${delivered ? 'session-coord4' : '-'} inferred=${/requester inferred/.test(log)}`)
   })
 
@@ -6335,7 +7071,7 @@ async function main() {
     const prompts = h.state.prompts.filter(
       (prompt) => prompt.sessionId === 'session-coord5-a' || prompt.sessionId === 'session-coord5-b',
     )
-    const ok = settles.length === 1 && prompts.length === 0 && /requester inference ambiguous: 2 coordinator sessions/.test(log)
+    const ok = settles.length === 1 && prompts.length === 0 && /requester inference ambiguous \(source=title-fallback\): 2 candidates/.test(log)
     report('coordinator: indistinguishable candidates stay ambiguous', ok, `receipts=${settles.length} prompts=${prompts.length} ambiguous=${/inference ambiguous/.test(log)}`)
   })
 
@@ -6929,6 +7665,7 @@ async function main() {
   await runCase('lifecycle: the factory body has no free apply() references', async () => {
     const free = factoryFreeRefs(createTaskLifecycle, [
       'pendingTasks',
+      'taskRows',
       'receiptTimers',
       'liveness',
       'assistantText',
@@ -7499,10 +8236,21 @@ async function main() {
       coord.json?.isCoordinator === true &&
       coord.json?.workspace === 'ident-repo' &&
       coord.json?.sessionId === 'session-ident-coord' &&
+      // T-468: the routing-position fields, and the old aliases still agree with them.
+      coord.json?.routingRole === 'primary' &&
+      coord.json?.isPrimaryRouter === true &&
+      coord.json?.primaryRouterSessionId === 'session-ident-coord' &&
+      coord.json?.primaryRouterSessionId === coord.json?.coordinatorSessionId &&
+      coord.json?.isPrimaryRouter === coord.json?.isCoordinator &&
+      worker.json?.routingRole === 'none' &&
+      worker.json?.isPrimaryRouter === false &&
+      worker.json?.primaryRouterSessionId === 'session-ident-coord' &&
       worker.json?.isCoordinator === false &&
       worker.json?.role === 'waker' &&
       worker.json?.coordinatorSessionId === 'session-ident-coord' &&
       plain.json?.isCoordinator === false &&
+      plain.json?.routingRole === 'none' &&
+      plain.json?.primaryRouterSessionId === 'session-ident-coord' &&
       plain.json?.role === null &&
       unknown.json?.ok === false &&
       /session not found/.test(unknown.json?.reason ?? '')
@@ -7540,11 +8288,132 @@ async function main() {
       created.status === 201 &&
       /\[身份\] sessionId=/.test(firstText) &&
       /workspace=ident-create/.test(firstText) &&
-      /isCoordinator=false/.test(firstText) &&
-      /coordinatorSessionId=session-ident-boss/.test(firstText) &&
+      /routingRole=none/.test(firstText) &&
+      /isPrimaryRouter=false/.test(firstText) &&
+      /primaryRouterSessionId=session-ident-boss/.test(firstText) &&
+      !/isCoordinator=/.test(firstText) &&
       all.length === 2 &&
       !secondText.includes('[身份]')
     report('identity: a created session gets the identity line on its first prompt only', ok, `first=${/\[身份\]/.test(firstText)} second=${/\[身份\]/.test(secondText)} prompts=${all.length} snippet=${firstText.slice(0, 220)}`)
+  })
+
+  // ---- T-469: B-tier role injection (role card appended by target title) ----
+
+  const roleCwd = (slug) => {
+    const cwd = fs.mkdtempSync(path.join(os.tmpdir(), `waker-role-${slug}-`))
+    fs.mkdirSync(path.join(cwd, '.worklog', 'roles'), { recursive: true })
+    fs.writeFileSync(path.join(cwd, '.worklog', 'roles', 'docs.md'), '# docs role\n\n只改 docs 范围。\n')
+    return cwd
+  }
+
+  const seedWorker = (h, slug, cwd, role, sessionId) => {
+    const registry = registryOf(h)
+    const entry = registry.workspaces[slug] ?? { cwd }
+    entry.cwd = entry.cwd ?? cwd
+    entry.workers = { ...(entry.workers ?? {}), [role]: { sessionId, cwd } }
+    registry.workspaces[slug] = entry
+    fs.writeFileSync(workspacesFileOf(h), `${JSON.stringify(registry, null, 2)}\n`)
+  }
+
+  await runCase('role card: a configured role file is appended to the injected task', async (boot) => {
+    const cwd = roleCwd('inject')
+    const logFile = path.join(os.tmpdir(), `waker-role-inject-${process.pid}-${Date.now()}.log`)
+    try {
+      const h = await boot({
+        config: { roleInstructions: { docs: '.worklog/roles/docs.md' }, logFile },
+        seedSessions: [{ id: 'session-role-docs', title: 'renamed title', cwd }],
+      })
+      seedWorker(h, 'role-inject', cwd, 'docs', 'session-role-docs')
+      const res = await request(h.base, '/mesh/inject', { method: 'POST', body: { session: 'session-role-docs', text: 'do the thing' } })
+      const text = JSON.stringify(h.state.prompts[0]?.content ?? '')
+      const log = fs.readFileSync(logFile, 'utf8')
+      const ok =
+        res.status === 200 &&
+        /do the thing/.test(text) &&
+        text.includes('## 角色卡（自动注入 · docs）') &&
+        text.includes('只改 docs 范围。') &&
+        /role-card injected role=docs/.test(log)
+      report(
+        'role card: a configured role file is appended to the injected task',
+        ok,
+        `status=${res.status} card=${/角色卡/.test(text)} injectedLog=${/role-card injected/.test(log)}`,
+      )
+    } finally {
+      fs.rmSync(cwd, { recursive: true, force: true })
+    }
+  })
+
+  await runCase('role card: without configuration the prompt is byte-for-byte unchanged', async (boot) => {
+    const h = await boot({
+      config: { injectHeader: false },
+      seedSessions: [{ id: 'session-role-plain', title: 'mesh · docs', cwd: roleCwd('plain') }],
+    })
+    const res = await request(h.base, '/mesh/inject', { method: 'POST', body: { session: 'session-role-plain', text: 'exact body' } })
+    const text = h.state.prompts[0]?.content?.[0]?.text ?? ''
+    const ok = res.status === 200 && text === 'exact body'
+    report('role card: without configuration the prompt is byte-for-byte unchanged', ok, `status=${res.status} text=${JSON.stringify(text).slice(0, 80)}`)
+  })
+
+  await runCase('role card: a missing file is logged and never fails the injection', async (boot) => {
+    const cwd = fs.mkdtempSync(path.join(os.tmpdir(), 'waker-role-missing-'))
+    const logFile = path.join(os.tmpdir(), `waker-role-missing-${process.pid}-${Date.now()}.log`)
+    try {
+      const h = await boot({
+        config: { roleInstructions: { docs: '.worklog/roles/docs.md' }, logFile, injectHeader: false },
+        seedSessions: [{ id: 'session-role-missing', title: 'whatever', cwd }],
+      })
+      seedWorker(h, 'role-missing', cwd, 'docs', 'session-role-missing')
+      const res = await request(h.base, '/mesh/inject', { method: 'POST', body: { session: 'session-role-missing', text: 'still delivered' } })
+      const text = h.state.prompts[0]?.content?.[0]?.text ?? ''
+      const log = fs.readFileSync(logFile, 'utf8')
+      const ok =
+        res.status === 200 &&
+        text === 'still delivered' &&
+        /role-card missing role=docs path=/.test(log) &&
+        !/角色卡（自动注入/.test(text)
+      report('role card: a missing file is logged and never fails the injection', ok, `status=${res.status} missingLog=${/role-card missing/.test(log)}`)
+    } finally {
+      fs.rmSync(cwd, { recursive: true, force: true })
+    }
+  })
+
+  await runCase('role card: an unregistered title gets no injection', async (boot) => {
+    const cwd = roleCwd('nonrole')
+    try {
+      const h = await boot({
+        config: { roleInstructions: { docs: '.worklog/roles/docs.md' } },
+        seedSessions: [{ id: 'session-role-none', title: 'mesh · docs', cwd }],
+      })
+      const res = await request(h.base, '/mesh/inject', { method: 'POST', body: { session: 'session-role-none', text: 'no card here' } })
+      const text = h.state.prompts[0]?.content?.[0]?.text ?? ''
+      const ok = res.status === 200 && !/角色卡（自动注入/.test(text)
+      report('role card: an unregistered title gets no injection', ok, `status=${res.status} card=${/角色卡/.test(text)}`)
+    } finally {
+      fs.rmSync(cwd, { recursive: true, force: true })
+    }
+  })
+
+  await runCase('role card: a created session without registration gets no card', async (boot) => {
+    const cwd = roleCwd('create')
+    try {
+      const h = await boot({
+        config: { roleInstructions: { docs: '.worklog/roles/docs.md' } },
+        seedSessions: [],
+      })
+      const created = await request(h.base, '/mesh/sessions/create', {
+        method: 'POST',
+        body: { title: 'mesh · docs', prompt: 'start work', workspacePath: cwd },
+      })
+      const prompt = h.state.prompts.find((entry) => entry.sessionId === created.json?.sessionId)
+      const text = JSON.stringify(prompt?.content ?? '')
+      const ok =
+        created.status === 201 &&
+        /start work/.test(text) &&
+        !/角色卡（自动注入/.test(text)
+      report('role card: a created session without registration gets no card', ok, `status=${created.status} card=${/角色卡/.test(text)}`)
+    } finally {
+      fs.rmSync(cwd, { recursive: true, force: true })
+    }
   })
 
   // ---- T-395: multi-coordinator claim protocol ----
@@ -7624,7 +8493,13 @@ async function main() {
       entry.coordinators?.length === 2 &&
       identityApproved.json?.isCoordinator === true &&
       identityApproved.json?.isPrimary === false &&
-      identityPrimary.json?.isPrimary === true
+      // T-468: an approved non-primary member reads routingRole='member', not 'primary'.
+      identityApproved.json?.routingRole === 'member' &&
+      identityApproved.json?.isPrimaryRouter === true &&
+      identityApproved.json?.primaryRouterSessionId === 'session-coord-1' &&
+      identityPending.json?.routingRole === 'none' &&
+      identityPrimary.json?.isPrimary === true &&
+      identityPrimary.json?.routingRole === 'primary'
     report('coordinators: a second coordinator is approved and both stay online', ok, `coordinators=${entry.coordinators?.length} identityApproved=${identityApproved.json?.isCoordinator} isPrimary(first)=${identityPrimary.json?.isPrimary}`)
   })
 
@@ -7679,6 +8554,18 @@ async function main() {
       (workspacesView.json?.workspaces?.['coord-lease']?.coordinators?.length ?? 0) === 0 &&
       reclaimed.status === 201
     report('coordinators: an expired lease is not a coordinator and can be claimed again', ok, `identity=${identity.json?.coordinatorStatus} view=${workspacesView.json?.workspaces?.['coord-lease']?.coordinators?.length ?? 0} reclaim=${reclaimed.status}`)
+  })
+
+  await runCase('coordinators: a permanent claim has no expiry and heartbeat keeps it', async (boot) => {
+    const cwd = coordWorkspace('permanent')
+    const h = await boot({ seedSessions: [{ id: 'session-c-perm', title: 'plain perm', cwd }] })
+    seedCoordWorkspace(h, 'coord-perm', cwd)
+    const claimed = await coordPost(h.base, 'claim', { session: 'session-c-perm', slug: 'coord-perm', permanent: true })
+    const member = registryOf(h).workspaces?.['coord-perm']?.coordinators?.[0]
+    const hb = await coordPost(h.base, 'heartbeat', { session: 'session-c-perm', slug: 'coord-perm' })
+    const memberAfter = registryOf(h).workspaces?.['coord-perm']?.coordinators?.[0]
+    const ok = claimed.status === 201 && member?.leaseUntil === null && hb.status === 200 && memberAfter?.leaseUntil === null
+    report('coordinators: a permanent claim has no expiry and heartbeat keeps it', ok, `claim=${claimed.status} hb=${hb.status} lease=${JSON.stringify(member?.leaseUntil)} afterHb=${JSON.stringify(memberAfter?.leaseUntil)}`)
   })
 
   await runCase('coordinators: a duplicate claim is refused with the current list', async (boot) => {
@@ -8380,6 +9267,47 @@ async function main() {
     )
   })
 
+  // 2026-11-23 dogfood 实测的缺陷：digestDelivery:on + mode:queue 的派单原先绕过工作区锁
+  // ——任务直接进 digest 调度并在锁内被投递执行，而返回体照旧带 waitingLock 与「queued as
+  // waiting-lock」的 warning，调用方据此以为 worktree 没被并发触碰。锁必须优先于 digest：
+  // digest 只决定**投递时机**，不能凌驾并发保护。
+  await runCase('lock: digestDelivery never bypasses the workspace lock', async (boot) => {
+    const cwd = path.join(os.tmpdir(), 'Projects', 'lock-ws-digest')
+    const h = await boot({
+      config: { workspaceLockTtlMs: 60000, digestDelivery: 'on', digestIdleDebounceMs: 50 },
+      seedSessions: [
+        { id: 'session-lock-holder-d', title: 'holder d', cwd },
+        { id: 'session-lock-worker-d', title: 'worker d', cwd },
+        { id: 'session-lock-dispatch-d', title: 'dispatch d', cwd },
+      ],
+    })
+    await waitFor(() => h.state.tools.length > 0, 5000)
+    const lockTool = h.state.tools.find((entry) => entry.name === 'mesh_lock')
+    const dispatchTool = h.state.tools.find((entry) => entry.name === 'mesh_dispatch')
+    const acquired = await lockTool.execute({ action: 'acquire' }, { sessionId: 'session-lock-holder-d' })
+    const queued = await dispatchTool.execute(
+      { target: 'session-lock-worker-d', text: 'digest while locked', taskId: 'T-lock-digest' },
+      { sessionId: 'session-lock-dispatch-d' },
+    )
+    const row = await request(h.base, '/mesh/tasks/T-lock-digest')
+    // 关键断言：锁期内既不投递、也不宣称进了 digest
+    await new Promise((resolve) => setTimeout(resolve, 250))
+    const promptsWhileLocked = h.state.prompts.length
+    const ok =
+      acquired.ok === true &&
+      queued.ok === true &&
+      queued.waitingLock?.workspace === acquired.workspace &&
+      queued.digestQueued !== true &&
+      promptsWhileLocked === 0 &&
+      row.json?.task?.status === 'waiting-lock'
+    report(
+      'lock: digestDelivery never bypasses the workspace lock',
+      ok,
+      `waitingLock=${queued.waitingLock?.workspace ?? '-'} digestQueued=${queued.digestQueued ?? '-'} promptsWhileLocked=${promptsWhileLocked} rowStatus=${row.json?.task?.status ?? '-'}`,
+    )
+    await lockTool.execute({ action: 'release' }, { sessionId: 'session-lock-holder-d' })
+  })
+
   await runCase('lock: an expired lock releases the queue automatically', async (boot) => {
     const cwd = path.join(os.tmpdir(), 'Projects', 'lock-ws-c')
     const h = await boot({
@@ -8492,7 +9420,9 @@ async function main() {
     }
   })
 
-  await runCase('delivery: an unbound conversation with a legacy inbox session stays deferred', async (boot) => {
+  // T-490: same change as above — a legacy inbox entry with no delivery binding is parked
+  // (read + queued) instead of left unread forever, which is what made pull loop on it.
+  await runCase('delivery: an unbound conversation with a legacy inbox session is parked', async (boot) => {
     const conversation = `conv-restart-unbound-${Date.now()}`
     const logFile = path.join(os.tmpdir(), `waker-unbound-${process.pid}-${Date.now()}.log`)
     const createdAt = Date.now() - 60_000
@@ -8505,12 +9435,13 @@ async function main() {
       h = await boot({
         seedSessions: [{ id: 'session-legacy-inbox-2', title: 'legacy inbox 2' }],
         conversations: { [conversation]: { sessionId: 'session-legacy-inbox-2', createdAt, wakes: 3, title: 'old inbox' } },
-        config: { logFile, hubUrl: fake.url, pollIntervalMs: 5000, pollBusyIntervalMs: 1000, pollIdleIntervalMs: 5000 },
+        // T-mwzfxyb7: auto-create is the default now; this case pins the park branch it tests.
+        config: { logFile, hubUrl: fake.url, pollIntervalMs: 5000, pollBusyIntervalMs: 1000, pollIdleIntervalMs: 5000, unboundDeliveryMode: 'park' },
       })
       const decision = await waitFor(() => {
         if (!fs.existsSync(logFile)) return null
         const text = fs.readFileSync(logFile, 'utf8')
-        return /target=deferred reason=unbound/.test(text) ? text : null
+        return /target=parked reason=unbound/.test(text) ? text : null
       }, 15000)
       const conversations = JSON.parse(fs.readFileSync(h.conversationsPath, 'utf8'))
       const entry = conversations[conversation] ?? {}
@@ -8518,12 +9449,13 @@ async function main() {
         Boolean(decision) &&
         h.state.created.length === 0 &&
         h.state.prompts.length === 0 &&
-        fake.unread.length === 1 &&
-        fake.readIds.length === 0 &&
+        // T-490: parked means the messages were read and queued, so pull cannot loop on them.
+        fake.unread.length === 0 &&
+        fake.readIds.includes('m-unbound-1') &&
         entry.sessionId === 'session-legacy-inbox-2' &&
         entry.createdAt === createdAt
       report(
-        'delivery: an unbound conversation with a legacy inbox session stays deferred',
+        'delivery: an unbound conversation with a legacy inbox session is parked',
         ok,
         `created=${h.state.created.length} prompts=${h.state.prompts.length} unread=${fake.unread.length} read=${fake.readIds.length} sessionId=${entry.sessionId ?? '-'} createdAt=${entry.createdAt ?? '-'}`,
       )
@@ -8544,12 +9476,13 @@ async function main() {
     try {
       h = await boot({
         seedSessions: [{ id: 'session-bind-target', title: 'bind target' }],
-        config: { logFile, hubUrl: fake.url, pollIntervalMs: 5000, pollBusyIntervalMs: 1000, pollIdleIntervalMs: 5000 },
+        // T-mwzfxyb7: park first, then bind — auto-create would already have delivered it.
+        config: { logFile, hubUrl: fake.url, pollIntervalMs: 5000, pollBusyIntervalMs: 1000, pollIdleIntervalMs: 5000, unboundDeliveryMode: 'park' },
       })
       const deferred = await waitFor(() => {
         if (!fs.existsSync(logFile)) return null
         const text = fs.readFileSync(logFile, 'utf8')
-        return /target=deferred reason=unbound/.test(text) ? text : null
+        return /target=parked reason=unbound/.test(text) ? text : null
       }, 15000)
       const bound = await request(h.base, '/mesh/bind', {
         method: 'POST',
@@ -8564,9 +9497,10 @@ async function main() {
         bound.json?.deliverTo === 'session-bind-target' &&
         Boolean(delivered) &&
         conversations[conversation]?.deliverTo === 'session-bind-target' &&
-        // Backfill replays history as context; it is not a read (the message stays unread).
-        fake.unread.length === 1 &&
-        fake.readIds.length === 0
+        // T-490: parked mail is already read, yet backfill still replays it — proof that the
+        // replay reads hub history rather than depending on read_at. That independence is what
+        // makes parking safe: marking read can no longer strand a message.
+        fake.readIds.includes('m-bind-1')
       report(
         'delivery: binding after a deferred message backfills it into the session',
         ok,
@@ -8575,6 +9509,101 @@ async function main() {
     } finally {
       if (h) h.close()
       await fake.close()
+    }
+  })
+
+  // ---- T-429: DSH owns the session title; the index is only a creation-time snapshot ----
+  const writeProjcacheTitle = (home, sessionId, title) => {
+    // The plugin derives the DSH base from MESH_WAKER_SESSIONS_ROOT's parent (production:
+    // ~/.dsh); in the harness sessions root is <tmp>/sessions, so the base is <tmp>.
+    const base = path.dirname(home)
+    const dir = path.join(base, 'storages', 'session_projcache', 'sessions')
+    fs.mkdirSync(dir, { recursive: true })
+    fs.writeFileSync(path.join(dir, `${sessionId}.json`), JSON.stringify({ record: { rows: { title: { val: title } } } }))
+  }
+
+  await runCase('titles: the DSH projcache title wins over the sessions index', async (boot) => {
+    const sessionId = 'session-title-dsh'
+    const h = await boot({
+      seedSessions: [{ id: sessionId, title: '虾酱 · 协调' }],
+      prepareHome: (home) => writeProjcacheTitle(home, sessionId, '虾酱 · worker'),
+    })
+    const listed = await request(h.base, '/mesh/sessions')
+    const entry = (listed.json?.sessions ?? []).find((session) => session.id === sessionId)
+    const ok = entry?.title === '虾酱 · worker' && entry?.titleSource === 'dsh' && entry?.titleStale === true
+    report('titles: the DSH projcache title wins over the sessions index', ok, `title=${entry?.title ?? '-'} source=${entry?.titleSource ?? '-'} stale=${entry?.titleStale ?? false}`)
+  })
+
+  await runCase('titles: a missing projcache row falls back to the cached title', async (boot) => {
+    const sessionId = 'session-title-cached'
+    const h = await boot({ seedSessions: [{ id: sessionId, title: 'only in index' }] })
+    const listed = await request(h.base, '/mesh/sessions')
+    const entry = (listed.json?.sessions ?? []).find((session) => session.id === sessionId)
+    const ok = entry?.title === 'only in index' && entry?.titleSource === 'cached' && entry?.titleStale === undefined
+    report('titles: a missing projcache row falls back to the cached title', ok, `title=${entry?.title ?? '-'} source=${entry?.titleSource ?? '-'} stale=${entry?.titleStale ?? false}`)
+  })
+
+  await runCase('titles: a stale title refuses title routing and names the session id', async (boot) => {
+    const sessionId = 'session-title-stale'
+    const logFile = path.join(os.tmpdir(), `waker-titles-${process.pid}-${Date.now()}.log`)
+    const h = await boot({
+      seedSessions: [{ id: sessionId, title: 'old name' }],
+      prepareHome: (home) => writeProjcacheTitle(home, sessionId, 'new name'),
+      config: { logFile },
+    })
+    const byTitle = await request(h.base, '/mesh/inject', { method: 'POST', body: { title: 'old name', text: 'should be refused' } })
+    const byId = await request(h.base, '/mesh/inject', { method: 'POST', body: { session: sessionId, text: 'by id is fine' } })
+    const logText = fs.existsSync(logFile) ? fs.readFileSync(logFile, 'utf8') : ''
+    const error = String(byTitle.json?.error ?? '')
+    const ok =
+      byTitle.status >= 400 &&
+      /已过期/.test(error) &&
+      error.includes(sessionId) &&
+      byId.status === 200 &&
+      h.state.prompts.length === 1 &&
+      new RegExp(`title stale ${sessionId} index=old name dsh=new name`).test(logText)
+    report(
+      'titles: a stale title refuses title routing and names the session id',
+      ok,
+      `byTitle=${byTitle.status} byId=${byId.status} prompts=${h.state.prompts.length} logStale=${/title stale/.test(logText)}`,
+    )
+  })
+
+  // T-mwxcog4: the unread watchdog must actually run in a hub-mode process. The classifier
+  // was always right — what was broken was the wiring: a three-arg clampInterval produced
+  // NaN for the interval and the threshold, so `unreadWatchdogMs > 0` was false and neither
+  // timer was ever registered. `checkedAt` staying null is the observable symptom.
+  await runCase('unread watchdog: a hub-mode process actually runs the reconciliation', async (boot) => {
+    const fake = await startFakeHub({ token: 'tok-' + 'selftest' })
+    let h = null
+    try {
+      h = await boot({
+        config: {
+          hubUrl: fake.url,
+          unreadWatchdogMs: 60_000,
+          unreadOverdueMs: 60_000,
+        },
+      })
+      const seen = await waitFor(async () => {
+        const status = await request(h.base, '/mesh/status')
+        return status.json?.overdueUnread?.checkedAt ? status.json.overdueUnread : null
+      }, 20000)
+      const status = await request(h.base, '/mesh/status')
+      const ok =
+        Boolean(seen) &&
+        Number.isFinite(seen.checkedAt) &&
+        seen.checkedAt > 0 &&
+        Number.isFinite(seen.count) &&
+        seen.count === 0
+      report(
+        'unread watchdog: a hub-mode process actually runs the reconciliation',
+        ok,
+        `checkedAt=${seen?.checkedAt ?? 'null'} count=${seen?.count ?? '-'} ` +
+        `lastError=${status.json?.overdueUnread?.lastError ?? '-'} hub=${status.json?.hubConnected}`,
+      )
+    } finally {
+      h?.close?.()
+      await fake.close?.()
     }
   })
 

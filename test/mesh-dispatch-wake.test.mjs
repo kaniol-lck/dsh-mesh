@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict'
-import { spawn } from 'node:child_process'
+import { spawn, spawnSync } from 'node:child_process'
 import { mkdirSync, mkdtempSync, writeFileSync } from 'node:fs'
 import { createServer } from 'node:http'
 import os from 'node:os'
@@ -87,17 +87,17 @@ const sessions = [
   { id: 'session-arch', title: 'mesh · 协调 2', archived: true, live: true },
 ]
 
-test('wake: --dry-run by title resolves one active session and sends nothing', async () => {
+test('wake: --dry-run by title is refused, with a session hint', async () => {
   const { dir, indexFile, wakeTarget } = fixtureIndex()
   await withWaker(sessions, async ({ base, calls }) => {
     const result = await run(
       { MESH_WAKER_URL: base, MESH_SESSIONS_INDEX: indexFile, MESH_WAKE_TARGET: wakeTarget },
       ['--wake', '--title', 'mesh · 协调', '--text', '[WAKE] probe', '--dry-run', '--repo', dir],
     )
-    assert.equal(result.code, 0, result.stdout + result.stderr)
-    assert.match(result.stdout, /dry-run: session=session-coord/)
-    assert.match(result.stdout, /未投递/)
-    assert.equal(calls.post, 0, 'dry-run must not POST')
+    assert.equal(result.code, 2, result.stdout + result.stderr)
+    assert.match(result.stderr, /--title 已移除/)
+    assert.match(result.stderr, /--session/)
+    assert.equal(calls.post, 0, 'refused title must not POST')
   })
 })
 
@@ -115,31 +115,54 @@ test('wake: --dry-run with --session makes no requests at all', async () => {
   })
 })
 
-test('wake: a title that only matches archived sessions fails with an actionable hint', async () => {
+test('wake: --title is refused even for archived sessions', async () => {
   const { dir, indexFile, wakeTarget } = fixtureIndex()
   await withWaker(sessions, async ({ base, calls }) => {
     const result = await run(
       { MESH_WAKER_URL: base, MESH_SESSIONS_INDEX: indexFile, MESH_WAKE_TARGET: wakeTarget },
       ['--wake', '--title', 'mesh · 协调 2', '--text', '[WAKE] probe', '--dry-run', '--repo', dir],
     )
-    assert.notEqual(result.code, 0, result.stdout + result.stderr)
-    assert.match(result.stderr, /only matches archived/)
-    assert.match(result.stderr, /--session/)
+    assert.equal(result.code, 2, result.stdout + result.stderr)
+    assert.match(result.stderr, /--title 已移除/)
     assert.equal(calls.post, 0)
   })
 })
 
-test('wake: --coordinator picks the live coordinator and skips archived ones', async () => {
+// 行为变更（owner 2026-11-17）：--coordinator 不再按标题前缀找会话，改读注册表的
+// `coordinator` 字段（session id）。这条用例验证「标题里有协调字样但注册表指向别处」时，
+// 用的是注册表的值——即标题不参与寻址。
+test('wake: --coordinator resolves from the registry coordinator field, not from titles', async () => {
   const { dir, indexFile, wakeTarget } = fixtureIndex()
-  await withWaker(sessions, async ({ base, calls }) => {
-    const result = await run(
-      { MESH_WAKER_URL: base, MESH_SESSIONS_INDEX: indexFile, MESH_WAKE_TARGET: wakeTarget },
-      ['--wake', '--coordinator', 'mesh', '--text', '[WAKE] probe', '--dry-run', '--repo', dir],
-    )
-    assert.equal(result.code, 0, result.stdout + result.stderr)
-    assert.match(result.stdout, /session=session-coord/)
-    assert.equal(calls.post, 0)
-  })
+  await withWaker(
+    sessions,
+    async ({ base }) => {
+      const result = await run(
+        { MESH_WAKER_URL: base, MESH_SESSIONS_INDEX: indexFile, MESH_WAKE_TARGET: wakeTarget },
+        ['--wake', '--coordinator', 'mesh', '--text', '[WAKE] probe', '--dry-run', '--repo', dir],
+      )
+      assert.equal(result.code, 0, result.stdout + result.stderr)
+      // 注册表说 registry-session，就投给 registry-session；标题里的 session-coord 不被采用。
+      assert.match(result.stdout, /session=session-registry/)
+    },
+    { workspaces: { mesh: { cwd: dir, coordinator: 'session-registry' } } },
+  )
+})
+
+test('wake: --coordinator refuses when the registry has no usable coordinator', async () => {
+  const { dir, indexFile, wakeTarget } = fixtureIndex()
+  await withWaker(
+    sessions,
+    async ({ base }) => {
+      const result = await run(
+        { MESH_WAKER_URL: base, MESH_SESSIONS_INDEX: indexFile, MESH_WAKE_TARGET: wakeTarget },
+        ['--wake', '--coordinator', 'mesh', '--text', '[WAKE] probe', '--dry-run', '--repo', dir],
+      )
+      assert.notEqual(result.code, 0)
+      assert.match(result.stderr, /没有登记可用的 coordinator/)
+      assert.match(result.stderr, /--session/)
+    },
+    { workspaces: { mesh: { cwd: dir } } },
+  )
 })
 
 test('wake: a real send posts once and the 60s dedupe suppresses the second', async () => {
@@ -171,9 +194,10 @@ test('wake: no target and no --create exits 2 with the three explicit options', 
   })
 })
 
-test('wake: no target with --create makes <slug> · 协调 <n>, verifies workspacePath and injects', async () => {
+// 行为变更（owner 2026-11-17）：通用协调会话模型废弃，--create 不再生成 `<slug> · 协调 <n>`。
+// 这条用例从「断言新标题」改为「断言拒绝」，并且验证它**没有**发出任何创建请求。
+test('wake: --create is refused (generic coordinator sessions are retired)', async () => {
   const { dir, indexFile, wakeTarget } = fixtureIndex()
-  const createdTitle = `${path.basename(dir)} · 协调 2`
   await withWaker(
     sessions,
     async ({ base, calls }) => {
@@ -181,13 +205,21 @@ test('wake: no target with --create makes <slug> · 协调 <n>, verifies workspa
         { MESH_WAKER_URL: base, MESH_SESSIONS_INDEX: indexFile, MESH_WAKE_TARGET: wakeTarget },
         ['--wake', '--create', '--text', '[WAKE] probe', '--repo', dir],
       )
-      assert.equal(result.code, 0, result.stdout + result.stderr)
-      assert.match(result.stdout, /session=session-created/)
-      assert.match(result.stdout, /created=true/)
-      assert.match(result.stdout, new RegExp(`workspacePath=`))
-      assert.equal(calls.create, 1)
-      assert.equal(calls.post, 1)
+      assert.equal(result.code, 2, result.stdout + result.stderr)
+      assert.match(result.stderr, /--create 已移除/)
+      assert.match(result.stderr, /--session/)
+      assert.equal(calls.create, 0, 'refused --create must not create a session')
+      assert.equal(calls.post, 0, 'refused --create must not inject')
     },
-    { workspaces: { 'demo-ws': { cwd: dir } }, createdTitle, workspacePath: dir },
+    { workspaces: { 'demo-ws': { cwd: dir } } },
   )
+})
+
+test('--help documents --expect-branch with dev and warning semantics', () => {
+  const result = spawnSync(process.execPath, [SCRIPT, '--help'], { encoding: 'utf8' })
+  assert.equal(result.status, 0, result.stderr)
+  for (const needle of ['--expect-branch', 'dev', 'warning']) {
+    assert.ok(result.stdout.includes(needle), `--help is missing ${needle}`)
+  }
+  assert.match(result.stdout, /no default/i)
 })

@@ -13,19 +13,26 @@ const TOOL_SCHEMA_TYPES = new Set(['object', 'array', 'string', 'number', 'integ
 export const MESH_DISPATCH_TOOL = {
   name: 'mesh_dispatch',
   description:
-    'Dispatch a task text into another local DSH session (same machine, no hub). target = session id, full title, or a unique title substring. ' +
+    'Send work to another session. ONE entry for both cases — the plugin routes it for you: ' +
+    'target = a local session (id / unique title substring) → injected locally; target = a known remote agent name (another machine) → ' +
+    'sent over the hub. Never hand-pick between "local" and "hub" yourself; that choice is the source of past mistakes. ' +
     'Returns immediately with taskId; do NOT poll or wait for the result — the waker writes a receipt when that turn ends (file by default). ' +
     'Pass the same batchId for several tasks to get exactly one aggregate notice after all of them finish (batch barrier). ' +
     'Pass a thread id to group follow-ups: once bound, a later dispatch may omit target and goes to the same session. ' +
     'Set createIfMissing:true to create the session when target does not resolve. A created session always lives in a workspace: it inherits the caller session\u2019s cwd by default, or the absolute path you pass as workspacePath; a cross-workspace create is refused. ' +
     'requester names the session that should receive the receipt (usually passed by the CLI; models may omit it).',
   parameters: {
-    target: { type: 'string', description: 'Session id, full title, or a unique title substring. Required unless a known `thread` is given.' },
+    target: {
+      type: 'string',
+      description:
+        'Session id / unique title substring (local dispatch), or a registered remote agent name such as "hermes" (hub dispatch). ' +
+        'Required unless a known `thread` is given. There is no "send to myself": this machine\u2019s own agent id is never a valid target — name the session instead.',
+    },
     text: { type: 'string', required: true, description: 'Task text, delivered verbatim after a one-line [TASK …] header (max 64 KiB).' },
     workspacePath: {
       type: 'string',
       description:
-        'Absolute workspace path for a session created by createIfMissing (e.g. D:\\projects\\proj). Omit to inherit the caller session\u2019s workspace. Refused when it points at a different workspace than the caller\u2019s.',
+        'Absolute workspace path for a session created by createIfMissing, e.g. /path/to/workspace (any platform-absolute form works, including a drive-qualified path on Windows). Omit to inherit the caller session\u2019s workspace. Refused when it points at a different workspace than the caller\u2019s.',
     },
     cwd: { type: 'string', description: 'Alias of workspacePath (absolute path).' },
     thread: {
@@ -48,7 +55,7 @@ export const MESH_DISPATCH_TOOL = {
     mode: { type: 'string', enum: ['queue', 'steer'], description: 'queue (default) or steer.' },
     taskId: { type: 'string', description: 'Receipt task id; a T-<base36 timestamp> is generated when omitted.' },
     batchId: { type: 'string', description: 'Batch barrier id: one aggregate receipt after every task ends.' },
-    receipt: { type: 'string', enum: ['file', 'queue', 'wake'], description: 'Override the plugin receipt mode.' },
+    receipt: { type: 'string', enum: ['file', 'queue', 'wake'], description: 'Override the plugin receipt mode. Omit to inherit it — the default is queue (the requester gets notified; with receiptDigest on, via the merged digest). Use file for a quiet, JSONL-only receipt with no notification.' },
     receiptSummary: {
       type: 'boolean',
       description:
@@ -112,6 +119,9 @@ export const DISPATCH_OUTPUT = {
       // T-402 fields: always present, null when unknown (declared so the contract is explicit).
       workspacePath: { oneOf: [{ type: 'string' }, { type: 'null' }] },
       workspace: { oneOf: [{ type: 'string' }, { type: 'null' }] },
+      // T-mws1zens: the ledger tier the task row was actually written to.
+      ledgerScope: { oneOf: [{ type: 'string' }, { type: 'null' }] },
+      ledgerWorkspace: { oneOf: [{ type: 'string' }, { type: 'null' }] },
       // Dispatch-time git snapshot (T-416); null when the target cwd is not a git repo.
       git: {
         oneOf: [
@@ -159,12 +169,16 @@ export const ASK_OUTPUT = {
 export const MESH_COMPLETE_TOOL = {
   name: 'mesh_complete',
   description:
-    'Declare the outcome of a task dispatched to THIS session. status done|partial|blocked settles the task immediately with source=declared; summary is your own ≤300-char summary for the receipt file. Unknown tasks, tasks of other sessions, and already-settled tasks are rejected (already-settled returns alreadySettled:true). Tasks that never call this still settle from turn/end with source=observed.',
+    'Declare the outcome of a task dispatched to THIS session. status done|partial|blocked settles the task immediately with source=declared; summary is your own ≤300-char summary for the receipt file. For a consultation — a task whose deliverable IS the answer — pass the full text as answer: it is stored in the receipt and served as receiptAnswer by GET /mesh/tasks/<id>, while the notice the dispatcher receives carries the summary plus one line saying where to read the whole answer. answer is optional and bounded (20k chars; beyond that it is cut and flagged answerTruncated). Unknown tasks, tasks of other sessions, and already-settled tasks are rejected (already-settled returns alreadySettled:true). Tasks that never call this still settle from turn/end with source=observed. Use it to REPORT ON A TASK, not as a chat channel: do not manufacture a task with mesh_dispatch just to say one sentence, and do not write progress narration into summary/detail — there is no local note primitive yet, so if you only need to tell the dispatcher something, say so plainly in your turn instead of inventing a task.',
   parameters: {
     taskId: { type: 'string', required: true, description: 'Task id from the [TASK …] header.' },
     status: { type: 'string', required: true, enum: ['done', 'partial', 'blocked'], description: 'done | partial | blocked' },
     summary: { type: 'string', description: 'Your own summary (≤300 chars), stored in receipts.jsonl only.' },
     detail: { type: 'string', description: 'One-line reason when blocked (goes into the receipt reasonDetail).' },
+    answer: {
+      type: 'string',
+      description: 'Full answer text for a consultation task (bounded at 20k chars). Stored in the receipt and returned as receiptAnswer by GET /mesh/tasks/<id>; the dispatcher notice says where to read it. Omit for ordinary work tasks — summary alone is then exactly as before.',
+    },
   },
   required: ['taskId', 'status'],
 }
@@ -179,7 +193,11 @@ export const COMPLETE_OUTPUT = {
       receiptStatus: { type: 'string' },
       source: { type: 'string' },
       alreadySettled: { type: 'boolean' },
+      // T-mwtaoe4s: which row status a declaration just settled (lost/pending/started/waiting-lock).
+      recovered: { type: 'boolean' },
+      declaredRowStatus: { type: 'string' },
       summary: { type: 'string' },
+      answerChars: { type: 'number' },
     },
     required: ['ok', 'taskId', 'status'],
   },
@@ -223,6 +241,10 @@ export const THREAD_OUTPUT = {
             // predate a field: the host rejects null under `type: string` (T-413).
             targetSessionId: { oneOf: [{ type: 'string' }, { type: 'null' }] },
             targetTitle: { oneOf: [{ type: 'string' }, { type: 'null' }] },
+            settledAt: { oneOf: [{ type: 'number' }, { type: 'null' }] },
+            receiptStatus: { oneOf: [{ type: 'string' }, { type: 'null' }] },
+            receiptNotifiedAt: { oneOf: [{ type: 'number' }, { type: 'null' }] },
+            receiptNotifyCount: { type: 'number' },
             count: { type: 'number' },
             lastTaskId: { oneOf: [{ type: 'string' }, { type: 'null' }] },
             updatedAt: { oneOf: [{ type: 'number' }, { type: 'null' }] },
@@ -237,6 +259,49 @@ export const THREAD_OUTPUT = {
   render: (_args, value) => [{ type: 'text', text: JSON.stringify(value) }],
 }
 
+
+/**
+ * Rebind an inbound conversation's delivery target (T-mwzfxyb7).
+ *
+ * Distinct from mesh_thread on purpose: a thread groups TASK work ("the same line of work"), while
+ * a conversation is the hub-side dialogue id that inbound mail arrives under. Rebinding a
+ * conversation redirects where its mail lands; it does not touch tasks at all.
+ *
+ * Calling it with no `to` binds the conversation to the calling session — the self-takeover path
+ * for a session that was auto-created for a conversation which really belongs elsewhere.
+ */
+export const MESH_REBIND_TOOL = {
+  name: 'mesh_rebind',
+  description:
+    'Point an inbound conversation at a session. conversation is the hub conversation id from the inbound message. With no to, it binds to the CALLING session — use that when this session was auto-created for a conversation that belongs elsewhere. With to, it binds to that session id or title (unresolvable is an error, never a silent no-op). replay:true also delivers the conversation backlog parked in unbound.jsonl into the new target and clears it, then marks those messages read. deliverRole names a role instead of a session (for example waker): when the bound session dies the conversation follows whoever holds that role now, per the workspace role projection pushed by rotate-session. Rebinding a conversation that already points at a live session is allowed (the caller may know better) but is always logged with old→new and the caller. Boundary: mesh_thread manages TASK threads; mesh_rebind manages where INBOUND conversations are delivered.',
+  parameters: {
+    conversation: { type: 'string', required: true, description: 'Hub conversation id (the value the inbound message carried).' },
+    to: { type: 'string', description: 'Target session id or title. Omit to bind to the calling session.' },
+    replay: { type: 'boolean', description: 'After binding, deliver the parked backlog for this conversation into the target and clear it.' },
+    deliverRole: { type: 'string', description: 'Role this conversation follows when its session dies (e.g. waker). Empty string clears it.' },
+  },
+  required: ['conversation'],
+}
+
+export const REBIND_OUTPUT = {
+  schema: {
+    type: 'object',
+    properties: {
+      ok: { type: 'boolean' },
+      conversation: { type: 'string' },
+      sessionId: { oneOf: [{ type: 'string' }, { type: 'null' }] },
+      previousSessionId: { oneOf: [{ type: 'string' }, { type: 'null' }] },
+      rebound: { type: 'boolean' },
+      replayed: { type: 'number' },
+      cleared: { type: 'number' },
+      pendingUnbound: { type: 'number' },
+      deliverRole: { oneOf: [{ type: 'string' }, { type: 'null' }] },
+    },
+    required: ['ok', 'conversation', 'sessionId'],
+  },
+  render: (_args, value) => [{ type: 'text', text: JSON.stringify(value) }],
+}
+
 /**
  * Stop the turn behind a dispatched task (T-403). This is NOT session deletion: the session
  * stays alive so it can receive the next task. Deleting a session remains /mesh/sessions/delete.
@@ -247,11 +312,16 @@ export const MESH_CANCEL_TOOL = {
     'Stop the running turn of a dispatched task (or of an explicit session) and settle its receipt as aborted. ' +
     'Pass task (task id) or session (session id / exact title / unique title substring); at least one is required, and both must resolve to the same session. ' +
     'This stops the turn only: the session stays alive and is NOT deleted or archived — use /mesh/sessions/delete to remove a session. ' +
-    'Returns turnWasOpen/turnStopped/sessionLive and the receipt status; 404 for an unknown task, 409 when there is nothing to cancel.',
+    'Returns turnWasOpen/turnStopped/sessionLive and the receipt status; 404 for an unknown task, 409 when there is nothing to cancel. ' +
+    'dryRun:true answers the same question WITHOUT stopping anything: it returns turnWasOpen/turn/sessionLive and changes no state — no cancel, no receipt, no task row. Use it to check whether a session is still running.',
   parameters: {
     task: { type: 'string', description: 'Task id whose target session should be stopped (e.g. T-mwasu2ot).' },
     session: { type: 'string', description: 'Session id, exact title, or a unique title substring to stop.' },
     reason: { type: 'string', description: 'Short reason recorded in the receipt (reasonDetail: "cancelled by <caller>: <reason>").' },
+    dryRun: {
+      type: 'boolean',
+      description: 'Read-only probe: report whether a turn is running here and change nothing (no cancel, no receipt, no row update). Defaults to false — the real cancel.',
+    },
   },
   required: [],
 }
@@ -266,6 +336,8 @@ export const CANCEL_OUTPUT = {
       sessionId: { type: 'string' },
       by: { type: 'string' },
       turnWasOpen: { type: 'boolean' },
+      dryRun: { type: 'boolean' },
+      turn: { type: 'number' },
       turnStopped: { type: 'boolean' },
       sessionLive: { type: 'boolean' },
       taskStatus: { type: 'string' },
@@ -328,6 +400,108 @@ export const LOCK_OUTPUT = {
       },
     },
     required: ['ok', 'action', 'workspace'],
+  },
+  render: (_args, value) => [{ type: 'text', text: JSON.stringify(value) }],
+}
+
+/** Board-side task listing for the session that received the work (T-459). */
+export const MESH_TASKS_TOOL = {
+  name: 'mesh_tasks',
+  description:
+    'List tasks dispatched to this session (or an explicit session). status=unacked (default) lists tasks that are unacked and not closed, so it is the board a digest points at: open tasks plus settled tasks whose receipt is still unacked (receiptDigest); status=all lists every task of the session. Every row carries requester (the dispatcher session id — the address to reply to), requesterTitle (null when that session is gone or archived) and targetSessionId, so "who sent me this?" is answered here instead of by asking a human. include=text adds each task body, and a body whose file is gone comes back with textMissing:true instead of failing. count is the number of returned rows and unackedCount is how many of those rows are unacked — both computed from the same list.',
+  parameters: {
+    session: { type: 'string', description: 'Session id to inspect (coordinator use); defaults to the calling session.' },
+    include: { type: 'string', enum: ['meta', 'text'], description: 'meta (default) = ids/titles; text also returns each task body.' },
+    status: {
+      type: 'string',
+      enum: ['unacked', 'all'],
+      description: 'unacked (default) = ackedAt empty and (not settled, or settled with an unacked receipt digest); all = every task of the session.',
+    },
+    limit: { type: 'number', description: 'Maximum rows (1–100, default 20).' },
+  },
+  required: [],
+}
+
+export const TASKS_OUTPUT = {
+  schema: {
+    type: 'object',
+    properties: {
+      ok: { type: 'boolean' },
+      sessionId: { type: 'string' },
+      include: { type: 'string' },
+      status: { type: 'string' },
+      count: { type: 'number' },
+      unackedCount: { type: 'number' },
+      tasks: {
+        type: 'array',
+        items: {
+          type: 'object',
+          properties: {
+            taskId: { type: 'string' },
+            subject: { oneOf: [{ type: 'string' }, { type: 'null' }] },
+            status: { oneOf: [{ type: 'string' }, { type: 'null' }] },
+            acked: { type: 'boolean' },
+            ackedAt: { oneOf: [{ type: 'number' }, { type: 'null' }] },
+            ackBy: { oneOf: [{ type: 'string' }, { type: 'null' }] },
+            notifiedAt: { oneOf: [{ type: 'number' }, { type: 'null' }] },
+            notifyCount: { type: 'number' },
+            createdAt: { oneOf: [{ type: 'number' }, { type: 'null' }] },
+            targetTitle: { oneOf: [{ type: 'string' }, { type: 'null' }] },
+            settledAt: { oneOf: [{ type: 'number' }, { type: 'null' }] },
+            receiptStatus: { oneOf: [{ type: 'string' }, { type: 'null' }] },
+            receiptNotifiedAt: { oneOf: [{ type: 'number' }, { type: 'null' }] },
+            receiptNotifyCount: { type: 'number' },
+            text: { type: 'string' },
+            textMissing: { type: 'boolean' },
+          },
+          required: ['taskId', 'acked', 'notifyCount'],
+        },
+      },
+    },
+    required: ['ok', 'sessionId', 'count', 'unackedCount', 'tasks'],
+  },
+  render: (_args, value) => [{ type: 'text', text: JSON.stringify(value) }],
+}
+
+/**
+ * Ack is a *board marker* (T-459): it tells the waker "I have seen this notice, stop waking me
+ * for it". It never completes the task, never writes a receipt and never wakes anybody.
+ */
+export const MESH_ACK_TOOL = {
+  name: 'mesh_ack',
+  description:
+    'Mark TASKS as acknowledged on the board: no receipt, no injection, no waiting — it only stops future digests for those tasks. This is task sign-off, NOT "message read": the hub has its own mesh_ack with the same name that marks inbox MESSAGES read, and the two do not affect each other. Acking is NOT completion: the task still needs mesh_complete, and an ack does NOT stop the unclaimed-task watchdog (T-485) — that alarm exists precisely for the announced-but-never-declared window after an ack. Defaults to tasks of the calling session; force:true lets a coordinator ack another session\u2019s tasks (risk: the worker stops being reminded). dismissClaim:true is a different action: the requesting side explicitly stops watching a task, so the watchdog never warns about it (the target session cannot dismiss its own task). At most 50 ids per call; returns {acked, skipped:[{id, reason}]} with reason one of not-found | not-mine | already-acked | settled (dismissClaim returns {dismissed, skipped} with reason dismiss-is-requester-side).',
+  parameters: {
+    ids: { type: 'array', items: { type: 'string' }, required: true, description: 'Task ids to acknowledge (≤50).' },
+    force: { type: 'boolean', description: 'Allow acking tasks that belong to another session (coordinator only; hides the reminder from the worker).' },
+    dismissClaim: {
+      type: 'boolean',
+      description: 'Stop the unclaimed-task watchdog for these tasks (requester side only; a worker cannot silence its own task). Distinct from an ack: dismissal says "do not warn me about this one", ack says "I saw it".',
+    },
+  },
+  required: ['ids'],
+}
+
+export const ACK_OUTPUT = {
+  schema: {
+    type: 'object',
+    properties: {
+      ok: { type: 'boolean' },
+      acked: { type: 'array', items: { type: 'string' } },
+      dismissed: { type: 'array', items: { type: 'string' } },
+      skipped: {
+        type: 'array',
+        items: {
+          type: 'object',
+          properties: {
+            id: { type: 'string' },
+            reason: { type: 'string' },
+          },
+          required: ['id', 'reason'],
+        },
+      },
+    },
+    required: ['ok', 'skipped'],
   },
   render: (_args, value) => [{ type: 'text', text: JSON.stringify(value) }],
 }

@@ -15,8 +15,11 @@
 | [workspace-collaboration.md](workspace-collaboration.md) | 工作区协作机制：三层台账、一条命令起新项目、多项目共存 |
 | [agents-template.md](agents-template.md) | AGENTS.md 协作宪章模板（占位符替换即用） |
 | [../CONTRIBUTING.md](../CONTRIBUTING.md) | 仓库结构、本地验证、提交规范 |
+| [reference/README.md](reference/README.md) | 参考资料索引：外部结构 / 既有实践，每条带 URL、抓取日期与可复用结论 |
+| [reference/dsh-endpoints.md](reference/dsh-endpoints.md) | DSH 端点清单：waker 55 个本机端点、宿主 26 个 Session Remote 方法、会话改名结论（有无 + 替代路径与风险） |
 
 技能（给 agent 看）：
 
 - [skills/mesh](../skills/mesh/SKILL.md) —— 中枢协作约定（收件箱、黑板、派活、批次）
-- [skills/handoff](../skills/handoff/SKILL.md) —— 工作区交接（bundle + 依赖协商）`n- [skills/worklog](../skills/worklog/SKILL.md) —— 多会话台账与总览（todo / WORKLOG / 路线图 / 关口 / 缺陷回流）
+- [skills/handoff](../skills/handoff/SKILL.md) —— 工作区交接（bundle + 依赖协商）
+- [skills/worklog](../skills/worklog/SKILL.md) —— 多会话台账与总览（todo / WORKLOG / 路线图 / 关口 / 缺陷回流）

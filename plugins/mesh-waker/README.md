@@ -125,6 +125,13 @@ dsh plugin --profile web add dsh-mesh-waker
 | `catchUpMaxConversations` | `3` | 一次补收最多覆盖几个会话 |
 | `cooldownMs` | `1500` | 同一会话两轮之间的最小间隔 |
 | `conversationCooldownMs` | `60000` | 同一 conversation 的冷却窗口 |
+| `unboundDeliveryMode` | `auto-create` | 未绑定 conversation 的处置：`auto-create`（在收件箱工作区建一个会话并绑定，同对话复用）或 `park`（标已读、进 `unbound.jsonl` 等人工绑定） |
+| `unboundAutoCreateMaxPerHour` | `6` | 每小时最多自动建几个会话；超限退回 park 并 WARN。计数持久化在 `unbound-auto-create.json`，重启不清零 |
+| `restartGraceMs` | `300000` | 重启后判定「确实没活过」的宽限期：期间不判 `lost`，期满仍无生命迹象才发回执 |
+| `rotationWatchdogMs` | `21600000` | 轮换看门狗的检查间隔（clamp 0–86400000ms；0 = 关闭；T-mx1lsm37）：定期看已登记会话的日志大小，超过阈值就提醒该工作区的协调者 |
+| `rotationWatchdogMB` | `8` | 会话日志达到多少 MB 算「该轮换了」（clamp 1–10000）。waker 只看得到大小，精确指标归 `session-rotation.mjs` |
+| `rotationWatchdogCooldownMs` | `86400000` | 同一会话在多少毫秒内只提醒一次（持久化，重启不重置） |
+| `rotationWatchdogAdvice` | `''` | 追加到轮换提醒末尾的一行提示，供部署方填**本机**的轮换命令；默认空 = 不追加。waker 不含任何仓库路径（那会漂），也不假设工具存在（T-mx1nsuk7）|
 
 ### 限速与节流
 
@@ -181,6 +188,21 @@ dsh plugin --profile web add dsh-mesh-waker
 | `taskLeaseMs` | `600000` | 任务租约（毫秒，60000–3600000）；执行期间按 `lease/2` 心跳续租 |
 | `cancelWaitMs` | `5000` | `/mesh/cancel` 等待被取消的 turn 真正关闭的上限（毫秒，0–10000）；超时不阻塞调用，仍会结算 aborted 回执 |
 | `workspaceLockTtlMs` | `600000` | 工作区 advisory 锁的默认 TTL（毫秒，10s–1h）；过期自动释放并自动投递排队任务。锁只存在于进程内，重启即清空 |
+| `settleHookCommand` | `''` | 任务结算后要跑一次的本地命令（argv[0]，**默认空 = 完全关闭**，不建定时器、不 spawn）；只执行配置的命令，不拼 shell、不 eval |
+| `settleHookArgs` | `[]` | 传给 `settleHookCommand` 的固定参数（字符串数组，非字符串丢弃）；实际 argv 为 `[...settleHookArgs, '--settle-tasks', '<id1>,<id2>']` |
+| `settleHookTimeoutMs` | `60000` | 钩子子进程超时（夹取 5000–300000ms）；超时 `SIGKILL` 并记日志，定时器与子进程都 unref，不拖住宿主退出 |
+| `settleHookDebounceMs` | `300000` | 合并窗口（0–600000ms）：窗口内多次结算只跑一次，`--settle-tasks` 带去重后的逗号分隔 id；`0` 表示尽快跑 |
+| `digestDelivery` | `'off'` | `'off'`（默认）= 派单直接注入正文，行为与之前逐字一致；`'on'` = **仅 `queue` 投递**改走任务板：回合结束后注入**一条** `[TASK-DIGEST]` 摘要（只列 taskId + 标题，不塞正文），窗口内合并、`notifyCount<2`、重提醒退避 10/30 分钟；digest 任务**只能 `mesh_complete` 结算**（不做 observed 结算）。**`steer` 等其它模式不受影响，仍然立即注入正文**。签收用 `mesh_ack`：只是板标记，不产生回执、不代表完成 |
+| `digestIdleDebounceMs` | `3000` | 空闲会话的 digest 触发防抖（clamp 500–60000ms）：任务落板后起一个 unref 定时器，到点若该会话 `openTurn == null` 就注入 digest（多条合并成一条），忙则等 `turn/end`；同会话只留一个定时器，dispose 时清空 |
+| `digestNotifyWarnMs` | `90000` | digest 任务「首通知」看门狗（1000–600000ms）：落板后超过该窗口仍 `notifiedAt=null` 时记 WARN `digest not-notified session=… tasks=…` 并重排一次 idle 触发（T-470；正常路径不该看到） |
+| `receiptNotifyWarnMs` | `90000` | 回执 digest 的「首通知」看门狗（1000–600000ms）：回执排队后超过该窗口仍 `receiptNotifyCount=0` 时记 WARN `receipt-digest not-notified session=… tasks=…` 并**立刻补投一次**（不依赖 `turn/end`，因为长会话可能几小时不给 idle 窗口） |
+| `digestClaimWarnMs` | `1800000` | digest 任务通知后仍未 `mesh_complete` 的看门狗（clamp 60000–21600000ms；T-mwgtchp6）：超过窗口记 WARN + 给派单方 advisory `unclaimed` 回执（**不结算**），2× 窗口标 `stalled` 保留行。**只看"通知了但没开始"**：`startedAt` 已落（worker 已开回合）或 `settledAt`/`claimDismissedAt` 已落时一律不报，避免误报正在做的任务 |
+| `unreadWatchdogMs` | `300000` | 未读对账看门狗的间隔（clamp 0–3600000ms；0 = 关闭；T-486）：定期读信箱，把"未读且超过 `unreadOverdueMs` 仍未唤醒"的消息数写进 `/mesh/status.overdueUnread`，并记 `WARN unread overdue`。**首次对账在 hub 起来 5 秒后**（固定值，与 `catchUpDelayMs` 解耦；早先借用补拉延迟，默认 10 分钟内看门狗看起来像没注册） |
+| `unreadOverdueMs` | `1800000` | 未读邮件"该唤醒却没唤醒"的判定阈值（clamp 60000–86400000ms；T-486）：消息 `created_at` 距今超过该值且 `read_at` 为空即计入 `overdueUnread`。默认 30 分钟 |
+| `claimSweepMs` | `15000` | digest claim 扫描间隔（clamp 500–600000ms）；重启后从任务行重新扫描，不依赖进程内定时器 |
+| `receiptDigest` | `'off'` | `'on'` = **回执不再逐条排队**（owner 2026-11-14 要的能力）：`receiptMode='queue'` 的回执照旧写 `receipts.jsonl`，但注入改成 `turn/end` 或空闲（沿用 `digestIdleDebounceMs`）后合并成一条 `[RECEIPT-DIGEST]`；同一 requester 退避 10/30 分钟、最多 2 次，`mesh_ack({ids})` 签收后不再提醒（板标记，不产生新回执）。`file`/`wake` 语义不变，默认 `'off'` |
+| `roleInstructions` | `{}` | B 档角色注入：`{ "<role>": "<文件路径或文本>" }`（role ∈ `waker\|docs\|hub\|ops`）。目标会话 id 命中注册表 `workers[<role>].sessionId` 时，在注入文本**末尾**追加 `## 角色卡（自动注入 · <role>）` + 内容；值为路径时相对**目标会话 cwd** 解析（读不到只记 `role-card missing` 日志，不报错、不阻断）。默认空对象 = 零行为变化 |
+| `allowTitleAddressing` | `false` | 兼容开关：默认**拒绝**按标题投递/定向（标题只做显示）；仅旧客户端或测试显式设 `true`。开启时每次按标题寻址记 `WARN title addressing deprecated` |
 | `maxCoordinatorsPerWorkspace` | `3` | 同一工作区允许同时在线的协调数量上限（1–20）；超过后 claim 返回 409 + 现有列表 |
 | `coordinatorLeaseMs` | `600000` | 协调租约（毫秒，60000–3600000）；执行期间按 `/mesh/coordinator/heartbeat` 续期，过期转 stale |
 | `coordinatorPendingTtlMs` | `1800000` | 待批准认领的存活时间（毫秒，60000–86400000），过期自动失效 |
@@ -218,15 +240,16 @@ CA 只记 sha256 前 16 位，token 只记 `fp=<前6位>… len=<n>`；任何日
 
 ```bash
 curl.exe -s "http://127.0.0.1:8795/mesh/session/identity?session=<自己的 sessionId>"
-# 协调会话：  {"ok":true,"sessionId":"session-…","cwd":"D:\\…\\public","workspace":"dsh-mesh","isCoordinator":true,"coordinatorSessionId":"session-…","role":null}
-# worker 会话：{"ok":true,…,"isCoordinator":false,"coordinatorSessionId":"session-…","role":"waker"}
-# 普通会话：  {"ok":true,…,"isCoordinator":false,"coordinatorSessionId":"session-…","role":null}
+# primary 路由位：{"ok":true,"sessionId":"session-…","cwd":"D:\\…\\public","workspace":"dsh-mesh","routingRole":"primary","isPrimaryRouter":true,"primaryRouterSessionId":"session-…","isCoordinator":true,"coordinatorSessionId":"session-…","role":null}
+# worker 会话：{"ok":true,…,"routingRole":"none","isPrimaryRouter":false,"primaryRouterSessionId":"session-…","isCoordinator":false,"coordinatorSessionId":"session-…","role":"waker"}
+# 普通会话：  {"ok":true,…,"routingRole":"none","isPrimaryRouter":false,"primaryRouterSessionId":"session-…","isCoordinator":false,"coordinatorSessionId":"session-…","role":null}
 # 查不到时：  {"ok":false,"sessionId":"…","reason":"session not found on this machine"}   ← 不猜、不给默认值
 ```
 
-- **默认新建的会话不是协调**，除非注册表显式登记；`role` 从标题 `<项目> · <角色>` 解析，解析不出为 `null`。
+- **默认新建的会话不是 primary 路由位**，除非注册表显式登记；`role` 从标题 `<项目> · <角色>` 解析，解析不出为 `null`。
+- **命名（未发布）**：`coordinator` / `isCoordinator` / `coordinatorSessionId` 是**旧名**，语义 = 「primary 路由位」；新代码请用 `routingRole`（`primary` / `member` / `none`）、`isPrimaryRouter`、`primaryRouterSessionId`。旧字段**保留且值不变**，只是 `deprecated alias`，下个主题版本移除；`/mesh/coordinator/*` 端点与注册表字段名本轮不改。
 - waker 自己创建的会话（`/mesh/sessions/create`、`mesh_dispatch --create`、收件箱会话等）会在**首个 prompt** 前带一行身份头，之后不再重复：
-  `[身份] sessionId=<id> workspace=<slug> isCoordinator=true|false coordinatorSessionId=<id|none>`
+  `[身份] sessionId=<id> workspace=<slug> routingRole=primary|member|none isPrimaryRouter=true|false primaryRouterSessionId=<id|none>`
 - 不经过 waker 的普通用户会话无法自动注入，**请调上面的端点自查**。
 
 ### 协调认领（多协调在线，2026-11-10）
@@ -234,7 +257,7 @@ curl.exe -s "http://127.0.0.1:8795/mesh/session/identity?session=<自己的 sess
 默认新建的会话**不会自动**成为协调；必须显式认领并获批：
 
 ```bash
-# 1) 认领（body: session / slug / channel / ownerToken?）
+# 1) 认领（body: session / slug / channel / ownerToken? / permanent?）
 curl.exe -X POST http://127.0.0.1:8795/mesh/coordinator/claim -d '{"session":"<自己的 id>","channel":"chat"}'
 #    → {"ok":true,"slug":"dsh-mesh","status":"pending","coordinators":[…]}
 
@@ -246,11 +269,50 @@ curl.exe -X POST http://127.0.0.1:8795/mesh/coordinator/release -d '{"session":"
 curl.exe -X POST http://127.0.0.1:8795/mesh/coordinator/heartbeat -d '{"session":"<id>","slug":"dsh-mesh"}'
 ```
 
-- 数据模型：`workspaces.json.<slug>.coordinators[]`（`sessionId / channel / isPrimary / status / claimedAt / leaseUntil / approvedBy / requestedAt`），`coordinator` 字段始终等于 primary；
+- 数据模型：`workspaces.json.<slug>.coordinators[]`（`sessionId / channel / isPrimary / status / permanent / claimedAt / leaseUntil / approvedBy / requestedAt`），`coordinator` 字段始终等于 primary；
 - 同一工作区**允许多个协调同时在线**，上限 `maxCoordinatorsPerWorkspace`（默认 3），超出 claim 返回 409 + 现有列表；
 - **空工作区 bootstrap**：配置了 `coordinatorOwnerTokenFile` 时必须带 `ownerToken`；未配置时首任自动批准并标记 `approvedBy:"bootstrap"` + 写 WARN 日志（**v0 限制**，后续接 owner 审批）；
 - 待批准项 30 分钟 TTL（`coordinatorPendingTtlMs`）；租约过期转 `stale` 并可再次认领；primary 失效时按 `claimedAt` 最早顺位；
-- 身份端点据此回答：`isCoordinator` = 在 **approved** 的 `coordinators[]` 中，另返回 `coordinatorStatus` 与 `isPrimary`。
+- **永久协调**：claim 带 `permanent:true` → 成员上记 `permanent:true` 且 `leaseUntil:null`，不参与租约过期；heartbeat 对 null 保持不变。适合固定 primary（如 L1 综合管理），普通协调仍用有限租约；
+  - **`permanent` 由 claim 决定，approve 不会把它变回有限租约**（T-mwmcgl07）。轮换的正常时序是「旧协调仍 approved → 新会话 claim（落在 pending）→ 旧协调 approve」——
+    早先 approve 无条件写 `now + coordinatorLeaseMs`，于是每次轮换都把永久申请降级成 10 分钟成员，10 分钟内无人续租就被 `expireCoordinators` 剪掉、`coordinator` 变空、消息回流退役会话。
+    现在 approve 按成员的 `permanent` 决定：`permanent:true → leaseUntil:null`，否则仍是有限租约；该字段随注册表持久化（重启后仍在），`coordinatorsView` 也会回显它。
+- **不按标题派生**：coordinator 只来自 `coordinators[]`（claim/approve）或旧文件的标量字段；旧标量指向归档/不存在会话时清空，标题只做显示——用户改名不会改变路由位；
+- 身份端点据此回答：`isPrimaryRouter` = 在 **approved** 的 `coordinators[]` 中（旧名 `isCoordinator`）；`routingRole` 为 `primary`（approved 且 `isPrimary`）、`member`（approved 非 primary）或 `none`；另返回 `coordinatorStatus`、`isPrimary`、`primaryRouterSessionId`（旧名 `coordinatorSessionId`）。
+
+### 角色卡自动注入（B 档，未发布）
+
+派活正文首行的「角色卡：先读 `.worklog/roles/<role>.md`」靠人写，漏写就失效。配置 `roleInstructions` 后，waker 在 `/mesh/inject`、`mesh_dispatch` 与 `/mesh/sessions/create` 构建 prompt 时，按**工作区注册表** `workers[<role>].sessionId` 反查目标会话的 role（**不看标题**；标题可被用户改名），并把对应角色卡**追加到末尾**：
+
+```text
+…原任务正文…
+
+## 角色卡（自动注入 · docs）
+<.worklog/roles/docs.md 的内容>
+```
+
+- 值为路径时相对**目标会话 cwd** 解析（worker 的 cwd 就是仓库，`.worklog/roles/docs.md` 直接命中）；读不到记 `role-card missing role=… path=…`，**不报错、不阻断投递**。
+- 成功记 `role-card injected role=… session=… source=registry slug=… chars=…`；未配置、目标未登记为 worker、或内容为空时 prompt **逐字不变**（默认 `{}` 零行为变化）。
+
+### 两套签收标记（T-476，未发布）
+
+一个任务有两个读者，签收因此有两个标记，互不影响：
+
+| 字段 | 谁写 | 作用 |
+|---|---|---|
+| `ackedAt` / `ackBy` | 执行会话（target session） | 表示「这条派单通知我看过了」，停掉 task digest 的提醒 |
+| `receiptAckedAt` / `receiptAckBy` | 派单方（requester） | 表示「这条回执我看过了」，停掉 receipt digest 的提醒 |
+
+`mesh_ack` 按调用方自动选边：调用方是 target 就写 `ackedAt`，是 `receiptDigestSessionId` 就写 `receiptAckedAt`（两者都满足时两个都写）。历史上 worker 签收自己的任务会把派单方的回执通知一起取消（实测丢 3 条），现在不会了——老数据按 `ackBy === receiptDigestSessionId` 兼容读取。
+
+
+### digest 投递的可观测性（未发布）
+
+**defer 之后怎么补投（T-476）**：idle 触发撞上回合中时不再只留一条 `deferred` 日志干等 `turn/end` —— 同一次 defer 会**重排**该会话的 idle 定时器（延迟翻倍、上限 60s、最多 6 次），因此长回合结束后也会自己再试；`turn/end` 到达时另有快路径立即尝试。两条都不成立（事件丢失或长会话无 idle）时，`digestNotifyWarnMs` / `receiptNotifyWarnMs` 到点会记 WARN 并**直接补投一次**。每次 `turn/end` 到达还会记一行限流诊断 `turn-end seen session=… turn=…`（每会话每分钟最多 1 行），用来一眼确认事件链没断。
+
+- 任务行与 `GET /mesh/tasks/<id>` 已带 `notifiedAt` / `notifyCount`：`notifiedAt=null` 表示**还没通知过**（不是「在排队」），`notifiedAt` 有值表示已投过 digest、等 worker 签收（`ackedAt`）。
+- 静默返回现在都有日志：`digest deferred session=… reason=turn-open`（idle 触发撞上回合中，改由 `turn/end` 补投）、`digest skipped … reason=in-flight`（同会话已有在飞 digest）、`digest not-notified …`（超过 `digestNotifyWarnMs` 仍未投出，WARN + 重排一次）。
+- digest 任务正文从不注入（只落 `texts/`），所以 `mesh_cancel` 无需「撤回正文」；非 digest 的 queue 投递一旦 prompt 进了宿主队列，cancel 只能停 turn、不能撤回已入队文本（已知限制）。
 
 ## 信任与权限
 
@@ -279,7 +341,7 @@ npx dsh-mesh-dispatch --title "<session-title>" --file task.txt --task --receipt
 
 | 键 | 默认 | 说明 |
 |---|---|---|
-| `receiptMode` | `file` | `file` 只写 JSONL；`queue` 再把 `[RECEIPT]` 注入 `receiptTo`（mode=queue）；`wake` 额外唤醒（需 `wakeSecret`，否则降级 queue 并记 WARN） |
+| `receiptMode` | `queue` | **默认 `queue`（T-483）**：不传 `receipt` 的派单，回执会投给派单方（开启 `receiptDigest` 时走合并通知）。`file` 改为**显式 opt-in**：只写 JSONL、不通知（脚本里写死 `--receipt file` 的仍安静）；`wake` 额外唤醒（需 `wakeSecret`，否则降级 queue 并记 WARN） |
 | `receiptFile` | `~/.dsh/mesh-waker/receipts.jsonl` | 追加写，一行一条 JSON（0600） |
 | `receiptTo` | 空 | 接收回执的会话：标题（如 `<session-title>`）或 `session-…`；为空则只写文件 |
 | `receiptSummaryChars` | `300` | 摘要按**码点**截断，不会切出半个字符 |
@@ -288,9 +350,22 @@ npx dsh-mesh-dispatch --title "<session-title>" --file task.txt --task --receipt
 | `receiptNoticeSummary` | `false` | 注入的回执通知是否附带摘要正文。默认只发状态行（回执是完成信号，不是信件）；`error`/`lost` 始终附一行 `reasonDetail`（≤120 字）供处置；摘要仍写入 `receipts.jsonl`、面板与任务 API 可查 |
 | `receiptSummary`（单次） | `false` | 派活时按单索要摘要：`mesh_dispatch` 参数 / `/mesh/inject` 的 `meta.receiptSummary` / CLI `--receipt-summary`；batch 任一成员 opt-in 即整批带摘要（body 上限 min(`maxInlineBytes`, 8 KiB)） |
 
-回执字段：`taskId / sessionId / turn / status / reasonKind / reasonDetail / injectedAt / endedAt / durationMs / summary / receiptMode / baselineTurn / settledTurn / injectedDuringTurn`；派活时另可带 `git`（结算时刻快照 `{cwd, branch, head, dirty}`，非 git 工作区为 `null`）、`artifacts`（派生产物清单，见上）与 `warnings`（例如 `expectBranch` 不一致）；`mesh_dispatch` 的**返回体**带派发时刻的 `git` 快照与 `warnings`，便于在任务开跑前就发现分支不对。`status` ∈ `completed | aborted | blocked | error | max-tokens | interrupted | forked | not-started`；`reasonDetail` 放 `error.code` 或 abort 原因。`baselineTurn`/`settledTurn` 是结算诊断：`queue` 注入发生在回合进行中时 `baselineTurn` 等于该回合，只有更晚回合的 `turn/end` 才会结算（`settledTurn > baselineTurn`），`steer` 则同一回合即可。注入给接收方的通知首行是 `[RECEIPT] <taskId> <status> <durationMs>ms`；**0.7.28 起默认只有这一行**（摘要留在文件/面板/API，避免回执被当成回信对刷）。`status ∈ {error, lost}` 时附一行 `reasonDetail`（≤120 字）。**要摘要有两个开关（0.8.1 起）**：全局配置 `receiptNoticeSummary: true`，或单次派活 `receiptSummary: true`（工具参数 / `meta.receiptSummary` / CLI `--receipt-summary`）——后者让跨工作区的派活方不必改对端配置也能索要摘要。批次聚合通知同样尊重这两个开关：任一成员 opt-in 即整批带摘要，成员摘要缩进两格、失败项仍带 `← 失败`；**批次 body 总长上限 = min(`maxInlineBytes`, 8 KiB)**，超限按顺序截断并在末尾追加 `…（摘要已截断，详见 GET /mesh/tasks/<id>）`；单条摘要与批次成员摘要都按 `receiptSummaryChars`（默认 300）截断。**取详情的三条现成途径**：`GET /mesh/tasks/<id>` 的 `receiptSummary`、`receipts.jsonl` 的 `summary`（批次记录在 `tasks[].summary`）、面板「派活任务」右栏。
+回执字段：`taskId / sessionId / turn / status / reasonKind / reasonDetail / injectedAt / endedAt / durationMs / summary / receiptMode / baselineTurn / settledTurn / injectedDuringTurn`（声明式结算另可带 `answer` / `answerChars` / `answerTruncated`，T-487 咨询答复）；派活时另可带 `git`（结算时刻快照 `{cwd, branch, head, dirty}`，非 git 工作区为 `null`）、`artifacts`（派生产物清单，见上）与 `warnings`（例如 `expectBranch` 不一致）；`mesh_dispatch` 的**返回体**带派发时刻的 `git` 快照与 `warnings`，便于在任务开跑前就发现分支不对。`status` ∈ `completed | aborted | blocked | error | max-tokens | interrupted | forked | not-started`；`reasonDetail` 放 `error.code` 或 abort 原因。`baselineTurn`/`settledTurn` 是结算诊断：`queue` 注入发生在回合进行中时 `baselineTurn` 等于该回合，只有更晚回合的 `turn/end` 才会结算（`settledTurn > baselineTurn`），`steer` 则同一回合即可。注入给接收方的通知首行是 `[RECEIPT] <taskId> <status> <durationMs>ms`；**0.7.28 起默认只有这一行**（摘要留在文件/面板/API，避免回执被当成回信对刷）。`status ∈ {error, lost}` 时附一行 `reasonDetail`（≤120 字）。**要摘要有两个开关（0.8.1 起）**：全局配置 `receiptNoticeSummary: true`，或单次派活 `receiptSummary: true`（工具参数 / `meta.receiptSummary` / CLI `--receipt-summary`）——后者让跨工作区的派活方不必改对端配置也能索要摘要。批次聚合通知同样尊重这两个开关：任一成员 opt-in 即整批带摘要，成员摘要缩进两格、失败项仍带 `← 失败`；**批次 body 总长上限 = min(`maxInlineBytes`, 8 KiB)**，超限按顺序截断并在末尾追加 `…（摘要已截断，详见 GET /mesh/tasks/<id>）`；单条摘要与批次成员摘要都按 `receiptSummaryChars`（默认 300）截断。**取详情的三条现成途径**：`GET /mesh/tasks/<id>` 的 `receiptSummary`、`receipts.jsonl` 的 `summary`（批次记录在 `tasks[].summary`）、面板「派活任务」右栏。
 
-**回执投递给谁（0.7.7 / 0.7.24 收紧）**：优先投给**派活方**（requester），否则 `receiptTo`，都没有才只写文件。0.7.24 起 file 模式也会在 waker 日志留一行 `receipt <id> <status> → file only (requester=有/无, receiptTo=有/无)`；两者都缺时额外写 `WARN … nobody was notified`。requester 缺失时按**目标会话的 cwd** 推断同工作区唯一的协调会话（标题以 `· 协调`/`· coordinator` 结尾）：恰好 1 个才用，0 个或多个不猜（日志写 `requester inference ambiguous`）；**不会**拿全局 `receiptTo` 跨工作区兜底。
+**回执投递给谁（0.7.7 / 0.7.24 收紧 / T-mwwdyc7i 改判据）**：优先投给**派活方**（requester），否则 `receiptTo`，都没有才只写文件。0.7.24 起 file 模式也会在 waker 日志留一行 `receipt <id> <status> → file only (requester=有/无, receiptTo=有/无)`；两者都缺时额外写 `WARN … nobody was notified`。
+
+**磁盘行只有 `requester`，没有 `requesterSessionId`**（T-mwxx12b8）：这是两种形状，别混。内存任务对象（`pendingTasks`，由 `registerPendingTask` 构造）带 `requesterSessionId`；磁盘任务行从来只有 `requester`（实测本机 766 行、750 有 `requester`、**0** 有 `requesterSessionId`）。所以任何拿**行**投递回执的地方都必须 `resolveRequesterSessionId(row.requester)`（该函数同时处理「id」与「标题」，解析不到返回 `null` 不抛），照 `routeForSessions()` 的用法。曾经 `settleRowByDeclaration()` 读 `updated.requesterSessionId` 恒为 null，导致回执跳过 digest、落到 `config.receiptTo`——虾酱 3 条完工回执全部投给了一个不相干的历史会话。
+
+requester 缺失时按**目标会话的 cwd** 推断，判据分两层（T-mwwdyc7i）：
+
+1. **注册表真源**（首选）：`workspaces.json` 里该 cwd 条目的 `coordinators[]`，取 `status=approved` 且（`permanent=true` 或 `leaseUntil > now`）的成员。恰好一个 → 用它，日志 `requester inferred from workspace: <title> (<id>) source=registry why=primary|sole-approved|legacy-scalar`；**多个都合格 → 不猜**，保持 `ambiguous` + file-only（`source=registry why=multiple-primaries|no-primary`）。活跃时间不再用来挑赢家。
+2. **标题退化**（仅当注册表没有任何有效声明）：同 cwd 下未归档、标题以 `· 协调`/`· coordinator` 结尾的会话，恰好 1 个才用；**且必定打 `WARN … by TITLE (deprecated, source=title-fallback)`**，日志里写明「titles are not identity」。0 个或多个 → `requester inference ambiguous (source=title-fallback)`，不猜。
+
+**为什么**：标题是用户随时可改的显示文本，不是身份。`.worklog/WORKLOG.md:594`（2026-11-19）记过一次同类事故（`coord-scope` 按标题选会话，改名后恒报 0 越界），当时只修了那一个脚本；4 天后同一个正则在这里发作——旧会话 `session-7fa21aa4`（标题 `mesh · 协调`、未归档）成了仓库根下唯一「协调」标题会话，所有未署名回执全推给它。门禁 `scripts/check-no-title-identity.mjs` 就是为此加的：把标题变成判断的调用点必须在**调用行本身或紧邻上一行**写 `// title-identity-allowed: <理由>`，否则 CI 红。
+
+判据是**行级**的（T-mwwfvvzw 返工）：定义行（`export function isCoordinatorTitle(`）与 `export { … }` 列表自动放行，其余调用点没有就近理由就红——**没有**文件级豁免，也**不**再「函数体内任意位置出现 fallback 就放行」（首版正是这两条导致 `index.js` 从未被扫描、三种插针全部漏报）。行号漂移会红，逼人维护。门禁自带 11 例测试 `test/check-no-title-identity.test.mjs`。
+
+`roles` 与 `GET /mesh/session/identity` 的 `role` 同理降级为显示/兼容：条目已有显式 `roles` 时以它为准，标题推导只进 `rolesUnrecognized`；`role` 优先读 `workers[role].sessionId`，并带 `roleSource`（`registry`/`registry-ambiguous`/`title-fallback`/`none`）说明来源。
 
 1. `requester`（`/mesh/inject` 的 body 字段或 `mesh_dispatch` 的工具参数，CLI `--requester` 会带）解析成功 → 只投给该会话；`mesh_dispatch` 被模型调用时若宿主把调用方 session 传给 handler（`_extra`/第二参数），自动用它；
 2. requester 解析失败 → 记录 `lastError`（`requester not resolved … falling back to receiptTo`）后回退 `receiptTo`；
@@ -322,16 +397,22 @@ batch 聚合通知（以及 batch alert）投给该 batch 的**第一个 request
 
 | 端点 | 用途 |
 |---|---|
+| `GET /mesh/sessions/:id` | **只读**会话存活探针（T-488）：`{id, title, cwd, workspace, archived, live, turnOpen, turn, lastActivityAt, lastTurnStartedAt, pendingTaskCount}`。`turnOpen` 直接读 liveness 账本（不经过 `livenessFor`，**查询不会创建/改变任何状态**）；`turn` = 开着的回合号，否则最近一次 `turn/start` 的回合号；`lastActivityAt` = 最近 `session/event` 时间戳（`last_active` 仍是文件 mtime，两者不同）；`pendingTaskCount` 是**数量**（该会话名下未结算任务数）。未知 id → **404**，body 带 `error: session not found: <id>`（不返回 200 空对象） |
+| `GET /mesh/sessions` | 列表每条新增 `turnOpen` 与 `lastActivityAt`（T-488）；`last_active` 保持旧语义不变 |
 | `GET /mesh/tasks?status=&session=&batch=&limit=&offset=&include=text` | 列表（跨层聚合，默认不含正文；`include=text` 时每条附 `text`（经 `textRef`/旧 `text` 解析）；默认 `limit=50`、`createdAt` 倒序、返回 `total`；`session` 同时匹配目标会话与 requester） |
 | `GET /mesh/tasks/:id` | 详情：全文 + 回执摘要（`receiptSummary`/`receiptRef`）+ 目标会话 `{sessionId, title, live}` |
 | `DELETE /mesh/tasks/:id` | 取消：**先停 turn 再结算**（回执 `aborted`，行状态 `cancelled`）；已 settled/stalled 返回 **409**，历史不改写 |
-| `POST /mesh/cancel` | 体 `{task?, session?, reason?}`：按 task 或 session（id/精确标题/唯一子串）取消，**只停 turn、不删会话**；等到 turn 关闭（≤`cancelWaitMs`）后把仍 pending 的任务结算为 `aborted`（`reasonDetail: cancelled by <by>[: reason]`）并投递回执；无 task 且无 open turn → **409 nothing to cancel**；未知 task → **404**；task 与 session 指向不同会话 → **400**。返回 `{ok, action, taskId, sessionId, by, turnWasOpen, turnStopped, sessionLive, taskStatus, receipt?}` |
-| `mesh_cancel`（工具） | 同 `POST /mesh/cancel`，`by` 取调用会话（拿不到报错不猜）；**停 turn 不等于删会话**（删会话用 `/mesh/sessions/delete`） |
+| `POST /mesh/cancel` | 体 `{task?, session?, reason?}`：按 task 或 session（id/精确标题/唯一子串）取消，**只停 turn、不删会话**；等到 turn 关闭（≤`cancelWaitMs`）后把仍 pending 的任务结算为 `aborted`（`reasonDetail: cancelled by <by>[: reason]`）并投递回执；无 task 且无 open turn → **409 nothing to cancel**；未知 task → **404**；task 与 session 指向不同会话 → **400**。返回 `{ok, action, taskId, sessionId, by, turnWasOpen, turnStopped, sessionLive, taskStatus, receipt?}`；`dryRun:true` 时**只读**：返回 `{dryRun:true, turnWasOpen, turn, sessionLive, taskStatus}`，**不 cancel、不停回合、不写回执、不改任务行**（查询「它在跑吗」不应变成「把它停掉」，T-488） |
+| `mesh_cancel`（工具） | 同 `POST /mesh/cancel`，`by` 取调用会话（拿不到报错不猜）；**停 turn 不等于删会话**（删会话用 `/mesh/sessions/delete`）；`dryRun:true` 零副作用（只报 `turnWasOpen`/`turn`/`sessionLive`/`taskStatus`） |
 | `POST /mesh/workspace/lock` | 体 `{workspace?, sessionId?, ttlMs?, reason?}`：按 workspace（slug 或 cwd）取 advisory 锁；被他人持有 → **409** + `holder`（含 `ownerSessionId`/`expiresAt`）；同会话重复取锁 → 幂等续期（`renewed:true`） |
 | `POST /mesh/workspace/unlock` | 体 `{workspace?, sessionId?}`：只有持有人能释放（他人 → 409）；返回 `{released, lock?}` |
 | `GET /mesh/workspace/lock?workspace=` | 当前锁（无锁 `lock:null`）；`GET /mesh/workspaces` 每条也带 `lock` |
 | `mesh_lock`（工具） | `{action:"acquire"\|"release"\|"status", workspace?, ttlMs?, reason?}`；`ownerSessionId` 取调用会话（拿不到报错不猜），`workspace` 省略时按调用会话 cwd 解析，解析不到列出候选 |
-| `GET /mesh/workspaces` | 本机工作区注册表（只读）：`{machine, count, workspaces}` |
+| `mesh_tasks`（工具） | `{session?, include?:'meta'\|'text', status?:'unacked'\|'all', limit?}`：列发给调用方会话（或显式 `session`）的任务；默认只列 `ackedAt` 为空且未 settled 的；`include:'text'` 带正文，正文文件缺失时该条 `textMissing:true` 不报错；输出 `count` / `unackedCount` 与列表同源 |
+| `mesh_tasks`（工具） | `{session?, include?:'meta'\|'text', status?:'unacked'\|'all', limit?}`：列发给调用方会话（或显式 `session`）的任务；默认 `unacked` = `ackedAt` 为空且未关闭——包含进行中的任务**和已 settled 但回执未签收的任务**（`receiptDigest`），每条带 `receiptStatus`/`settledAt`/`acked`；`include:'text'` 带正文，正文文件缺失时该条 `textMissing:true` 不报错；输出 `count` / `unackedCount` 与列表同源 |
+| `mesh_ack`（工具） | `{ids: string[], force?: boolean}`：批量签收（≤50），只写任务行 `ackedAt`/`ackBy`——**不产生回执、不注入、不等待**；返回 `{acked, skipped:[{id, reason}]}`（`not-found`/`not-mine`/`already-acked`/`settled`）。默认只能签收自己会话的任务，`force:true` 供协调代签（会让 worker 不再被提醒）。**签收 ≠ 完成**，任务仍需 `mesh_complete`；`dismissClaim:true` 是另一件事——**派单方**显式停掉该任务的 claim 看门狗（返回 `{dismissed, skipped}`，目标会话自 dismiss 会被拒 `dismiss-is-requester-side`） |
+| `GET /mesh/workspaces` | 本机工作区注册表（只读）：`{machine, count, workspaces}`；每条带 `cwdExists`（`true`/`false`；UNC 或无法判定时为 `null`，并附 `cwdExistsReason`，见 T-mws1zens）与 `lock` |
+| `POST /mesh/workspaces/prune` | 体 `{apply?, force?}`（loopback）：清掉 `cwd` 已不存在的僵尸工作区。**默认 dry-run**，返回 `{dryRun:true, stale:[{slug,cwd,reason,workerCount,workers,coordinatorCount,coordinators}], skipped:[…], removed:[]}`；`{apply:true}` 才写，写前备份 `workspaces.json.bak-prune-<yyyyMMdd-HHmmss>`。保守判据：UNC 路径 `skipped: unc`、`ephemeral` 条目跳过、有 workers/coordinators 成员的默认不删（`skipped: has-members`，要 `force:true`）；只删注册表条目，`ws/<slug>/` 下的任务与回执**不删**。 |
 | `GET /mesh/threads` | 线程列表：`{ thread, targetSessionId, targetTitle, count, lastTaskId, updatedAt, taskIds[] }`（`taskIds` 从任务库派生，按 createdAt 升序） |
 
 **取消（0.8.1）：停 turn，不删会话**——`POST /mesh/cancel` 与 `mesh_cancel({task})` 会先调 `sessionController.cancel` 停掉该会话当前 turn，再等 `cancelWaitMs`（默认 5s）确认 turn 关闭；仍未结算的任务立即写 `aborted` 回执（`reasonDetail` 带 `cancelled by <by>`）并投给 requester。面板「取消任务」按钮走同一条路径，note 里显示「turn 已停，会话仍在 / turn 未在 5s 内关闭」这类真实结果，不再无条件「已取消」。**停止 turn ≠ 删除/归档会话**：会话仍在，可以继续接下一单；要删会话请用 `/mesh/sessions/delete`。
@@ -340,9 +421,100 @@ batch 聚合通知（以及 batch alert）投给该 batch 的**第一个 request
 
 **线程（0.7.21）**：派活可带 `thread`（≤128 字节）把后续补丁归到同一线索。绑定写在 `~/.dsh/mesh-waker/threads.json`（0600，只在成功投递后更新）：`{ "TH-1": { targetSessionId, targetTitle, lastTaskId, count, updatedAt } }`。之后 `mesh_dispatch({ thread, text })` **可省略 `target`**，按绑定投递；未知 thread 直接报错并列出已知项（不猜、不回落到默认会话）；显式传 `target` 时以 target 为准并**改绑**该线程（日志 `thread TH-x rebound: old -> new`）。回执仍按 `requester` 返回派活方。
 
+**回执同样合并**：`receiptDigest:'on'` 时 `queue` 回执不再逐条注入——requester 空闲（`digestIdleDebounceMs` 防抖）或 `turn/end` 后收到一条 `[RECEIPT-DIGEST]`，`mesh_ack` 签收后停止提醒；`file`/`wake` 不变。
+
+**任务 digest 与签收（未发布，owner 2026-11-14 定）**：`digestDelivery:'on'` 时派单**不再直接注入正文**，只登记到任务板；会话 `turn/end` 之后注入一条 `[TASK-DIGEST] N 条待办（未签收）` 摘要（每行 `- <taskId> <标题>`，末尾提示用 `mesh_tasks({include:'text'})` 取正文、`mesh_ack({ids})` 签收），同一会话同时只有一条在飞 digest，重提醒退避 10/30 分钟且最多 2 次。digest **只改变 `queue` 排队行为**：`mode:'steer'`（明确要求立刻打断）仍然直接注入正文，且 steer 任务不会被列进 digest；**空闲会话不需要等下一个 turn**——落板后 `digestIdleDebounceMs`（默认 3s）到点且会话空闲就注入，多条会在窗口内合并成一条。**签收只是板标记**：不产生回执、不注入、不唤醒，也不改变任务生命周期；digest 模式的任务只能由 `mesh_complete` 结算（不做 observed 结算）。默认 `'off'`，与旧行为逐字一致。
+
+**目标 cwd 已不存在时的派活（未发布，T-mws1zens）**：`git worktree remove` 不会删会话记录，于是「会话还 live、目录已经没了」是常态。派活前会先校验目标 cwd：本地绝对路径不存在 → `mesh_dispatch` 抛错、`/mesh/inject` 返回 **409**（body 带 `details:{sessionId,cwd,reason:"cwd-missing"}`），**不写任务行、不建工作区**；cwd 为空（历史索引缺 cwd）或 UNC 路径无法判定时不拒绝，但响应里带 `warning`/`cwdWarning`，不再静默。`POST /mesh/workspaces/prune` 用来清理已经生成的僵尸工作区（默认 dry-run，UNC/ephemeral/有成员的一律保守跳过）。跨 worktree 派活仍然算跨区（落 `local/`），这条语义没变。
+
 **工作区锁（未发布，owner 2026-11-12 定 B 案）**：同一 workspace 里「会改 git」的任务应当串行。`POST /mesh/workspace/lock`（或 `mesh_lock({action:"acquire"})`）按 workspace 取一把 **advisory 锁**；持锁期间向该 workspace 的派活**照常登记任务与回执，但不投递 prompt**，任务行状态为 `waiting-lock`（等锁不消耗 baselineTurn、不会误判 `not-started`）；锁释放或过期后由 sweeper 自动投递一次。锁被他人持有时 `acquire` 返回 409（带持有人与到期时间），**不抢、不猜**；同会话重复 `acquire` 幂等续期。锁**只在进程内**：重启后 `GET /mesh/workspace/lock` 为空（日志 `workspace locks: cleared on start`）。**边界**：插件不创建 worktree、不切换分支、不跨机同步锁、不阻止任何读操作；`workspaceLockTtlMs` 控制默认 TTL。
 
-**状态流转（0.7.14 起含 `started`，0.7.26 起含 `lost`）**：派活写 `pending` → 目标会话的 `turn/start` 且该 turn 归属此任务时写 `started`（含 `startedAt`）→ 结算写 `settled`（补 `settledAt/durationMs/receiptRef/receiptSummary`）；超时未动写 `stalled`（即回执的 `not-started`）；`DELETE` 或批次取消写 `cancelled`；目标 workspace 被他人持锁时写 `waiting-lock`（锁释放后回到 `pending` 并投递，等锁期间不消耗 turn、不触发 `not-started`）。**宿主重启**后启动对账会把上一进程遗留的 `pending/started`（`settledAt=null`）标成 `lost` 并补发一条 `lost` 回执（摘要 `session restarted before this task finished; resend if still needed`），已结束的行不动。取消/停滞可以发生在 `pending` 或 `started`。**`durationMs` 口径**：任务库的 `durationMs` 从 `startedAt` 算起（未被观测到开始的从 `createdAt` 算），回执里的 `durationMs` 仍从投递时算。`refs[]` 由派活方经 `meta.refs` 传入（只存字符串，waker 不解析 `.worklog`）。
+**状态流转（0.7.14 起含 `started`，0.7.26 起含 `lost`）**：派活写 `pending` → 目标会话的 `turn/start` 且该 turn 归属此任务时写 `started`（含 `startedAt`；**digest 任务同样如此**，结算仍走 declared-only）→ 结算写 `settled`（补 `settledAt/durationMs/receiptRef/receiptSummary`）；超时未动写 `stalled`（即回执的 `not-started`）；`DELETE` 或批次取消写 `cancelled`；目标 workspace 被他人持锁时写 `waiting-lock`（锁释放后回到 `pending` 并投递，等锁期间不消耗 turn、不触发 `not-started`）。**宿主重启不等于任务死了（T-mwxjfvwn）**：旧行为是「上一进程遗留的 `pending/started`（`settledAt=null`）一律标 `lost` 并补发回执」。那条推理的前提是「本进程内存里没有它」，而 DSH 会话是持久化的——重启后它还在、还能继续干活。`T-MWXHO5U1` 因此被判 `lost`（会话 5 分半后仍在活动），回执里的「resend if still needed」是假话。
+
+现在是**两阶段**：
+
+1. **启动**只判有证据的：会话不存在 / 已归档 → `lost`；**判活只认三条**——`live === true`、`turnOpen === true`、`lastActivityAt > processStartedAt`（**本进程启动之后**仍有活动）→ `defer`（回 `pending`，记 `deferredAt` + `deferredReason: 'session-alive-after-restart'`，**不发回执**）；其余 → **hold**（`deferredReason: 'awaiting-restart-grace'`），不判死。
+2. **`restartGraceMs`（默认 5 分钟）之后**再判一次：仍无任何生命迹象才算证据，判 `lost` 并发回执；期间恢复的清掉 deferred 字段留在 `pending`。**两种启动结论都进复查**，否则被 `defer` 的行写一次就再没人看。
+
+> **判活不能用「建单之后有活动」**（T-mwxmcynk 收窄）：`lastActivityAt > row.createdAt` 几乎恒真，且它描述的正是**重启之前**发生的事——恰是重启无法与「任务已死」区分的那类证据。留着它会让所有安静行永久判活、复查路径变成死代码。重启伪造不出来的只有「本进程启动之后的活动」。
+
+探针（`listLocalSessions()`）抛错时**整轮跳过**并 `WARN`，一行都不判。历史误判的 `lost` 行会被有证据地复活：`reasonDetail: 'host restart'` + 会话 `live` + **`lastActivityAt > settledAt`**（被判死之后还活过）→ 回 `pending` + `resurrectedAt`；达不到这个条件的一律不动。取消/停滞可以发生在 `pending` 或 `started`。
+
+**`stalled` 可自愈（L2-20261124-03）**：`stalled` 曾经是单向门——看门狗只写不读，而取消接口把它当终态，于是「已被接单却显示卡住」的行既不会自愈也关不掉。现在 `claimSweep()` 每轮先做一次正向检查：`stalled` 且（`startedAt > 0` 或 `ackedAt > 0`）且**未结算** → 恢复 `pending` 并记 `resumedAt`（日志 `digest task resumed … reason=started|acked`），`stalledAt` 保留为历史；恢复后的行不会再被下一轮标回（`claimState` 把 `stalledAt` 视为「已升级过」）。**已 settled 的 stalled 行是历史，永不改写**（那是真卡住后被人关掉的记录）。
+
+**咨询类任务的答案交付（T-487）**：只回答、不改代码的任务，「产物就是答案」，而 `mesh_complete` 的 `summary` 上限 300 字装不下它。
+现在 `mesh_complete` 多了可选 `answer`：
+
+```js
+mesh_complete({
+  taskId: 'T-xxx', status: 'done',
+  summary: '推荐 10809，回退 10818/10808，别用 SP-WB',   // ≤300 字，进通知
+  answer: <完整答复全文>,                                  // 进回执 + 任务 API
+})
+```
+
+- 完整正文写进**回执**（`receipts.jsonl` 的 `answer` 字段，带 `answerChars`），并镜像到任务行，`GET /mesh/tasks/<id>` 的 `task.receiptAnswer` 直接可读；
+- 派单方收到的通知仍是「状态行 + 摘要」，**额外一行**指向全文：`完整答复 N 字见 GET /mesh/tasks/<id> 的 receiptAnswer（同 receipts.jsonl）`——不把 KB 级正文塞进一个回合；
+- 上限 20000 码点；超出会被截断并在回执里标 `answerTruncated: true`（`answerChars` 仍是原始长度），**绝不静默丢**；
+- **不传 `answer` 时行为逐字不变**（回执里没有这三个字段，通知也没有那行提示）——普通工程任务照旧。
+
+**同机回信有三条路，语义不同（T-487 更正）**：
+
+| 做法 | 落在哪 | 后果 |
+|---|---|---|
+| `mesh_complete({answer})` | **回执通道** | 同一单闭环：派单方收到完成通知 + 指向全文，无需再处理任何东西 → **咨询交付首选** |
+| `mesh_dispatch({target: <派单方 session id>})` | **任务板** | 在**派单方板上新生成一条任务**，它得自己 ack/complete，多一轮往返 |
+| `mesh_send` | hub 的 agent→agent **跨机**通道 | 同机必然被拒（`refusing to send a message to yourself`，设计使然）——它寻址的是**机器**，不是会话 |
+
+所以「同机没办法回复派单方」是**错的**：`mesh_dispatch` 到派单方 session id 是通的（实测 `check-delivery => INJECTED`）。`mesh_send` 被拒不是缺通道，而是选错了工具。
+只是对**咨询**这类「产物就是答案」的交付，走回执（`answer`）比开一条新任务更省事、也不会把答案截断在 300 字。
+**兜底**：worker 既不 `mesh_complete` 也不写回执时，由 claim 看门狗覆盖——通知后 `digestClaimWarnMs`（默认 30 分钟）无声明即 `WARN digest task unclaimed` + 给派单方 advisory 回执，2× 窗口后行标 `stalled`（T-485）。
+
+**ack 不是完成（T-485）**：digest 任务被通知后，worker 按角色卡**先 `mesh_ack`**，再干活、最后 `mesh_complete`。
+因此看门狗盯的正是「已通知 → 已声明」这段，而它恰好**在 ack 之后**——`claimState` 曾把 `ackedAt` 当成「已解决」，
+结果是**按规矩签收的 worker 让告警永久静默**（T-mwj664cc 就是这么丢的：通知→ack→回合结束→无声明，30 分钟后什么都没发生）。
+现在只有两种东西能让看门狗闭嘴：
+
+| 标记 | 谁写 | 语义 | 会停看门狗吗 |
+|---|---|---|---|
+| `settledAt` | 结算（`mesh_complete` / `turn/end`） | 任务真的结束了 | **会** |
+| `ackedAt` / `ackBy` | worker 的 `mesh_ack` | 「我看到了」，**不是**完成 | **不会**（T-485 前会，属 bug） |
+| `receiptAckedAt` / `receiptAckBy` | 派单方对回执的签收 | 「这条回执我看过了」 | **不会**（且只有已结算的行才会有） |
+| `claimDismissedAt` / `claimDismissedBy` | **派单方** `mesh_ack({dismissClaim:true})` | 显式免打扰：这条别再提醒我 | **会** |
+
+**窗口语义**：`digestClaimWarnMs`（默认 30 分钟）从 `notifiedAt` 起算——到点仍无 `settledAt` → 日志 `WARN digest task unclaimed`
+（带 `started=` / `acked=` 便于判断卡在哪一步）+ 给派单方一条 `status: unclaimed` 的 advisory 回执，**行保持 `pending`**；
+到 2× 窗口仍未声明 → 行标 `stalled` 并保留待人工处置。扫描间隔 `claimSweepMs`（默认 15 秒）。
+**免打扰只能由派单方发起**：目标会话调 `dismissClaim:true` 会被拒（`skipped: [{reason:"dismiss-is-requester-side"}]`），
+否则 worker 又能把自己的告警关掉。dismissal 只停告警，不结算、不写回执。
+
+**`lost` 不是终态（T-484）**：重启对账只是「没收到声明」的临时判断，不代表活没干完。
+此后目标会话调用 `mesh_complete(status:"done"|"partial")` 命中 `status=lost` 的行时，waker 会**把行翻回 `settled`**
+（`receiptStatus` = `completed`/`partial`，写 `recoveredAt`，原时间保留在 `lostAt`），回执 `source: "declared"`，
+并在通知里明写「此前因宿主重启被标 lost，worker 已补交，无需重派」——派单方不必重派。
+**幂等边界不变**：已 `settled` 的行再次声明仍被拒收（不降级、不写第二条回执），但拒收会向派单方发一条
+`[RECEIPT-ADVISORY] <id> already <status> — duplicate <status> declaration from <session> ignored`，不再只有日志。
+
+**未结算的行同样可被声明结算（T-mwtaoe4s）**：宿主重启或插件重载后，账本里可能还躺着
+`pending`/`started`/`waiting-lock` 的行，而 `pendingTasks` 已经空了。这类行以前会和终态一起回
+`alreadySettled:true` 并被丢弃——worker 以为活已完，成果再没人登记。现在它们与 `lost` 一样接受
+`mesh_complete`，真正写 `settled` + `receiptStatus` 并发回执；**不伪造** `lostAt`/`recoveredAt`
+（那两个只属于真的被标过 lost 的行），返回体带 `recovered:true` 与 `declaredRowStatus` 说明命中的是哪种行。
+真正终态（`settled`/`cancelled`/`stalled`）仍拒收并仍发 advisory。
+
+状态流转图（含恢复边）：
+
+```text
+pending ──turn/start──▶ started ──turn/end / mesh_complete──▶ settled
+   │                      │
+   ├──stall──▶ stalled    └──cancel──▶ cancelled
+   │             │
+   │             └──resumed (startedAt/ackedAt 存在且未结算)──▶ pending  (resumedAt, stalledAt 保留)
+   │
+   ├──restart──▶ lost ──mesh_complete(done|partial)──▶ settled  (recoveredAt, lostAt 保留)
+   │
+   └──runtime forgot it (pending/started/waiting-lock) ──mesh_complete──▶ settled  (无 recoveredAt/lostAt)
+```**`durationMs` 口径**：任务库的 `durationMs` 从 `startedAt` 算起（未被观测到开始的从 `createdAt` 算），回执里的 `durationMs` 仍从投递时算。`refs[]` 由派活方经 `meta.refs` 传入（只存字符串，waker 不解析 `.worklog`）。
 
 **面板**：任务面板在「Mesh 信箱」页面顶部标签「派活任务」里（与「信箱」并列）；设置页只保留一行跳转说明。**左右分栏**：左栏按批次聚合（组头 `B-xxx · done/total · 总耗时`，可折叠；无 batchId 归「未分组」置底），行内 `ID / 状态 / 耗时(人读) / 目标会话`；右栏为选中任务详情（创建→开始→结束时间线、正文全文、回执摘要、refs、打开会话/取消任务），空态「选择左侧任务查看详情」；窄屏（<900px）退化为上下布局。顶部统计 `pending/进行中/今日完成/停滞`，支持状态与目标会话过滤；右栏 tab 顶部还有一条「派活任务：N 条待办/进行中」入口摘要。入口名可用 `entryLabel` 配置（默认 `Mesh 信箱`）。
 
@@ -410,8 +582,8 @@ HTTP（loopback）：`GET /mesh/batches`、`GET /mesh/batches/<id>`（含每个�
 
 | 端点 | 作用 |
 |---|---|
-| `GET /mesh/sessions` | 列出本机会话（按最后活动排序）：`id` / `title` / `cwd` / `workspace` / `last_active` / `live` / `archived`。分页参数 `limit`（默认 80，夹取到 1–500）、`offset`（默认 0）、`archived`（`1`/`0`/省略）、`cwd`（精确匹配）、`q`（标题子串，大小写不敏感）；响应含 `{ ok, total, limit, offset, sessions }`，`total` 是过滤后总数。`?live=1` 仍只返回未归档会话 |
-| `POST /mesh/inject` | 向已有会话投一轮任务：按 `session`（完整 id）→ 精确标题 → 标题唯一子串寻址；歧义或找不到返回 400。`mode` 为 `queue`（默认，等当前回合）或 `steer`（打断当前回合） |
+| `GET /mesh/sessions` | 列出本机会话（按最后活动排序）：`id` / `title` / `titleSource` / `cwd` / `workspace` / `last_active` / `live` / `archived`。**`title` 以 DSH 实际标题为准**（`titleSource: "dsh"`，读 `~/.dsh/storages/session_projcache/sessions/<id>.json` 的 `record.rows.title.val`），读不到才退回本地索引快照（`titleSource: "cached"`）；两者不一致时该条另带 `titleStale: true`。分页参数 `limit`（默认 80，夹取到 1–500）、`offset`（默认 0）、`archived`（`1`/`0`/省略）、`cwd`（精确匹配）、`q`（标题子串，大小写不敏感）；响应含 `{ ok, total, limit, offset, sessions }`，`total` 是过滤后总数。`?live=1` 仍只返回未归档会话 |
+| `POST /mesh/inject` | 向已有会话投一轮任务：按 `session`（完整 id）→ 精确标题 → 标题唯一子串寻址；歧义或找不到返回 400。**标题已过期（`titleStale`）的会话拒绝按标题投递**：返回 400 并列出对应 session id，请改用 id。`mode` 为 `queue`（默认，等当前回合）或 `steer`（打断当前回合） |
 | `POST /mesh/sessions/create` | 新建会话并绑定工作区，可选首轮 `prompt`；返回 `sessionId` / `workspaceId` / `workspacePath` / `prompted` |
 | `POST /mesh/sessions/archive` | 归档会话：日志保留、侧栏隐藏；存活的会话会被宿主拒绝（`workspace/session-active`） |
 | `POST /mesh/sessions/delete` | 删除会话：支持 `session`（id，可省略 `session-` 前缀）或 `title`（精确/唯一子串）寻址，标题歧义返回 400 并列出候选；先停掉在跑的 agent（`sessionController.cancel` + 宿主 dispose 钩子），摘掉 `conversations.json` 里指向它的绑定，再删会话目录；停不下来的返回 **409**，不会假报成功 |
@@ -491,15 +663,27 @@ dsh-mesh-dispatch --transport hub --to dsh-peer-b --text "…" --dry-run
 
 **新建会话的工作区归属（未发布版起）**：createIfMissing 新会话默认继承**调用方会话的 cwd/工作区**；需要指定时用 workspacePath（别名 cwd，绝对路径）。拿不到调用方 cwd 又没传 workspacePath → 直接拒绝（不回退收件箱）；workspacePath 与调用方工作区不同 → 也直接拒绝，并给出三条出路（改派该区已有会话 target:<id> / 去掉 workspacePath 继承本区 / 到目标工作区的会话里发起）。返回体带 workspacePath 与实际 workspace slug，便于确认落在哪里。
 
+**返回体还报「任务落在哪一层」（T-mwtaoe4s）**：`ledgerScope`（`workspace`/`machine`）与 `ledgerWorkspace` 是任务行**实际写入的账本层**，与 `workspace`（会话所在工作区）不是一回事——之前两者不一致时响应不说，于是「会话在工作区里、任务却进了 `local/`」看不出来。现在任务行真的落进机器账本（`scope=machine` 且 `scopeUncertain=true`）时还会附一条 warning 说明原因与出路。
+
 **共享工作树的边界（未发布）**：`mesh_dispatch` 只**回读**目标工作区的 git 信息（分支/HEAD/是否脏）并校验 `expectBranch`、`artifacts`，**不创建 worktree、不切换分支、不加树锁、不把派生产物写回主工作区**——这些属于工作流/约定层，由协调会话与 owner 决定。
 
 工具描述里明确写了：投递后**不要轮询等待**，插件会在回合结束时写回执；要「全部完成再叫我」就用同一个 `batchId`。
 
 **任务 ID 会随正文交给会话**：注入到目标会话的正文前有一行 `[TASK <id> · THREAD <id|-> · BATCH <id|-> · FROM <requester>] <本地时间>` 表头（默认开启，`injectHeader: false` 关闭；表头在**注册任务之后**渲染，`TASK` 一定是真实 id，不会出现 `-`），正文本身逐字不变；会话可以直接在自己的账本/WORKLOG 里引用该 taskId/thread，不用再从派活正文里猜。
 
+**表头第二行：怎么回信（T-mwxn99u7）**：`FROM` 只说了谁派单，没说怎么回，于是 worker 要么猜、要么被 `mesh_` 前缀骗去用 hub 的 `mesh_send`（本地会话不在 hub 里，发不出去），要么回头问人「我该回给哪个会话」——owner 抱怨的正是这个。现在 `[TASK …]` 行之后固定多**一行**：
+
+```
+REPLY: 回信＝mesh_complete({taskId:'T-xxx'})（交付结果并终结本单，回执直接投给 <requester>）· mesh_tasks 查看派给自己的单 · 不要用 mesh_send／mesh_inbox（跨机 hub agent 通道，本地会话不在其中）
+```
+
+用真实 taskId 代入；无 taskId 的 `POST /mesh/inject` 只给 `mesh_tasks` + 通道警告，不给 `mesh_complete` 假承诺。**只加一行**是有意的：注入正文越长，worker 越容易略过真正的工作内容。
+
+**「谁派的」在任务板上可查（T-mwxn99u7）**：`mesh_tasks` 每行带 `requester`（回信地址）、`requesterTitle`（会话已归档/不存在时为 `null`，不编造、不抛错）与 `targetSessionId`；字段名与 `GET /mesh/tasks` 的 `taskRowForApi` 一致，两套投影不会各说各话。
+
 **worker 侧线程工具（0.7.23，`mesh_thread`）**：`action=list`（`scope=mine|all`）看绑定；`action=subscribe, thread=TH-1` 把**调用方会话**绑到该线程（已被别的会话占用 → 拒绝并报占用者，不抢）；`action=release, thread=TH-1` 只有当前绑定者能解绑，解绑后该线程从 `threads.json` 移除——未来不带 `target` 的派活会报 `unknown thread`，即「交回协调」语义。调用方会话来自宿主传入的 caller（`extra.agent.id`/`sessionId`），拿不到就明确报错，不猜默认会话。同一逻辑也暴露为 loopback HTTP：`POST /mesh/threads/subscribe`、`POST /mesh/threads/release`（body `{thread, sessionId}`）；`GET /mesh/threads` 每条新增 `subscribedBy`（`dispatch`/`self`）与 `taskIds[]`。
 
-**worker 侧完成声明（0.7.31，`mesh_complete`）**：被派活的会话可主动声明结果——`mesh_complete({taskId, status: 'done'|'partial'|'blocked', summary?, detail?})`。命中**属于调用方会话的在飞任务**才结算：`done→completed`、`partial→partial`、`blocked→failed`（`detail` 成为回执 `reasonDetail`），`summary` 用会话自己写的（≤300 字，只落 `receipts.jsonl`），回执 `source=declared`；未知 taskId、别人的任务、已结算任务都明确报错（已结算返回 `alreadySettled:true`，不重复投递）。未声明的任务仍按 `turn/end` 自动结算，回执 `source=observed`。HTTP 侧：`POST /mesh/tasks/complete`（body `{taskId, status, summary?, detail?, sessionId}`）。
+**worker 侧完成声明（0.7.31，`mesh_complete`）**：被派活的会话可主动声明结果——`mesh_complete({taskId, status: 'done'|'partial'|'blocked', summary?, detail?})`。命中**属于调用方会话的在飞任务**才结算：`done→completed`、`partial→partial`、`blocked→failed`（`detail` 成为回执 `reasonDetail`），`summary` 用会话自己写的（≤300 字，只落 `receipts.jsonl`），回执 `source=declared`；未知 taskId、别人的任务、已结算任务都明确报错（已结算返回 `alreadySettled:true`，不重复投递）。**「已结算」只指真正的终态**：`lost`/`pending`/`started`/`waiting-lock` 这类未结算行仍可被声明结算（返回 `recovered:true` 与 `declaredRowStatus`），因为它们代表「运行时把这条丢了」，不是「活已经做完」。未声明的任务仍按 `turn/end` 自动结算，回执 `source=observed`。HTTP 侧：`POST /mesh/tasks/complete`（body `{taskId, status, summary?, detail?, sessionId}`）。
 
 **自查工具是否注册成功**：`GET /mesh/status` 的 `tools` 字段给出 `{dispatch, ask, thread, complete}` 四个布尔值，失败原因在 `toolsError`（例如 `host exposes no tools service`）。工具注册会等待宿主 tools 服务就绪（最多重试 5 次、每次 500ms），每次成功/失败都写一行到 waker 日志；模型说「工具未注册」时先看这些字段，不要猜。
 
@@ -626,6 +810,13 @@ grep -c "pull failed" ~/.dsh/mesh-waker/waker.log     # 同类错误出现次数
 tail -n 50 ~/.dsh/mesh-waker/waker.log                # 最近上下文
 ```
 
+## 会话标题来源（未发布）
+
+`title` 是 DSH 实际标题（`titleSource: "dsh"`），不是 waker 索引里的创建时快照：DSH UI 改名后索引不会更新，按旧标题选目标会**投错会话**（实测把 `xiajiang/audit` 投给了 `虾酱 · worker` 而非 `虾酱 · 协调`）。因此：
+
+- `GET /mesh/sessions` 每条带 `titleSource`（`dsh`/`cached`），索引与 DSH 不一致时带 `titleStale: true`，并在 `waker.log` 记一行 `title stale <sessionId> index=<a> dsh=<b>`；
+- 按标题投递（`/mesh/inject`、`mesh_dispatch` 的标题目标、topic 的 `titlePattern`）遇到 `titleStale` **拒绝**并提示改用 session id；按 id 投递不受影响。
+
 ## 面板操作（0.7.6）
 
 设置页「本机会话」列表（数据来自 `GET /mesh/sessions`）：
@@ -650,9 +841,36 @@ cd hub && cp .env.example .env && docker compose up -d --build
 
 MIT
 
+## 角色投影（`/mesh/roles`，0.9.0 起）
+
+工作区的「角色 → 当前会话」只有一份真源在仓库侧（`team.json`，`rotate-session` 是唯一写者）。waker 作为 `workspaces.json` 的唯一写者，接收**通告**而不是被直接改文件：`POST /mesh/roles`（loopback only）把映射写进工作区条目的 `roleSessions` 与 `roleProjection`；`GET /mesh/roles?workspace=<slug>` 读回。`/mesh/status.roleProjection` 给出当前工作区的计数。
+
+### 三个状态，别混（T-489）
+
+判断一个角色指向的会话能不能用，**不能用「此刻有没有加载进内存」**——闲置是常驻角色会话的正常状态（本机 dsh-mesh 的 5 个常驻会话长期是 `ok:true, archived:false, live:false`）。三者分开：
+
+| 状态 | 含义 | 投递行为 |
+|---|---|---|
+| `live` | 已加载进内存 | 直接投递 |
+| `idle` | 会话**存在**但未加载 | **正常投递**；`promptWithResume()` 会先 `agents.resume` 把冷会话唤起来再投 |
+| `archived` / `missing` | 已归档 / 本机查无此会话 | 不投递，park 并记 `role-unresolved` |
+
+### `unresolved` 与 `idle` 的语义
+
+- `roleProjection.unresolved`：推送里**用不了**的 sessionId 列表——本机查无此会话，或该会话已归档。这是需要人看一眼的信号。
+- `roleProjection.idle`：**存在但当时未加载**的 sessionId 列表。这是**正常**状态，不需要处理；列出来只是为了让人不必猜「冷会话是不是坏了」。
+
+> 0.9.0 之前 `unresolved` 是用「是否加载」算的，于是冷会话被报成 unresolved，接力随之 park——既不投递也不唤醒，日志还看着像会话没了。T-489 修的就是这个。`unresolved` 字段名保留（向后兼容），含义收窄；`idle` 是新增字段，`/mesh/status.roleProjection` 同时给两个计数。老数据里没有 `idle` 时按空数组处理。
+
 ## 跨机消息绑定（`/mesh/bind`）
 
-这条路径**只服务跨机来件**：hub 把消息 ping 给 waker，若该 `conversation` 有 `deliverTo`（或面板绑定 `panelSessionId`），waker 直接把 wake prompt 投进那个会话（默认 `mode: 'queue'`，像用户打字一样排队）。**未绑定的 conversation 不再自动新建「Mesh 收件箱」会话、也不消费消息**：消息保持 unread 等人工 `/mesh/bind`，日志写 `conversation=<c> target=deferred reason=unbound`；已有绑定则写 `target=<sessionId> reason=bound`。这保证「开机后 4 条消息各建一个 inbox 会话并被标记已读」不会再发生。
+这条路径**只服务跨机来件**：hub 把消息 ping 给 waker，若该 `conversation` 有 `deliverTo`（或面板绑定 `panelSessionId`），waker 直接把 wake prompt 投进那个会话（默认 `mode: 'queue'`，像用户打字一样排队）。**未绑定的 conversation 会新建一个会话并绑上**（`unboundDeliveryMode` 默认 `'auto-create'`，T-mwzfxyb7）：会话建在收件箱工作区（`workspacePath`/`sessionCwd`）、标题取对话名、绑定并记 `deliverToAuto`，日志写 `conversation=<c> target=auto-created session=<id> reason=unbound`；同一对话后续消息复用该会话。没有配置收件箱工作区时**直接 park，不猜路径**。每小时最多建 `unboundAutoCreateMaxPerHour`（默认 6）个，超限退回 park 并 `WARN`；计数持久化，重启不清零。
+
+> **为什么曾经不这么做，现在又做了**：T-426 当年禁掉自动建会话是**止血**——投递失败会清掉绑定，对话变「未绑定」，下一步就掉进新建的收件箱会话，每次重试炸一个（19 个收件箱会话，12 个在同一天）。那一步已修好（投递失败**保留绑定**、标 deferred、留未读），病根没了，owner 2026-11-28 决定恢复，并保留 per-hour 上限防爆。升级**不重放**历史积压（否则一次性炸一批），重放只走 `mesh_rebind({replay:true})`。
+
+`'park'` 仍可用（显式配置），行为回到 T-490：标已读 + 进 `unbound.jsonl` 队列，日志写 `target=parked reason=unbound`；已有绑定则写 `target=<sessionId> reason=bound`。
+
+**改绑**：`mesh_rebind({conversation, to?, replay?})`。不传 `to` 绑到调用方会话（自动建出来的会话可以自己说「这不该投我」）；传 `to` 绑到指定会话，解析不到报错。改绑已绑定到活会话的对话允许，但一定记 `old→new` 与调用方。
 
 > **本机会话之间不要用这套。** 同机派活走 `/mesh/inject`（命令行：`npx dsh-mesh-dispatch --title "<session-title>" --file task.txt`，需要唤醒时加 `--wake`）——毫秒级、离线可用，不必让消息绕中枢一圈。
 

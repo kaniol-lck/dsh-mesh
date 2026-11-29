@@ -214,6 +214,8 @@ if (!wakerStatus.ok || wakerStatus.status !== 200) {
   add('waker-stale', 'waker disk/process versions match', 'SKIP', 'waker unreachable')
   add('waker-registered', 'waker registered with hub', 'SKIP', 'waker unreachable')
   add('waker-backlog', 'waker pending tasks low', 'SKIP', 'waker unreachable')
+  add('waker-unread', 'no unread mail left unwoken', 'SKIP', 'waker unreachable')
+  add('waker-unbound', 'no mail parked without a target', 'SKIP', 'waker unreachable')
 } else {
   const versions = wakerBody?.pluginVersions ?? {}
   add('waker', 'waker status reachable', 'PASS', `${originOf(options.waker)} (plugin ${versions.process ?? '?'})`)
@@ -222,6 +224,32 @@ if (!wakerStatus.ok || wakerStatus.status !== 200) {
   add('waker-registered', 'waker registered with hub', wakerBody?.registered === true && wakerBody?.lastError === null ? 'PASS' : 'WARN', `registered=${wakerBody?.registered} lastError=${wakerBody?.lastError ?? 'null'}`)
   const pending = Number(wakerBody?.pendingTasks ?? 0)
   add('waker-backlog', 'waker pending tasks low', pending > 10 ? 'WARN' : 'PASS', `${pending} pending task(s)`)
+  // T-486: mail sitting unread that nobody was woken for. The waker computes it (unread
+  // watchdog), so this stays a single HTTP read and needs no hub credentials.
+  const overdue = wakerBody?.overdueUnread ?? {}
+  const overdueCount = Number(overdue.count ?? 0)
+  const oldestMinutes = overdue.oldestAgeMs ? Math.round(overdue.oldestAgeMs / 60000) : null
+  add(
+    'waker-unread',
+    'no unread mail left unwoken',
+    overdueCount > 0 ? 'FAIL' : (overdue.checkedAt ? 'PASS' : 'WARN'),
+    overdueCount > 0
+      ? `${overdueCount} unread message(s) never woken, oldest ${oldestMinutes}m`
+      : (overdue.checkedAt ? 'none overdue' : 'not checked yet (watchdog has not run)'),
+  )
+  // T-490: mail that arrived with no delivery target is now parked (read + queued) instead of
+  // left unread forever. Parking is what stops the pull loop, but it also means nothing else
+  // will ever notice — so this check is the only thing that turns "nobody bound this
+  // conversation" into something a human sees. Fails, not warns: the mail is not being handled.
+  const parkedCount = Number(wakerBody?.unboundPending ?? 0)
+  add(
+    'waker-unbound',
+    'no mail parked without a target',
+    parkedCount > 0 ? 'FAIL' : 'PASS',
+    parkedCount > 0
+      ? `${parkedCount} conversation(s) parked, nobody bound to receive them — bind with POST /mesh/bind {conversation,sessionId}`
+      : 'none parked',
+  )
 }
 
 // ---------------------------------------------------------------- local ports

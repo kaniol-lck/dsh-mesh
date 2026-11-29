@@ -19,7 +19,7 @@
 import { createServer } from 'node:http'
 import { appendFileSync, existsSync, mkdirSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs'
 import { tmpdir, networkInterfaces, homedir, hostname } from 'node:os'
-import { join, dirname, resolve, basename } from 'node:path'
+import { join, dirname, resolve, basename, isAbsolute } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { createHash, createHmac, randomUUID, timingSafeEqual } from 'node:crypto'
 import { getCACertificates, setDefaultCACertificates } from 'node:tls'
@@ -28,10 +28,12 @@ import { zstdDecompressSync } from 'node:zlib'
 // ── Pure helpers moved to lib/ (T-292); re-exported below so external imports are stable.
 import { truncateText, truncateUtf8, previewText, inlineBodyText, humanDuration, durationToMs, cleanTaskSubject, resolveTaskSubject, messageText } from './lib/text.mjs'
 import { classifyTurnEnd, buildReceipt, receiptNoticeText, deriveLivenessState, buildBatchReceipt } from './lib/receipt.mjs'
-import { MESH_DISPATCH_TOOL, MESH_ASK_TOOL, DISPATCH_OUTPUT, ASK_OUTPUT, MESH_COMPLETE_TOOL, COMPLETE_OUTPUT, MESH_THREAD_TOOL, THREAD_OUTPUT, MESH_CANCEL_TOOL, CANCEL_OUTPUT, MESH_LOCK_TOOL, LOCK_OUTPUT, validateToolSchema, buildDispatchMeta } from './lib/tools.mjs'
+import { MESH_DISPATCH_TOOL, MESH_ASK_TOOL, DISPATCH_OUTPUT, ASK_OUTPUT, MESH_COMPLETE_TOOL, COMPLETE_OUTPUT, MESH_THREAD_TOOL, THREAD_OUTPUT, MESH_REBIND_TOOL, REBIND_OUTPUT, MESH_CANCEL_TOOL, CANCEL_OUTPUT, MESH_LOCK_TOOL, LOCK_OUTPUT, MESH_TASKS_TOOL, TASKS_OUTPUT, MESH_ACK_TOOL, ACK_OUTPUT, validateToolSchema, buildDispatchMeta } from './lib/tools.mjs'
 import { hubConsoleUrlFor, SESSION_PAGE_DEFAULT, SESSION_PAGE_MAX, paginateSessions, normalizeThread, withTaskHeader, isCoordinatorTitle, classifyRoleCandidates, ROLE_UNRECOGNIZED_MAX } from './lib/session.mjs'
 import { resolveTaskText, storeTaskText, compactTaskRows } from './lib/tasks.mjs'
-import { LOG_MAX_BYTES_DEFAULT, clampInterval, normalizeSha } from './lib/settings.mjs'
+import { LOG_MAX_BYTES_DEFAULT, clampInterval, resolveUnreadWatchdog, resolveRotationWatchdog, normalizeSha } from './lib/settings.mjs'
+import { classifyRotationCandidate, describeRotationNotice, pruneCooldownLedger } from './lib/rotation-watchdog.mjs'
+import { classifyOverdue, describeOverdue } from './lib/unread-watchdog.mjs'
 import { findOutboundSession, readLogTail } from './lib/origin-scan.mjs'
 import { createReceiptFlow } from './lib/receipt-flow.mjs'
 import { createThreads } from './lib/threads.mjs'
@@ -40,12 +42,17 @@ import { createTaskLifecycle } from './lib/task-lifecycle.mjs'
 import { createHubTaskConsumer } from './lib/hub-tasks.mjs'
 import { readGitContext, describeArtifacts, normalizeArtifacts } from './lib/git-context.mjs'
 import { createWorkspaceLocks } from './lib/workspace-locks.mjs'
+import { createDshTitleReader, applyDshTitles } from './lib/session-titles.mjs'
+import { createSettleHook } from './lib/settle-hook.mjs'
+import { createUnclaimedNotice } from './lib/unclaimed-notice.mjs'
+import { digestCandidates, buildDigestText } from './lib/task-digest.mjs'
+import { buildReceiptDigestText, receiptDigestCandidates } from './lib/receipt-digest.mjs'
 import { normalizeCoordinators, coordinatorsView, expireCoordinators, syncPrimary, primaryOf, isOwnerTokenValid, recordAudit } from './lib/coordinators.mjs'
 
 // Re-export the same symbols from lib/ so `import ... from index.js` keeps working.
 export { truncateText, truncateUtf8, previewText, inlineBodyText, humanDuration, durationToMs, cleanTaskSubject, resolveTaskSubject, messageText } from './lib/text.mjs'
 export { classifyTurnEnd, buildReceipt, receiptNoticeText, deriveLivenessState, buildBatchReceipt } from './lib/receipt.mjs'
-export { MESH_DISPATCH_TOOL, MESH_ASK_TOOL, DISPATCH_OUTPUT, ASK_OUTPUT, MESH_COMPLETE_TOOL, COMPLETE_OUTPUT, MESH_THREAD_TOOL, THREAD_OUTPUT, MESH_CANCEL_TOOL, CANCEL_OUTPUT, MESH_LOCK_TOOL, LOCK_OUTPUT, validateToolSchema, buildDispatchMeta } from './lib/tools.mjs'
+export { MESH_DISPATCH_TOOL, MESH_ASK_TOOL, DISPATCH_OUTPUT, ASK_OUTPUT, MESH_COMPLETE_TOOL, COMPLETE_OUTPUT, MESH_THREAD_TOOL, THREAD_OUTPUT, MESH_REBIND_TOOL, REBIND_OUTPUT, MESH_CANCEL_TOOL, CANCEL_OUTPUT, MESH_LOCK_TOOL, LOCK_OUTPUT, MESH_TASKS_TOOL, TASKS_OUTPUT, MESH_ACK_TOOL, ACK_OUTPUT, validateToolSchema, buildDispatchMeta } from './lib/tools.mjs'
 export { hubConsoleUrlFor, SESSION_PAGE_DEFAULT, SESSION_PAGE_MAX, paginateSessions, normalizeThread, withTaskHeader, isCoordinatorTitle, ROLE_NAMES, ROLE_UNRECOGNIZED_MAX, titleRoleCandidate, classifyRoleCandidates } from './lib/session.mjs'
 export { createReceiptFlow } from './lib/receipt-flow.mjs'
 export { createThreads } from './lib/threads.mjs'
@@ -440,7 +447,24 @@ const SAVED_CONFIG_KEYS = [
   'throttleMaxWakesPerWindow',
   'throttleWindowMs',
   'conversationCooldownMs',
+  'unreadWatchdogMs',
+  'unreadOverdueMs',
 ]
+
+/**
+ * How long after the hub comes up the first unread reconciliation runs (T-mwmcxog4). Deliberately
+ * independent of `catchUpDelayMs`: that knob answers "when may we replay missed history", and
+ * borrowing it made the watchdog invisible for its default ten minutes.
+ */
+const UNREAD_WATCHDOG_FIRST_RUN_MS = 5000
+
+/**
+ * First rotation pass, after the hub comes up (T-mx1lsm37). Kept separate from the unread
+ * watchdog's constant so tuning one cannot silently move the other. Deliberately short: a watchdog
+ * that stays invisible for its first full interval is indistinguishable from one that is not wired
+ * at all, which is the exact failure this task exists to remove.
+ */
+const ROTATION_WATCHDOG_FIRST_RUN_MS = 3000
 
 const savedConfigPath = () => join(homedir(), '.dsh', 'mesh-waker', 'config.json')
 
@@ -572,11 +596,22 @@ function normalizeBase(config) {
     catchUpOnStart: c.catchUpOnStart !== false,
     catchUpDelayMs: Number(c.catchUpDelayMs ?? 12000),
     catchUpMaxConversations: Number(c.catchUpMaxConversations ?? 3),
+    // T-486: how often to reconcile inbox against wake history, and how old an unread
+    // message must be before it counts as 'nobody was woken for this'. 0 disables the timer.
+    // Resolved together in settings.mjs: 0 keeps meaning "disabled" here, which is why
+    // these two go through clampDuration rather than clampInterval (T-mwxcog4).
+    ...resolveUnreadWatchdog(c),
+    // T-mx1lsm37: how often to look for sessions that have outgrown their log, at what size, and
+    // how long one session stays quiet after being reported. 0 = the watchdog never runs.
+    ...resolveRotationWatchdog(c),
     // --- task receipts (0.5.1) -------------------------------------------------------
     // A task injected with meta.taskId gets exactly one receipt when its turn ends (or
-    // when it never starts). file = JSONL only (quiet default); queue/wake also notify
-    // receiptTo. Nothing here ever carries a token or a secret.
-    receiptMode: ['file', 'queue', 'wake'].includes(String(c.receiptMode)) ? String(c.receiptMode) : 'file',
+    // when it never starts). queue notifies the requester (or receiptTo, via the receipt
+    // digest when enabled); file = JSONL only, an explicit opt-in for quiet/automated
+    // flows. Nothing here ever carries a token or a secret. (T-483: the default used to
+    // be file, which silently bypassed the whole notification stack for any dispatch
+    // that did not pass receipt:"queue".)
+    receiptMode: ['file', 'queue', 'wake'].includes(String(c.receiptMode)) ? String(c.receiptMode) : 'queue',
     receiptFile: c.receiptFile ? String(c.receiptFile) : join(homedir(), '.dsh', 'mesh-waker', 'receipts.jsonl'),
     receiptTo: c.receiptTo ? String(c.receiptTo).trim() : '',
     receiptSummaryChars: clampInterval(c.receiptSummaryChars, 300, 20, 4000),
@@ -614,6 +649,68 @@ function normalizeBase(config) {
     cancelWaitMs: clampInterval(c.cancelWaitMs, 5000, 0, 10000),
     // Advisory workspace lock TTL (T-418): serialises git-changing dispatches per workspace.
     workspaceLockTtlMs: clampInterval(c.workspaceLockTtlMs, 600000, 10_000, 3_600_000),
+    // Settle hook (T-452): off by default. When a command is set, a settled task runs it once
+    // after a coalescing window; argv array only, never a shell string.
+    settleHookCommand: c.settleHookCommand ? String(c.settleHookCommand).trim() : '',
+    settleHookArgs: Array.isArray(c.settleHookArgs)
+      ? c.settleHookArgs
+          .map((value) => String(value))
+          .filter((value) => value !== '')
+          .slice(0, 20)
+      : [],
+    settleHookTimeoutMs: clampInterval(c.settleHookTimeoutMs, 60000, 5000, 300000),
+    settleHookDebounceMs: clampInterval(c.settleHookDebounceMs, 300000, 0, 600000),
+    // Task digest (T-459): off by default so an upgrade behaves exactly as before. When on,
+    // dispatches only land on the board and one short digest is injected after a turn ends.
+    digestDelivery: String(c.digestDelivery) === 'on' ? 'on' : 'off',
+    // An idle session never emits turn/end, so a digest would never fire: the registration
+    // path also schedules one after this debounce (T-462).
+    digestIdleDebounceMs: clampInterval(c.digestIdleDebounceMs, 3000, 500, 60_000),
+    // A digest task that is still unnotified after this window is a delivery bug, not a
+    // queue: log a WARN and retry once (T-470).
+    digestNotifyWarnMs: clampInterval(c.digestNotifyWarnMs, 90_000, 1000, 600_000),
+    // A digest task is announced and then only closed by mesh_complete, so a forgotten
+    // declaration is invisible: warn the dispatcher after this window, mark it stalled at
+    // twice the window (T-mwgtchp6).
+    digestClaimWarnMs: clampInterval(c.digestClaimWarnMs, 1_800_000, 60_000, 21_600_000),
+    // How often the claim sweep looks at digest tasks (a sweep, not a per-task timer, so a
+    // restart picks up the rows it loaded).
+    claimSweepMs: clampInterval(c.claimSweepMs, 15_000, 500, 600_000),
+    // T-mwxjfvwn: a restart cannot tell "session died" from "session just hasn't spoken since we
+    // came back". So orphan rows are NOT judged at boot; they are held for a grace window and
+    // only marked lost if the session never shows a sign of life in that window. This has to be
+    // long enough to cover a turn that is mid-flight at restart. The floor is 500ms so tests can
+    // exercise both phases without waiting five minutes.
+    restartGraceMs: clampInterval(c.restartGraceMs, 300_000, 500, 3_600_000),
+    // T-mwzfxyb7 (owner 2026-11-28): an inbound conversation with no delivery binding used to be
+    // parked forever. T-426 introduced that as a stopgap because a FAILED delivery cleared the
+    // binding, the conversation became unbound, and the next step created a fresh inbox session —
+    // every retry spawned another session. That first step is fixed now (a failed delivery keeps
+    // its binding), so one session per unbound conversation is safe again. 'auto-create' is the
+    // default; 'park' restores the T-426 behaviour for anyone who wants it.
+    unboundDeliveryMode: c.unboundDeliveryMode === 'park' ? 'park' : 'auto-create',
+    // A ceiling so a loop — or a sender on the LAN — cannot spawn sessions faster than a human can
+    // react. Counted over a rolling hour and persisted, so a crash loop cannot reset the count.
+    unboundAutoCreateMaxPerHour: clampInterval(c.unboundAutoCreateMaxPerHour, 6, 1, 100),
+    // The receipt digest answers a different deadline (a dispatcher waiting on a completion),
+    // so it gets its own key instead of sharing the task-digest window (T-476).
+    receiptNotifyWarnMs: clampInterval(c.receiptNotifyWarnMs, 90_000, 1000, 600_000),
+    // Receipt digest (T-467): queue-mode receipts are merged into one notice instead of one
+    // turn each. Off by default; file/wake delivery keeps its existing behaviour.
+    receiptDigest: String(c.receiptDigest) === 'on' ? 'on' : 'off',
+    // Title addressing is deprecated (2026-11-14): titles are display-only; callers must pass
+    // a session id. Kept as an opt-in only for legacy clients/tests.
+    allowTitleAddressing: c.allowTitleAddressing === true,
+    // B-tier role injection (T-469): role -> file path (relative to the target cwd) or
+    // inline text. Empty by default, so an unconfigured install appends nothing.
+    roleInstructions:
+      c.roleInstructions && typeof c.roleInstructions === 'object' && !Array.isArray(c.roleInstructions)
+        ? Object.fromEntries(
+            Object.entries(c.roleInstructions)
+              .filter(([, value]) => typeof value === 'string' && value.trim())
+              .slice(0, 20),
+          )
+        : {},
     // Multi-coordinator claim protocol (T-395): bounded online coordinators, a lease per
     // member, and a pending TTL. The owner token file (when configured) is required for the
     // first claim in an empty workspace and for approve/reject/release by the owner.
@@ -778,6 +875,13 @@ export function apply(ctx, config) {
 
   let lastWakeAt = 0
   let busy = false
+  // T-486: a wake that arrives while another is running used to be dropped silently
+  // (`if (busy) return`), leaving the mail unread forever. Coalesce it instead: remember the
+  // latest meta and run one more wake when the current one finishes.
+  let pendingWakeMeta = null
+  // Suppressed wakes are re-armed rather than lost: keyed by (conversation, reason) so the
+  // status page can show why a wake did not happen when it was asked for.
+  const deferredWakeTimers = new Map()
   let selfName = null
   let attachmentDisabled = false
   // Throttle per conversation: a burst inside one dialogue collapses into one turn, but
@@ -801,6 +905,39 @@ export function apply(ctx, config) {
     trust: c.trust,
     lastCatchUpAt: null,
     lastCatchUpCount: null,
+    // T-486: wake accounting. `suppressed` counts wakes that did not run at the moment they
+    // were requested (busy / cooldown / cap / trivial), `deferred` counts the ones re-armed to
+    // run later, `failed` counts exceptions. `overdueUnread` is the reconciliation view:
+    // unread mail old enough that a session should already have been woken for it.
+    wakeSuppressed: { busy: 0, cooldown: 0, cap: 0, trivial: 0 },
+    wakeDeferred: { cooldown: 0, cap: 0, busy: 0 },
+    wakeFailed: 0,
+    overdueUnread: { count: 0, oldestAgeMs: null, checkedAt: null, attemptedAt: null, lastError: null, sample: [] },
+    // T-490: mail that arrived with no delivery target. It is parked (read + queued) rather
+    // than left unread, so this is the only signal that somebody has to bind a conversation.
+    // `unboundPending` counts parked conversations, not messages, and it never clears itself.
+    unboundPending: 0,
+    // T-mwzfxyb7: the auto-create counterpart of the line above. `unboundAutoCreated` is the
+    // cumulative count, `unboundAutoCreatedLastHour` is the rolling-window count the ceiling is
+    // measured against, and `lastAutoCreated` says which conversation spawned which session so an
+    // operator can trace a surprise session back to its mail without reading logs.
+    unboundAutoCreated: 0,
+    unboundAutoCreatedLastHour: 0,
+    lastAutoCreated: null,
+    // T-mwzvjvwz: how many times a dead delivery target was replaced by the workspace's current
+    // holder of its role. This is the counter that proves "session relay" actually happened,
+    // rather than the mail having been parked or dropped.
+    roleHandoffs: 0,
+    // The last role-based rebound, so an operator sees which conversation moved where without
+    // reading the log: { conversation, role, from, to, at } or null.
+    lastRoleHandoff: null,
+    // T-mx1lsm37: sessions that have outgrown their log and were reported to their coordinator.
+    // `rotationOverdue` is the live view (one row per session currently over the threshold);
+    // `rotationWatchdog` says whether the pass is even wired, so "nothing overdue" is
+    // distinguishable from "the watchdog never ran" — the failure this whole task is about.
+    rotationOverdue: [],
+    rotationWatchdog: { enabled: false, checkedAt: null, fired: 0, suppressed: 0, lastError: null },
+    lastOutcome: null,
     // Pull mode (contract section 4): when the last poll finished, how long the current
     // cadence is, and when the next one fires (the status route reports the countdown).
     lastPullAt: null,
@@ -1034,6 +1171,108 @@ export function apply(ctx, config) {
 
   // ---------------------------------------------------------------- throttle ledger
   const THROTTLE_PATH = c.tokenFile ? join(dirname(c.tokenFile), 'throttle.json') : join(tmpdir(), 'mesh-waker-throttle.json')
+  // T-490: conversations that have no delivery target get a durable queue instead of an infinite
+  // retry loop. This file is the queue: the message body stays on the hub, we keep the reference
+  // and why it is parked. It is the only reason an unbound conversation can be marked read
+  // without the mail quietly disappearing (T-426's concern).
+  const UNBOUND_PATH = c.tokenFile ? join(dirname(c.tokenFile), 'unbound.jsonl') : join(tmpdir(), 'mesh-waker-unbound.jsonl')
+  const UNBOUND_MAX_ROWS = 500
+
+  // T-mwzfxyb7: the auto-create ledger. Its own file, not `state`, because the per-hour ceiling
+  // must survive a restart — an in-memory counter resets on exactly the event (a crash loop) most
+  // likely to trip it.
+  const AUTO_CREATE_PATH = c.tokenFile
+    ? join(dirname(c.tokenFile), 'unbound-auto-create.json')
+    : join(tmpdir(), 'mesh-waker-unbound-auto-create.json')
+  const AUTO_CREATE_WINDOW_MS = 60 * 60 * 1000
+
+  // T-mx1lsm37: the rotation watchdog's cooldown ledger. Persisted for the same reason the
+  // auto-create counter is: a restart must not hand out a fresh allowance, or a crash loop would
+  // turn "one reminder per session per day" into a reminder every boot.
+  const ROTATION_LEDGER_PATH = c.tokenFile
+    ? join(dirname(c.tokenFile), 'rotation-watchdog.json')
+    : join(tmpdir(), 'mesh-waker-rotation-watchdog.json')
+
+  /** `{ [sessionId]: { at, role?, logMB? } }` — who was told about which session, and when. */
+  function loadRotationCooldowns() {
+    try {
+      const raw = JSON.parse(readFileSync(ROTATION_LEDGER_PATH, 'utf8'))
+      const rows = raw && typeof raw === 'object' && raw.notified && typeof raw.notified === 'object' ? raw.notified : raw
+      return rows && typeof rows === 'object' && !Array.isArray(rows) ? rows : {}
+    } catch {
+      return {}
+    }
+  }
+
+  function saveRotationCooldowns(ledger) {
+    try {
+      mkdirSync(dirname(ROTATION_LEDGER_PATH), { recursive: true })
+      writeFileSync(ROTATION_LEDGER_PATH, `${JSON.stringify({ notified: ledger }, null, 2)}\n`, { mode: 0o600 })
+    } catch (error) {
+      // A cooldown that cannot be persisted degrades to "may notify again after a restart", which
+      // is noise rather than data loss — but it is still worth a line.
+      fileLog(`saving rotation-watchdog ledger failed: ${error.message}`)
+    }
+  }
+
+  function loadAutoCreateStats() {
+    try {
+      const raw = JSON.parse(readFileSync(AUTO_CREATE_PATH, 'utf8'))
+      return {
+        total: Number(raw?.total) || 0,
+        times: Array.isArray(raw?.times) ? raw.times.map(Number).filter((at) => Number.isFinite(at) && at > 0) : [],
+        last: raw?.last && typeof raw.last === 'object' ? raw.last : null,
+      }
+    } catch {
+      return { total: 0, times: [], last: null }
+    }
+  }
+
+  function saveAutoCreateStats(stats) {
+    try {
+      mkdirSync(dirname(AUTO_CREATE_PATH), { recursive: true })
+      writeFileSync(AUTO_CREATE_PATH, JSON.stringify(stats, null, 2))
+    } catch (error) {
+      fileLog(`saving unbound auto-create ledger failed: ${error.message}`)
+    }
+  }
+
+  /**
+   * Refresh the rolling window and mirror it onto `/mesh/status`. Pruning happens on every read so
+   * a quiet hour makes room for new creations without anything having to schedule a timer.
+   */
+  function refreshAutoCreateState() {
+    const stats = loadAutoCreateStats()
+    const cutoff = Date.now() - AUTO_CREATE_WINDOW_MS
+    const recent = stats.times.filter((at) => at > cutoff)
+    if (recent.length !== stats.times.length) {
+      stats.times = recent
+      saveAutoCreateStats(stats)
+    }
+    state.unboundAutoCreated = stats.total
+    state.unboundAutoCreatedLastHour = recent.length
+    if (stats.last) state.lastAutoCreated = stats.last
+    return { stats, recent }
+  }
+
+  /** True when this hour still has room for another auto-created session. */
+  function autoCreateWithinCeiling() {
+    const { recent } = refreshAutoCreateState()
+    return recent.length < c.unboundAutoCreateMaxPerHour
+  }
+
+  function recordAutoCreate(conversation, sessionId) {
+    const { stats, recent } = refreshAutoCreateState()
+    const at = Date.now()
+    stats.total += 1
+    stats.times = [...recent, at]
+    stats.last = { conversation, sessionId, at }
+    saveAutoCreateStats(stats)
+    state.unboundAutoCreated = stats.total
+    state.unboundAutoCreatedLastHour = stats.times.length
+    state.lastAutoCreated = stats.last
+  }
+
   const TRIVIAL_RE = /^(ping|pong|ack|acknowledged|ok|okay|roger|received|thanks?|thx|收到|好的|好|谢谢|了解|明白|已阅)[。.!！?？,，\s]*$/i
   let throttleLedger = (() => {
     try {
@@ -1069,9 +1308,25 @@ export function apply(ctx, config) {
     fileLog(`throttled ${key}: ${reason}${detail ? ` (${detail})` : ''}`)
   }
 
-  function recordWake(conversation) {
-    const [key, entry] = throttleEntry(conversation)
+  /**
+   * T-490: count only real deliveries against the wake window.
+   *
+   * `wakes` drives the rate cap, so it must mean "a session was actually prompted". Counting
+   * parked/deferred/skipped rounds there let a looping conversation burn its whole cap without
+   * ever delivering anything (2026-11-18: 62 rounds, 0 deliveries) and hid the fact that nothing
+   * was being processed. Non-delivery outcomes are still recorded, just in their own bucket.
+   */
+  function recordWake(conversation, outcome = 'delivered') {
+    const [, entry] = throttleEntry(conversation)
     const now = Date.now()
+    entry.outcomes = entry.outcomes ?? {}
+    entry.outcomes[outcome] = (entry.outcomes[outcome] ?? 0) + 1
+    if (outcome !== 'delivered') {
+      entry.lastSkippedAt = now
+      entry.lastSkipReason = outcome
+      saveThrottle()
+      return
+    }
     entry.wakes = (entry.wakes ?? []).filter((at) => now - at < c.throttleWindowMs)
     entry.wakes.push(now)
     entry.lastWakeAt = now
@@ -1172,7 +1427,10 @@ export function apply(ctx, config) {
         } catch {
           continue
         }
-        found.push({ id, workspace, log, mtime: stat.mtimeMs })
+        // T-mx1lsm37: birthtime is the only cheap hint of how long a session file has existed,
+        // which is what the rotation notice reports. Advisory: on filesystems without it the value
+        // is 0 and the notice simply omits the age.
+        found.push({ id, workspace, log, mtime: stat.mtimeMs, birthtimeMs: Number(stat.birthtimeMs) || 0 })
       }
     }
     found.sort((left, right) => right.mtime - left.mtime)
@@ -1198,6 +1456,38 @@ export function apply(ctx, config) {
     } catch {
       return false
     }
+  }
+
+  /**
+   * Read-only liveness probe for one session (T-488). The ledger is the only source of
+   * turn state, and until now the only way to read it was mesh_cancel — which stops the
+   * turn it is asked about. This reads `liveness.get` directly (never `livenessFor`, which
+   * would create an entry) so asking about a session cannot change it.
+   */
+  function sessionTurnState(sessionId) {
+    const ledger = liveness.get(sessionId) ?? null
+    const openTurn = ledger?.openTurn ?? null
+    const knownTurn = turnStartedAt.get(sessionId)
+    return {
+      turnOpen: openTurn !== null && openTurn !== undefined,
+      turn: openTurn ?? (Number.isFinite(knownTurn) ? knownTurn : null),
+      lastActivityAt: Number(ledger?.lastEventAt) || null,
+      lastTurnStartedAt: Number(ledger?.lastTurnStartAt) || null,
+      pendingTaskCount: countPendingForSession(sessionId),
+    }
+  }
+
+  /** Unsettled tasks naming this session, from the in-flight map and the registry rows. */
+  function countPendingForSession(sessionId) {
+    const seen = new Set()
+    for (const [taskId, task] of pendingTasks) {
+      if (task?.sessionId === sessionId) seen.add(taskId)
+    }
+    for (const [taskId, row] of taskRows) {
+      if (row?.targetSessionId !== sessionId) continue
+      if (row.status === 'pending' || row.status === 'started' || row.status === 'waiting-lock') seen.add(taskId)
+    }
+    return seen.size
   }
 
   function archivedSessionIds() {
@@ -1256,10 +1546,15 @@ export function apply(ctx, config) {
     saveArchivedTombstones()
   }
 
+  // T-429: DSH owns the title. The index entry is only a fallback, and a disagreement is
+  // logged once per (session, index-title, dsh-title) so operators see why routing skipped it.
+  const readDshTitle = createDshTitleReader({ dshBase: dirname(sessionsRoot()), fileLog })
+  const staleTitleReported = new Set()
   function listLocalSessions() {
     const archived = archivedSessionIds()
-    return discoverSessions().map((entry) => {
+    return applyDshTitles(discoverSessions().map((entry) => {
       const meta = sessionMeta(entry)
+      const turnState = sessionTurnState(entry.id)
       return {
         id: entry.id,
         title: meta.title,
@@ -1267,6 +1562,10 @@ export function apply(ctx, config) {
         workspace: entry.workspace,
         last_active: entry.mtime,
         live: isLive(entry.id),
+        // T-488: turn state and activity time, so "is it still running" needs no probe that
+        // kills the turn. last_active stays exactly as it was (file mtime).
+        turnOpen: turnState.turnOpen,
+        lastActivityAt: turnState.lastActivityAt,
         archived: archived.has(entry.id) && !archivedTombstones.has(entry.id),
         known: (() => {
           try {
@@ -1277,6 +1576,13 @@ export function apply(ctx, config) {
           }
         })(),
       }
+    }), readDshTitle, {
+      onStale: (sessionId, indexTitle, dshTitle) => {
+        const key = `${sessionId}|${indexTitle}|${dshTitle}`
+        if (staleTitleReported.has(key)) return
+        staleTitleReported.add(key)
+        fileLog(`title stale ${sessionId} index=${indexTitle} dsh=${dshTitle}`)
+      },
     })
   }
 
@@ -1304,19 +1610,37 @@ export function apply(ctx, config) {
       if (hit) return hit
     }
     if (title) {
-      const exact = sessions.filter((session) => session.title === title)
+      fileLog(`WARN title addressing deprecated title=${JSON.stringify(title).slice(0, 80)}; pass session id`)
+      // T-429: a title whose index value disagrees with DSH is not trustworthy — refuse to
+      // route by it and name the session so the caller can switch to its id.
+      const eligible = sessions.filter((session) => !session.titleStale)
+      const blocked = sessions.filter((session) => {
+        if (!session.titleStale) return false
+        const names = [session.title, session.titleIndex].filter(Boolean)
+        return names.some((name) => name === title || name.includes(title))
+      })
+      const exact = eligible.filter((session) => session.title === title)
       const activeExact = exact.filter((session) => !session.archived)
       if (activeExact.length === 1) return activeExact[0]
       if (activeExact.length > 1) throw ambiguityError(activeExact)
       if (exact.length === 1) return exact[0]
       if (exact.length > 1) throw ambiguityError(exact)
 
-      const fuzzy = sessions.filter((session) => session.title && session.title.includes(title))
+      const fuzzy = eligible.filter((session) => session.title && session.title.includes(title))
       const activeFuzzy = fuzzy.filter((session) => !session.archived)
       if (activeFuzzy.length === 1) return activeFuzzy[0]
       if (activeFuzzy.length > 1) throw ambiguityError(activeFuzzy)
       if (fuzzy.length === 1) return fuzzy[0]
       if (fuzzy.length > 1) throw ambiguityError(fuzzy)
+      if (blocked.length) {
+        const ids = blocked
+          .slice(0, 5)
+          .map((session) => session.id)
+          .join(', ')
+        throw new Error(
+          `会话标题已过期（DSH 已改名），拒绝按标题投递：${ids}；请改用 session id（GET /mesh/sessions 查看 titleSource/titleStale）`,
+        )
+      }
     }
     throw new Error(
       '找不到会话；可用 GET /mesh/sessions 查看本机会话列表（含 archived 字段），或用完整 session id 寻址',
@@ -1406,14 +1730,27 @@ export function apply(ctx, config) {
    */
   function ensureTopicBinding(topic) {
     const entry = conversations[topic.label] ?? (conversations[topic.label] = { sessionId: null, createdAt: 0, wakes: 0, title: null })
-    const active = listLocalSessions().filter((session) => !session.archived)
+    const sessions = listLocalSessions().filter((session) => !session.archived)
+    // T-429: a title the index and DSH disagree on cannot pick a target; skip it and say why.
+    const active = sessions.filter((session) => !session.titleStale)
     if (entry.deliverTo && active.some((session) => session.id === entry.deliverTo)) {
       topic.boundSessionId = entry.deliverTo
       return entry.deliverTo
     }
     const match = matchTopicSession(topic, active)
     if (!match) {
-      fileLog(`topic unresolved label=${topic.label} pattern=${topic.titlePattern}`)
+      const stale = matchTopicSession(topic, sessions.filter((session) => session.titleStale))
+      if (stale) {
+        fileLog(
+          `topic deferred label=${topic.label} reason=title-stale sessions=${sessions
+            .filter((session) => session.titleStale)
+            .map((session) => session.id)
+            .slice(0, 5)
+            .join(',')}`,
+        )
+      } else {
+        fileLog(`topic unresolved label=${topic.label} pattern=${topic.titlePattern}`)
+      }
       return null
     }
     entry.deliverTo = match.id
@@ -1905,7 +2242,7 @@ export function apply(ctx, config) {
    * workspace kept working. Liveness (`openTurn`) decides whether a turn is really gone; a
    * still-pending task is then settled as aborted so the requester always gets a receipt.
    */
-  async function cancelTaskOrSession({ task, session, reason, by }) {
+  async function cancelTaskOrSession({ task, session, reason, by, dryRun = false }) {
     const httpError = (status, message) => Object.assign(new Error(message), { httpStatus: status })
     const taskId = String(task ?? '').trim()
     const sessionArg = String(session ?? '').trim()
@@ -1938,6 +2275,23 @@ export function apply(ctx, config) {
     }
     const openTurn = liveness.get(targetSessionId)?.openTurn ?? null
     const turnWasOpen = openTurn !== null && openTurn !== undefined
+    if (dryRun) {
+      // T-488: answer "is a turn running here?" without stopping it, settling anything,
+      // writing a receipt or touching a row. Nothing below this branch runs.
+      fileLog(`cancel dryRun task=${taskId || '-'} session=${targetSessionId} by=${by} turnWasOpen=${turnWasOpen}`)
+      return {
+        ok: true,
+        action: 'cancel',
+        dryRun: true,
+        taskId: taskId || null,
+        sessionId: targetSessionId,
+        by,
+        turnWasOpen,
+        ...(openTurn !== null && openTurn !== undefined ? { turn: openTurn } : {}),
+        sessionLive: isLive(targetSessionId),
+        taskStatus: row?.status ?? (pending ? 'pending' : null),
+      }
+    }
     if (!turnWasOpen && !pending && !(row && row.status === 'pending')) throw httpError(409, 'nothing to cancel')
     let cancelCalled = false
     try {
@@ -2005,7 +2359,13 @@ export function apply(ctx, config) {
     const task = String(args.task ?? '').trim()
     const session = String(args.session ?? '').trim()
     if (!task && !session) throw new Error('pass task (task id) or session (session id / title)')
-    const result = await cancelTaskOrSession({ task, session, reason: String(args.reason ?? '').trim() || null, by: caller })
+    const result = await cancelTaskOrSession({
+      task,
+      session,
+      reason: String(args.reason ?? '').trim() || null,
+      by: caller,
+      dryRun: args.dryRun === true,
+    })
     // The host validates this value against CANCEL_OUTPUT: a null under `type: string` throws
     // ToolOutputError after the turn was already stopped, so omit absent fields (T-408).
     const { taskId: resultTaskId, taskStatus: resultTaskStatus, ...rest } = result
@@ -2055,6 +2415,183 @@ export function apply(ctx, config) {
       released: result.released,
       ...(result.lock ? { lock: result.lock } : {}),
     }
+  }
+
+  /** Task body for mesh_tasks: a missing textRef file is data (`textMissing`), not an error. */
+  function readTaskBody(row) {
+    const ref = typeof row?.textRef === 'string' ? row.textRef : ''
+    if (ref) {
+      const match = /^sha256:([a-f0-9]{64})$/.exec(ref)
+      if (!match) return { text: '', missing: true }
+      try {
+        return { text: readFileSync(join(taskTextsDir, `${match[1]}.txt`), 'utf8'), missing: false }
+      } catch {
+        return { text: '', missing: true }
+      }
+    }
+    if (typeof row?.text === 'string') return { text: row.text, missing: false }
+    return { text: '', missing: false }
+  }
+
+  /** mesh_tasks: the board a digest points at (T-459). */
+  function meshTasks(args = {}, extra = null) {
+    const caller = callerSessionFrom(extra)
+    const sessionId = String(args.session ?? '').trim() || caller
+    if (!sessionId) {
+      throw new Error('mesh_tasks needs a session: pass session, or call it from a session (the host did not pass one)')
+    }
+    const include = args.include === 'text' ? 'text' : 'meta'
+    const status = args.status === 'all' ? 'all' : 'unacked'
+    const limit = Math.min(100, Math.max(1, Number(args.limit) || 20))
+
+    // Resolve requester titles ONCE for the whole page (T-mwxn99u7): one session listing serves
+    // every row, and an archived/unknown requester yields null instead of failing the call — a
+    // missing title must never cost the worker its whole board.
+    const sessionTitles = (() => {
+      try {
+        return new Map(listLocalSessions().map((session) => [session.id, session.title ?? null]))
+      } catch (error) {
+        fileLog(`mesh_tasks: session listing failed, requesterTitle falls back to null: ${error?.message ?? error}`)
+        return new Map()
+      }
+    })()
+    const requesterTitleOf = (requesterId) => {
+      const id = String(requesterId ?? '').trim()
+      if (!id) return null
+      return sessionTitles.get(id) ?? null
+    }
+
+    const rows = [...taskRows.values()]
+      .filter((row) => row.targetSessionId === sessionId || row.receiptDigestSessionId === sessionId)
+      .filter((row) => {
+        if (status === 'all') return true
+        if (!row.settledAt) return !row.ackedAt
+        // Settled: the receipt side has its own marker (T-476).
+        if (row.receiptAckedAt) return false
+        return row.receiptDigestSessionId === sessionId
+      })
+      .sort((left, right) => Number(left.createdAt ?? 0) - Number(right.createdAt ?? 0))
+      .slice(0, limit)
+      .map((row) => {
+        // T-mwxn99u7: a worker asked "who sent me this?" had no way to answer from the tool, so
+        // it went back to the coordinator to ask — the exact friction owner reported. The row
+        // always carried `requester`; only this projection dropped it. Field names match
+        // taskRowForApi() in lib/task-registry.mjs so the two projections cannot drift apart
+        // (AGENTS.md §4: one contract, one spelling).
+        const base = {
+          taskId: row.taskId,
+          subject: row.subject ?? null,
+          status: row.status ?? null,
+          // Who sent it. `requester` is the id the reply must address; the title is for humans.
+          requester: row.requester ?? null,
+          requesterTitle: requesterTitleOf(row.requester),
+          // Who it was delivered to, so an audit can compare both ends without guessing.
+          targetSessionId: row.targetSessionId ?? null,
+          acked: Boolean(row.ackedAt),
+          ackedAt: row.ackedAt ?? null,
+          ackBy: row.ackBy ?? null,
+          notifiedAt: row.notifiedAt ?? null,
+          notifyCount: Number(row.notifyCount) || 0,
+          createdAt: row.createdAt ?? null,
+          targetTitle: row.targetTitle ?? null,
+          settledAt: row.settledAt ?? null,
+          // Receipt side of a settled row (T-467): the task status is "settled"; this is
+          // what the receipt said.
+          receiptStatus: row.settledAt ? (row.receiptStatus ?? row.reasonKind ?? null) : null,
+          receiptNotifiedAt: row.receiptNotifiedAt ?? null,
+          // 首次投递时刻（与最近一次区分开）：只留 receiptNotifiedAt 时，重推会把审计线索盖掉。
+          firstReceiptNotifiedAt: row.firstReceiptNotifiedAt ?? null,
+          receiptNotifyCount: Number(row.receiptNotifyCount) || 0,
+          receiptAckedAt: row.receiptAckedAt ?? null,
+        }
+        if (include !== 'text') return base
+        const body = readTaskBody(row)
+        return { ...base, text: body.text, ...(body.missing ? { textMissing: true } : {}) }
+      })
+    const unackedCount = rows.filter((row) => !row.acked).length
+    fileLog(`mesh_tasks session=${sessionId} status=${status} count=${rows.length} unacked=${unackedCount}`)
+    return { ok: true, sessionId, include, status, count: rows.length, unackedCount, tasks: rows }
+  }
+
+  /** Shared ack implementation for the tool and POST /mesh/tasks/ack (T-459). */
+  function ackTasks({ ids, by, force = false, dismissClaim = false } = {}) {
+    const wanted = [...new Set((Array.isArray(ids) ? ids : []).map((id) => String(id ?? '').trim()).filter(Boolean))]
+    if (!wanted.length) throw new Error('ids must be a non-empty array of task ids')
+    if (wanted.length > 50) throw new Error('mesh_ack accepts at most 50 ids per call')
+    const acked = []
+    const dismissed = []
+    const skipped = []
+    const at = Date.now()
+    for (const id of wanted) {
+      const row = taskRows.get(id)
+      if (!row) {
+        skipped.push({ id, reason: 'not-found' })
+        continue
+      }
+      // T-485: dismissal is the requesting side explicit "stop watching this one". It is
+      // deliberately NOT the worker ack — a worker must never be able to silence the alarm
+      // that exists to catch a worker that never declares.
+      if (dismissClaim) {
+        if (row.targetSessionId === by && !force) {
+          skipped.push({ id, reason: 'dismiss-is-requester-side' })
+          continue
+        }
+        taskRegistry.updateTaskRow(id, { claimDismissedAt: at, claimDismissedBy: by })
+        dismissed.push(id)
+        continue
+      }
+      // T-476: two audiences, two markers. A worker acking the task digest must not cancel
+      // the requester's receipt notice, so each side writes its own field.
+      const isReceiptSide = row.settledAt && row.receiptDigestSessionId === by
+      const isTaskSide = row.targetSessionId === by
+      const alreadyAcked = isReceiptSide ? Boolean(row.receiptAckedAt) : Boolean(row.ackedAt)
+      if (alreadyAcked) {
+        skipped.push({ id, reason: 'already-acked' })
+        continue
+      }
+      // A settled task is normally closed, but a settled row with a pending receipt digest is
+      // exactly what its requester must be able to acknowledge (T-467).
+      if (row.settledAt && !row.receiptDigestSessionId) {
+        skipped.push({ id, reason: 'settled' })
+        continue
+      }
+      // A receipt belongs to the session that must review it (T-467), so owning the target OR
+      // the receipt-digest destination is enough.
+      const mine = isTaskSide || isReceiptSide
+      if (!force && !mine) {
+        skipped.push({ id, reason: 'not-mine' })
+        continue
+      }
+      const patch = {}
+      if (isReceiptSide) {
+        patch.receiptAckedAt = at
+        patch.receiptAckBy = by
+      }
+      if (isTaskSide && !row.settledAt) {
+        patch.ackedAt = at
+        patch.ackBy = by
+      } else if (force && !row.ackedAt) {
+        // A coordinator forcing an ack also silences the task side for an open row.
+        patch.ackedAt = at
+        patch.ackBy = by
+      }
+      taskRegistry.updateTaskRow(id, patch)
+      acked.push(id)
+    }
+    if (dismissClaim) {
+      fileLog(`tasks dismiss-claim by=${by} dismissed=${dismissed.length} skipped=${skipped.length}`)
+      return { ok: true, dismissed, skipped }
+    }
+    fileLog(`tasks ack by=${by} acked=${acked.length} skipped=${skipped.length}${force ? ' force' : ''}`)
+    return { ok: true, acked, skipped }
+  }
+
+  function meshAck(args = {}, extra = null) {
+    const caller = callerSessionFrom(extra)
+    if (!caller) {
+      throw new Error('mesh_ack needs the calling session; the host did not pass one (no default session is guessed)')
+    }
+    return ackTasks({ ids: args.ids, by: caller, force: args.force === true, dismissClaim: args.dismissClaim === true })
   }
 
   function throttleSummary() {
@@ -2344,11 +2881,26 @@ export function apply(ctx, config) {
       : !Array.isArray(entry.coordinators)
         ? (entry.coordinator ?? null)
         : null
+    // T-mwwdyc7i: `role` is display/compat only. The registry is the source of truth —
+    // `workers[role].sessionId` is an explicit registration, so it wins over anything the
+    // title happens to say. Title derivation is the last resort and is marked as such, so a
+    // consumer can tell "registered" from "guessed" without reading the title itself.
     const role = (() => {
+      const registered = []
+      for (const [candidateSlug, workspaceEntry] of Object.entries(workspaces.workspaces ?? {})) {
+        const workers = workspaceEntry?.workers && typeof workspaceEntry.workers === 'object' ? workspaceEntry.workers : {}
+        for (const [workerRole, worker] of Object.entries(workers)) {
+          if (worker?.sessionId === sessionId) registered.push({ slug: candidateSlug, role: workerRole })
+        }
+      }
+      if (registered.length === 1) return { role: registered[0].role, source: 'registry' }
+      if (registered.length > 1) return { role: null, source: 'registry-ambiguous' }
       try {
-        return classifyRoleCandidates([session.title]).roles[0] ?? null
+        // title-identity-allowed: display — `role` is reporting only (never routing/settlement), reported as source=title-fallback
+        const derived = classifyRoleCandidates([session.title]).roles[0] ?? null
+        return derived ? { role: derived, source: 'title-fallback' } : { role: null, source: 'none' }
       } catch {
-        return null
+        return { role: null, source: 'none' }
       }
     })()
     return {
@@ -2356,20 +2908,75 @@ export function apply(ctx, config) {
       sessionId,
       cwd,
       workspace: slug,
+      // T-468: the routing-position names a session should use. `isCoordinator` /
+      // `coordinatorSessionId` stay as deprecated aliases so old callers keep working.
+      isPrimaryRouter: isCoordinator,
+      primaryRouterSessionId: coordinatorSessionId,
+      routingRole: isCoordinator ? (isPrimary ? 'primary' : 'member') : 'none',
       isCoordinator,
       coordinatorStatus,
       isPrimary,
       coordinatorSessionId,
-      role,
+      role: role.role,
+      roleSource: role.source,
     }
   }
 
   function identityLine(sessionId, cwdHint = null) {
     const identity = identityFor(sessionId, cwdHint)
     if (!identity.ok) {
-      return `[身份] sessionId=${sessionId} workspace=unknown isCoordinator=false coordinatorSessionId=none（${identity.reason}；调 GET /mesh/session/identity?session=${sessionId} 复核）`
+      return `[身份] sessionId=${sessionId} workspace=unknown routingRole=none isPrimaryRouter=false primaryRouterSessionId=none（${identity.reason}；调 GET /mesh/session/identity?session=${sessionId} 复核）`
     }
-    return `[身份] sessionId=${identity.sessionId} workspace=${identity.workspace} isCoordinator=${identity.isCoordinator} coordinatorSessionId=${identity.coordinatorSessionId ?? 'none'}`
+    return `[身份] sessionId=${identity.sessionId} workspace=${identity.workspace} routingRole=${identity.routingRole} isPrimaryRouter=${identity.isPrimaryRouter} primaryRouterSessionId=${identity.primaryRouterSessionId ?? 'none'}`
+  }
+
+  // ---------------------------------------------------------------- role card (T-469)
+  //
+  // A **registered worker** gets `.worklog/roles/<role>.md` appended to the injected task
+  // text. The role comes from the workspace registry's `workers[role].sessionId` — never
+  // from the session title, which the user can rename at any time. The config is empty by
+  // default: no role, no config, or a missing file all leave the prompt byte-for-byte unchanged.
+  function roleForSession(sessionId) {
+    if (!sessionId) return null
+    refreshWorkspacesFromDisk()
+    const hits = []
+    for (const [slug, entry] of Object.entries(workspaces.workspaces ?? {})) {
+      const workers = entry?.workers && typeof entry.workers === 'object' ? entry.workers : {}
+      for (const [role, worker] of Object.entries(workers)) {
+        if (worker?.sessionId === sessionId) hits.push({ role, slug })
+      }
+    }
+    if (hits.length > 1) {
+      fileLog(`role-card ambiguous session=${sessionId} hits=${hits.map((hit) => `${hit.slug}:${hit.role}`).join(',')}`)
+      return null
+    }
+    return hits[0] ?? null
+  }
+
+  function roleCardText(session) {
+    const hit = roleForSession(session?.id)
+    if (!hit) return ''
+    const role = hit.role
+    const configured = c.roleInstructions?.[role]
+    if (typeof configured !== 'string' || !configured.trim()) return ''
+    const source = configured.trim()
+    // A path-looking value is resolved against the target session cwd; anything else is
+    // inline text (short instructions keep the config self-contained).
+    let content = source
+    if (/[\\/]/.test(source) || /\.md$/i.test(source)) {
+      const cwd = session?.cwd ?? sessionCwdOf(session?.id) ?? null
+      const full = isAbsolute(source) ? source : cwd ? join(cwd, source) : null
+      try {
+        if (!full) throw new Error('no cwd to resolve against')
+        content = readFileSync(full, 'utf8')
+      } catch {
+        fileLog(`role-card missing role=${role} path=${full ?? source}`)
+        return ''
+      }
+    }
+    if (!content.trim()) return ''
+    fileLog(`role-card injected role=${role} session=${session?.id ?? '-'} source=registry slug=${hit.slug} chars=${content.length}`)
+    return `\n\n## 角色卡（自动注入 · ${role}）\n${content.trimEnd()}\n`
   }
 
   async function promptWithResume(sid, content, mode = 'queue') {
@@ -2661,14 +3268,114 @@ export function apply(ctx, config) {
   }
 
   /**
-   * Create a replacement session for an auto-bound conversation whose origin session died
-   * (T-364). The workspace is passed explicitly — the host otherwise mounts the default one
-   * silently — and the echo in the create result is checked instead of reading the registry
-   * (which lags several seconds behind).
+   * Resolve a role to the session that currently holds it in the relevant workspace
+   * (T-mwzvjvwz).
+   *
+   * Which workspace? Deliberately narrow, in order:
+   *   1. the workspace the conversation was bound in (deliverToAuto.workspacePath), because the
+   *      dialogue belongs there;
+   *   2. this process's own workspace (workspacePath / sessionCwd);
+   *   3. only if neither matches and exactly ONE workspace declares that role, that one.
+   * Anything else returns null and the caller parks. Guessing would deliver mail into a stranger's
+   * session, which is exactly what the park branch exists to prevent.
+   *
+   * Returns a sessionId only when the projection names one AND it is live right now. A stale
+   * projection is normal (rotate-session may not have pushed yet, or the session died since), and
+   * a dead id is not a delivery target.
    */
-  async function recreateOriginSession(entry) {
-    const workspacePath = entry.deliverToAuto?.workspacePath || c.workspacePath || c.sessionCwd || undefined
-    const title = entry.deliverToAuto?.title || entry.title || 'mesh 会话'
+  /**
+   * How this plugin can observe a session (T-489).
+   *
+   * `isLive()` answers "is it loaded into memory RIGHT NOW", which is not the same question as
+   * "does this session exist". Treating the two as one made every idle-but-legitimate session look
+   * dead: five resident role sessions in dsh-mesh all report `ok:true, archived:false,
+   * live:false` through `GET /mesh/sessions/<id>`, and the role relay parked their mail instead of
+   * delivering it — no delivery, no wake, and a log line calling it unresolved.
+   *
+   * Four states, deliberately named:
+   *   live      loaded now
+   *   idle      exists on disk, not loaded — a perfectly good delivery target, because
+   *             promptWithResume() resumes a cold agent before its second attempt
+   *   archived  rotated away; must never receive anything
+   *   missing   no such session on this machine
+   */
+  function sessionPresence(sessionId) {
+    const id = String(sessionId ?? '').trim()
+    if (!id) return 'missing'
+    const archived = archivedSessionIds()
+    if (archived.has(id) && !archivedTombstones.has(id)) return 'archived'
+    if (isLive(id)) return 'live'
+    try {
+      if (discoverSessions().some((entry) => entry.id === id)) return 'idle'
+    } catch {
+      /* an unreadable sessions root means "cannot tell"; fall through to missing */
+    }
+    return 'missing'
+  }
+
+  function roleSessionFor(role, entry) {
+    const wanted = sanitizeSlug(String(role ?? '').trim())
+    if (!wanted) return null
+    try {
+      refreshWorkspacesFromDisk()
+      const all = workspaces.workspaces ?? {}
+
+      const candidates = []
+      const autoPath = entry?.deliverToAuto?.workspacePath ?? null
+      if (autoPath) {
+        for (const [slug, value] of Object.entries(all)) {
+          if (value?.cwd && resolve(String(value.cwd)) === resolve(String(autoPath))) candidates.push(slug)
+        }
+      }
+      const ownCwd = c.workspacePath || c.sessionCwd || null
+      if (ownCwd) {
+        for (const [slug, value] of Object.entries(all)) {
+          if (value?.cwd && resolve(String(value.cwd)) === resolve(String(ownCwd))) candidates.push(slug)
+        }
+      }
+      const declaring = Object.entries(all)
+        .filter(([, value]) => value?.roleSessions?.[wanted]?.sessionId)
+        .map(([slug]) => slug)
+
+      let chosen = candidates.find((slug) => all[slug]?.roleSessions?.[wanted]?.sessionId) ?? null
+      if (!chosen && declaring.length === 1) chosen = declaring[0]
+      if (!chosen) {
+        fileLog(
+          'role ' + wanted + ': no workspace resolves it (candidates=' + (candidates.join(',') || '-') + ' declaring=' + (declaring.join(',') || '-') + ')',
+        )
+        return null
+      }
+      const sessionId = all[chosen].roleSessions[wanted].sessionId
+      // T-489: only "no such session" and "archived" refuse the relay. An idle session (exists,
+      // not loaded) is a valid target — promptWithResume() resumes it — and refusing it here is
+      // what made rotation-dependent delivery go dark whenever a role session happened to be cold.
+      const presence = sessionPresence(sessionId)
+      if (presence === 'missing' || presence === 'archived') {
+        fileLog(
+          'role ' + wanted + ': workspace ' + chosen + ' points at ' + sessionId + ', which is ' + presence + '; parking',
+        )
+        return null
+      }
+      if (presence === 'idle') {
+        fileLog('role ' + wanted + ': workspace ' + chosen + ' points at ' + sessionId + ', idle; delivering (will resume)')
+      }
+      return sessionId
+    } catch (error) {
+      fileLog('role ' + wanted + ': resolution failed (' + error.message + ')')
+      return null
+    }
+  }
+
+  /**
+   * Create one session in an explicit workspace and name it (T-mwzfxyb7).
+   *
+   * Shared by the dead-origin replacement (T-364) and the unbound auto-create path: both need
+   * exactly this, and a second copy would drift. The workspace is passed explicitly — the host
+   * otherwise mounts the default one silently — and the echo in the create result is checked
+   * instead of reading the registry (which lags several seconds behind). Returns the new
+   * sessionId, or null when creation failed (never throws).
+   */
+  async function createSessionInWorkspace({ workspacePath, title, logTag = 'session' }) {
     try {
       let workspaceId = null
       if (workspacePath) {
@@ -2680,7 +3387,7 @@ export function apply(ctx, config) {
             workspaceId = createdWorkspace?.id ?? null
           }
         } catch (error) {
-          fileLog(`replacement session: workspace resolve failed (${error.message})`)
+          fileLog(`${logTag}: workspace resolve failed (${error.message})`)
         }
       }
       const created = await ctx.sessionController.create(
@@ -2691,19 +3398,29 @@ export function apply(ctx, config) {
       identityPending.set(sessionId, { cwd: workspacePath ?? null })
       const echoed = created?.workspacePath ?? created?.cwd ?? null
       if (workspacePath && echoed && String(echoed) !== String(workspacePath)) {
-        fileLog(`WARN replacement session ${sessionId} workspace echo ${echoed} != ${workspacePath}`)
+        fileLog(`WARN ${logTag} ${sessionId} workspace echo ${echoed} != ${workspacePath}`)
       }
       try {
         await ctx.sessionController.rename({ sessionId, title })
       } catch (error) {
-        fileLog(`replacement session rename failed: ${error.message}`)
+        fileLog(`${logTag} rename failed: ${error.message}`)
       }
-      fileLog(`created replacement session ${sessionId} for dead origin (workspace=${workspacePath ?? '-'} title="${title}")`)
+      fileLog(`created ${logTag} ${sessionId} (workspace=${workspacePath ?? '-'} title="${title}")`)
       return sessionId
     } catch (error) {
-      fileLog(`replacement session creation failed: ${error.message}`)
+      fileLog(`${logTag} creation failed: ${error.message}`)
       return null
     }
+  }
+
+  /**
+   * Create a replacement session for an auto-bound conversation whose origin session died
+   * (T-364). Runs in the conversation's own workspace so the dialogue continues there.
+   */
+  async function recreateOriginSession(entry) {
+    const workspacePath = entry.deliverToAuto?.workspacePath || c.workspacePath || c.sessionCwd || undefined
+    const title = entry.deliverToAuto?.title || entry.title || 'mesh 会话'
+    return await createSessionInWorkspace({ workspacePath, title, logTag: 'replacement session' })
   }
 
   /**
@@ -2717,11 +3434,11 @@ export function apply(ctx, config) {
     // reservation was missed.
     if (conversation.startsWith(questionBridge.conversationPrefix)) {
       if (!questionWaiting.has(conversation)) await consumeQuestionTraffic(conversation, messages)
-      return
+      return { outcome: 'consumed', reason: 'question-bridge' }
     }
     if (bridge.enabled && conversation.startsWith(bridge.conversationPrefix)) {
       if (!bridgeWaiting.has(conversation)) await consumeApprovalTraffic(conversation, messages)
-      return
+      return { outcome: 'consumed', reason: 'approval-bridge' }
     }
     const topic = topics.get(conversation)
     if (topic) {
@@ -2731,7 +3448,7 @@ export function apply(ctx, config) {
       if (topic.allowFrom.length && !topic.allowFrom.includes(sender)) {
         // Never claim, never read, never inject: the message stays unread for audit.
         logTopicDenied(topic, sender, messages)
-        return
+        return { outcome: 'denied', reason: 'topic-allowFrom' }
       }
       ensureTopicBinding(topic)
     }
@@ -2744,7 +3461,7 @@ export function apply(ctx, config) {
       const fresh = messages.filter((m) => stillUnread.has(m.id))
       if (!fresh.length) {
         fileLog(`wake for ${conversation} skipped: messages were already read`)
-        return
+        return { outcome: 'skipped', reason: 'already-read' }
       }
       messages = fresh
     }
@@ -2797,14 +3514,75 @@ export function apply(ctx, config) {
         saveConversations()
       }
     }
+    // ── Role relay (T-mwzvjvwz) ──────────────────────────────────────────────
+    // A conversation may name a ROLE instead of a fixed session (`deliverRole`). When the bound
+    // session is gone, the mail follows the role to whoever holds it now instead of falling back
+    // to an inbox or being parked. This is the "session relay" owner asked for: rotation changes
+    // who holds `waker`, and mail addressed to `waker` should reach the new holder.
+    //
+    // Order matters and is fixed by the contract: a live deliverTo always wins (nothing changes
+    // for existing bindings); the role is only consulted when the target is dead; and when a role
+    // is named but cannot be resolved the mail is PARKED, never delivered to an inbox and never
+    // handed to auto-create — silently doing either would put a conversation in a session its
+    // owner did not choose.
+    // T-489: the relay is for a target that is GONE, not one that is merely cold. `isLive()` alone
+    // would re-resolve (and re-count a handoff) on every message to an idle session — and idle is
+    // the normal state of a role session between tasks.
+    if (entry.deliverRole) {
+      const current = entry.deliverTo ? sessionPresence(entry.deliverTo) : 'missing'
+      if (!entry.deliverTo || current === 'missing' || current === 'archived') {
+        const from = entry.deliverTo ?? null
+        const resolved = roleSessionFor(entry.deliverRole, entry)
+        if (resolved) {
+          entry.deliverTo = resolved
+          entry.deliverToAuto = null
+          saveConversations()
+          state.roleHandoffs += 1
+          state.lastRoleHandoff = { conversation, role: entry.deliverRole, from, to: resolved, at: Date.now() }
+          fileLog(`conversation=${conversation} rebound old=${from ?? '-'} new=${resolved} by role=${entry.deliverRole}`)
+        } else {
+          const parked = await parkUnbound(conversation, meta, messages)
+          state.lastDeferredReason = 'role-unresolved'
+          state.lastDeferredAt = Date.now()
+          state.lastDeferredConversation = conversation
+          if (!parked) {
+            fileLog(`conversation=${conversation} target=deferred reason=role-unresolved-park-failed role=${entry.deliverRole}`)
+            return { outcome: 'deferred', reason: 'role-unresolved-park-failed' }
+          }
+          fileLog(
+            `conversation=${conversation} target=parked reason=role-unresolved role=${entry.deliverRole} messages=${messages.length} pending=${state.unboundPending}`,
+          )
+          return { outcome: 'parked', reason: 'role-unresolved', messages: messages.length }
+        }
+      }
+    }
+
     // Delivery target (T-426): only an explicit binding may receive a conversation. deliverTo is
-    // the delivery binding; panelSessionId is what /mesh/bind records for the panel. An unbound
-    // conversation is never given a new inbox session and its messages stay unread.
+    // the delivery binding; panelSessionId is what /mesh/bind records for the panel.
+    //
+    // T-mwzfxyb7 changed the second half of that rule: an unbound conversation is no longer
+    // parked unconditionally. With `unboundDeliveryMode: 'auto-create'` (the default) it gets one
+    // session of its own in the inbox workspace and is bound to it — which is what T-426 removed,
+    // and what owner asked to restore now that a failed delivery no longer clears a binding.
     const boundTarget = entry.deliverTo || entry.panelSessionId || null
-    if (boundTarget) {
-      const target = boundTarget
+
+    /**
+     * Deliver to one specific session. The bound path and the auto-created path differ only in
+     * how they got the target and how they log it, so both go through here.
+     */
+    const deliverToTarget = async (target, { via }) => {
       try {
         const built = await buildContent(meta, messages)
+        // A session this feature just created is told, in one line, why it exists and how to hand
+        // the conversation off if it is the wrong recipient (T-mwzfxyb7 decision 3).
+        if (via === 'unbound' && built.parts?.[0]?.type === 'text') {
+          built.parts[0] = {
+            ...built.parts[0],
+            text:
+              `（本会话由 conversation "${conversation}" 自动创建；若该对话应投到别处，用 ` +
+              `mesh_rebind({conversation:"${conversation}"}) 改绑。）\n\n${built.parts[0].text}`,
+          }
+        }
         applyTrustPolicy(target, trustFor(meta.sender))
         const requested = requestedDeliveryMode(messages)
         const wanted = requested ?? (steerModeFor(target, messages) === 'steer' ? 'steer' : c.boundDeliveryMode)
@@ -2821,8 +3599,8 @@ export function apply(ctx, config) {
           state.conversations = Object.keys(conversations).length
           recordTopicDelivery(conversation)
           fileLog(`delivered ${messages.length} msg into branch session ${branch} (${conversation}) mode=branch`)
-          fileLog(`conversation=${conversation} target=${branch} reason=bound messages=${messages.length} mode=branch`)
-          return
+          fileLog(`conversation=${conversation} target=${branch} reason=${via} messages=${messages.length} mode=branch`)
+          return { outcome: 'delivered', target: branch, mode: 'branch' }
         }
         await promptWithResume(target, built.parts, mode)
         await markRead(messages)
@@ -2832,29 +3610,172 @@ export function apply(ctx, config) {
         state.sessionId = target
         state.conversations = Object.keys(conversations).length
         recordTopicDelivery(conversation)
-        fileLog(`delivered ${messages.length} msg into bound session ${target} (${conversation}) mode=${mode}`)
-        fileLog(`conversation=${conversation} target=${target} reason=bound messages=${messages.length} mode=${mode}`)
-        return
+        const label = via === 'unbound' ? 'auto-created' : 'bound'
+        fileLog(`delivered ${messages.length} msg into ${label} session ${target} (${conversation}) mode=${mode}`)
+        fileLog(`conversation=${conversation} target=${via === 'unbound' ? 'auto-created session=' + target : target} reason=${via} messages=${messages.length} mode=${mode}`)
+        return { outcome: 'delivered', target, mode }
       } catch (error) {
         // Keep the binding: clearing it here is what let an unbound conversation fall through to
         // a freshly created inbox session (T-426). The messages stay unread for a retry/bind.
-        state.lastError = `delivery to bound session ${target} failed: ${error.message}`
+        state.lastError = `delivery to ${via === 'unbound' ? 'auto-created' : 'bound'} session ${target} failed: ${error.message}`
         fileLog(`conversation=${conversation} target=deferred reason=delivery-failed session=${target} error=${error.message}`)
-        return
+        return { outcome: 'failed', reason: 'delivery-failed', target }
       }
     }
-    // T-426: no binding means no target. Do not create an inbox session, do not mark the
-    // messages read: they stay unread until a human binds the conversation (/mesh.bind),
-    // which is what keeps an unbound conversation visible instead of silently consumed.
+
+    if (boundTarget) return await deliverToTarget(boundTarget, { via: 'bound' })
+
+    // Unbound: auto-create one session for this conversation (T-mwzfxyb7), unless the operator
+    // turned that off, there is no inbox workspace to put it in, or this hour's ceiling is spent.
+    if (c.unboundDeliveryMode === 'auto-create') {
+      const workspacePath = entry.deliverToAuto?.workspacePath || c.workspacePath || c.sessionCwd || null
+      if (!workspacePath) {
+        // No configured workspace: parking is the honest answer. Guessing a directory would put
+        // the session somewhere the operator did not choose.
+        fileLog(`WARN unbound auto-create skipped for ${conversation}: no workspacePath/sessionCwd configured`)
+      } else if (!autoCreateWithinCeiling()) {
+        fileLog(
+          `WARN unbound auto-create capped conversation=${conversation} created_last_hour=${state.unboundAutoCreatedLastHour} limit=${c.unboundAutoCreateMaxPerHour}; falling back to park`,
+        )
+      } else {
+        const title = Array.from(String(entry.title || conversation)).slice(0, 60).join('')
+        const sessionId = await createSessionInWorkspace({ workspacePath, title, logTag: 'unbound session' })
+        if (sessionId) {
+          entry.deliverTo = sessionId
+          entry.deliverToAuto = { workspacePath, title, autoCreatedBy: 'unbound' }
+          saveConversations()
+          recordAutoCreate(conversation, sessionId)
+          fileLog(`conversation=${conversation} target=auto-created session=${sessionId} reason=unbound workspace=${workspacePath} title="${title}"`)
+          return await deliverToTarget(sessionId, { via: 'unbound' })
+        }
+        fileLog(`WARN unbound auto-create failed for ${conversation}; falling back to park`)
+      }
+    }
+
+    // T-490 (replaces T-426's "leave it unread forever"): an unbound conversation has no
+    // delivery target, but leaving the mail unread made it an infinite loop — pull re-claimed
+    // the same messages every 5s, each round deferred without delivering, and nothing ever
+    // told a human. Measured 2026-11-18: two conversations, 62 deferred wakes, 0 deliveries.
+    //
+    // Owner decision 2026-11-18 (option B): mark the messages read and park them in a durable
+    // queue. `read_at` should mean "handled", not "some loop touched it"; the queue keeps the
+    // mail visible (and replayable by binding the conversation later), which is what T-426 was
+    // actually trying to protect.
     if (!hadEntry) delete conversations[conversation]
+    const parked = await parkUnbound(conversation, meta, messages)
+    if (!parked) {
+      // Parking failed: do NOT mark read, or the mail would become invisible with nothing in
+      // its place. Leave it deferred and let the next round try again — but that is now an
+      // error path, logged as such, not the normal one.
+      state.lastDeferredAt = Date.now()
+      state.lastDeferredConversation = conversation
+      state.lastDeferredReason = 'unbound-park-failed'
+      fileLog(`conversation=${conversation} target=deferred reason=unbound-park-failed messages=${messages.length}`)
+      return { outcome: 'deferred', reason: 'unbound-park-failed' }
+    }
     state.lastDeferredAt = Date.now()
     state.lastDeferredConversation = conversation
     state.lastDeferredReason = 'unbound'
-    fileLog(`conversation=${conversation} target=deferred reason=unbound messages=${messages.length}`)
+    fileLog(`conversation=${conversation} target=parked reason=unbound messages=${messages.length} pending=${state.unboundPending}`)
+    return { outcome: 'parked', reason: 'unbound', messages: messages.length }
+  }
+
+  /**
+   * T-490: durable queue for mail that has no delivery target.
+   *
+   * Keeps a reference per message (hub body stays where it is), so binding the conversation
+   * later can replay it. Returns true when the messages are parked AND marked read — the two
+   * must happen together, or we either loop (read without a copy) or lose mail (copy without
+   * read is fine, but then the loop continues).
+   */
+  async function parkUnbound(conversation, meta, messages = []) {
+    const rows = Array.isArray(messages) ? messages.filter((m) => m && m.id) : []
+    if (!rows.length) return true
+    try {
+      const at = Date.now()
+      const entry = {
+        at,
+        conversation,
+        sender: String(meta?.sender ?? '') || null,
+        subject: String(meta?.subject ?? '') || null,
+        messages: rows.slice(0, 50).map((m) => ({
+          id: m.id,
+          sender: m.sender ?? null,
+          subject: m.subject ?? null,
+          createdAt: Number(m.created_at) || null,
+        })),
+        note: 'no delivery target; bind the conversation (POST /mesh/bind) then replay',
+      }
+      appendFileSync(UNBOUND_PATH, `${JSON.stringify(entry)}\n`)
+      trimUnboundQueue()
+      state.unboundPending = countUnboundConversations()
+      await markRead(rows)
+      return true
+    } catch (error) {
+      fileLog(`parking unbound ${conversation} failed: ${error.message}`)
+      return false
+    }
+  }
+
+  /** Keep the queue bounded; oldest entries fall off (the hub still holds the messages). */
+  function trimUnboundQueue() {
+    try {
+      const lines = readFileSync(UNBOUND_PATH, 'utf8').split('\n').filter(Boolean)
+      if (lines.length <= UNBOUND_MAX_ROWS) return
+      writeFileSync(UNBOUND_PATH, `${lines.slice(-UNBOUND_MAX_ROWS).join('\n')}\n`)
+    } catch {
+      /* trimming is housekeeping; never break the wake path over it */
+    }
+  }
+
+  function readUnboundQueue() {
+    try {
+      return readFileSync(UNBOUND_PATH, 'utf8').split('\n').filter(Boolean).map((line) => {
+        try { return JSON.parse(line) } catch { return null }
+      }).filter(Boolean)
+    } catch {
+      return []
+    }
+  }
+
+  /**
+   * T-490: one number a human can act on. A conversation may be parked several times (more mail
+   * arrives while it is still unbound), so counting queue rows would overstate the problem;
+   * one bind fixes one conversation regardless of how many rows it left behind.
+   */
+  function countUnboundConversations() {
+    return new Set(readUnboundQueue().map((row) => row?.conversation).filter(Boolean)).size
+  }
+
+  /**
+   * Re-arm a suppressed wake instead of dropping it (T-486).
+   *
+   * Dropping was the bug: the mail stays unread, the sender believes it was delivered, and
+   * nothing records that no session was ever woken. One pending timer per (conversation,
+   * reason) keeps a burst from stacking up.
+   */
+  function scheduleDeferredWake(reason, waitMs, meta = {}) {
+    const key = `${meta.conversation ?? '_default'}|${reason}`
+    if (deferredWakeTimers.has(key)) return
+    const timer = setTimeout(() => {
+      deferredWakeTimers.delete(key)
+      void wake(meta)
+    }, Math.max(50, waitMs))
+    if (typeof timer.unref === 'function') timer.unref()
+    deferredWakeTimers.set(key, timer)
+    state.wakeDeferred[reason] = (state.wakeDeferred[reason] ?? 0) + 1
+    fileLog(`wake re-armed (${reason}) in ${Math.round(waitMs)}ms conv=${meta.conversation ?? '-'}`)
   }
 
   async function wake(meta = {}) {
-    if (busy) return
+    // T-486: coalesce instead of dropping. The mail stays unread either way, so the next run
+    // picks it up; dropping the request was what made it invisible.
+    if (busy) {
+      pendingWakeMeta = { ...(pendingWakeMeta ?? {}), ...meta }
+      state.wakeSuppressed.busy += 1
+      fileLog(`wake deferred (busy) conv=${meta.conversation ?? '-'} — will re-run after the current wake`)
+      return
+    }
     busy = true
     const t0 = Date.now()
     try {
@@ -2864,6 +3785,7 @@ export function apply(ctx, config) {
         const bodies = messages.map((message) => String(message.body ?? '').trim())
         if (bodies.every((body) => body.length < c.minMessageChars && TRIVIAL_RE.test(body))) {
           recordBlocked(meta.conversation, 'trivial', 'ack-only batch')
+          state.wakeSuppressed.trivial += 1
           return
         }
         const [, entry] = throttleEntry(meta.conversation)
@@ -2871,17 +3793,33 @@ export function apply(ctx, config) {
         const recent = (entry.wakes ?? []).filter((at) => Date.now() - at < c.throttleWindowMs)
         if (recent.length >= cap) {
           recordBlocked(meta.conversation, 'cap', `${recent.length}/${cap} in window`)
+          state.wakeSuppressed.cap += 1
+          // Re-arm for when the window frees up, instead of waiting for the sender to try again.
+          const oldest = Math.min(...recent)
+          const waitMs = Math.max(1000, Math.min(c.throttleWindowMs, oldest + c.throttleWindowMs - Date.now() + 50))
+          scheduleDeferredWake('cap', waitMs, meta)
           return
         }
       }
       if (meta.conversation) {
-        await wakeConversation(meta.conversation, meta, messages)
-        recordWake(meta.conversation)
+        const result = await wakeConversation(meta.conversation, meta, messages)
+        // T-490: `recordWake` used to run unconditionally, so a deferred or denied round was
+        // counted as a wake and logged as "woke … in 9ms" — a 9ms "wake" delivers nothing. That
+        // made the throttle ledger and the log both measure attempts while claiming deliveries,
+        // which is why 3649 blocked records and 0 real deliveries could coexist unnoticed.
+        const outcome = result?.outcome ?? 'delivered'
+        recordWake(meta.conversation, outcome)
         state.lastWakeAt = Date.now()
         state.lastError = null
         state.lastDurationMs = Date.now() - t0
-        fileLog(`woke conversation ${meta.conversation} (${messages.length} msg) in ${state.lastDurationMs}ms`)
-        return
+        state.lastOutcome = outcome
+        // Say what actually happened. Only a real injection may be called a wake.
+        fileLog(
+          outcome === 'delivered'
+            ? `woke conversation ${meta.conversation} (${messages.length} msg) in ${state.lastDurationMs}ms`
+            : `${outcome} conversation ${meta.conversation} (${messages.length} msg) in ${state.lastDurationMs}ms — nothing delivered`,
+        )
+        return result
       }
       await rotateIfNeeded()
       fileLog(`wake start${sessionId ? ` (reuse ${sessionId})` : ' (new session)'}, ${messages.length} msg`)
@@ -2919,6 +3857,7 @@ export function apply(ctx, config) {
       log.info(`[mesh-waker] woke session ${sessionId}`)
     } catch (error) {
       state.lastError = `${error.name}: ${error.message}`
+      state.wakeFailed += 1
       fileLog(`wake FAILED conv=${meta?.conversation ?? '-'} from=${meta?.sender ?? '-'}: ${state.lastError}`)
       log.warn(`[mesh-waker] wake failed: ${error.message}`)
       if (!meta.conversation) {
@@ -2929,6 +3868,12 @@ export function apply(ctx, config) {
       }
     } finally {
       busy = false
+      // Run the coalesced wake (T-486). Deferred with a tick so the stack unwinds first.
+      if (pendingWakeMeta) {
+        const next = pendingWakeMeta
+        pendingWakeMeta = null
+        setTimeout(() => { void wake(next) }, 0)
+      }
     }
   }
 
@@ -3352,12 +4297,225 @@ export function apply(ctx, config) {
     }
     hubLater(() => void syncHistory(), Math.max(1000, c.catchUpDelayMs) + 2000)
     hubEvery(() => void syncHistory(), Math.max(60_000, c.historySyncIntervalMs ?? 600_000))
+    // T-486: the reconciliation nobody had. Unread mail old enough that a session should
+    // already have been woken for it is surfaced on /mesh/status, not left to be discovered.
+    // T-mwmcxog4: the first pass used to borrow `catchUpDelayMs` ("how long after boot to
+    // replay missed history", default 10 minutes), so a working watchdog looked dead for ten
+    // minutes — a fix to the threshold still left the feature unobservable. The two questions
+    // are unrelated, and a second config key would only add another thing to wire wrong, so
+    // the first pass gets a constant.
+    if (c.unreadWatchdogMs > 0) {
+      hubLater(() => void checkUnreadOverdue(), UNREAD_WATCHDOG_FIRST_RUN_MS)
+      hubEvery(() => void checkUnreadOverdue(), c.unreadWatchdogMs)
+    }
+    // T-mx1lsm37: rotation is the other thing nothing permanent was watching. Same shape as the
+    // unread pass; 0 means off rather than "a very long interval", and the check returns before it
+    // touches the disk, so an operator who disables it also stops the stat calls.
+    if (c.rotationWatchdogMs > 0) {
+      state.rotationWatchdog = { ...state.rotationWatchdog, enabled: true }
+      hubLater(() => void checkRotationOverdue(), ROTATION_WATCHDOG_FIRST_RUN_MS)
+      hubEvery(() => void checkRotationOverdue(), c.rotationWatchdogMs)
+    }
     if (effectiveMode !== 'push') schedulePull(1200)
     // Cross-machine tasks (T-388): opt-in, independent cadence from the message pull.
     if (c.tasksPollEnabled) hubTasks?.start()
   }
 
+  /**
+   * T-486: reconcile inbox against wake history.
+   *
+   * The failure this catches: mail arrives, the wake is suppressed (busy / cooldown / cap) or
+   * the push never lands, and the message simply sits unread. Before this, nothing could
+   * answer "is there mail nobody was woken for?" — the counters existed but nobody read them.
+   */
+  async function checkUnreadOverdue() {
+    if (!hubReady) return
+    try {
+      const messages = await fetchInbox()
+      const result = classifyOverdue(messages, { thresholdMs: c.unreadOverdueMs })
+      state.overdueUnread = {
+        count: result.count,
+        oldestAgeMs: result.oldestAgeMs,
+        checkedAt: Date.now(),
+        attemptedAt: Date.now(),
+        lastError: null,
+        sample: result.overdue.slice(0, 5),
+      }
+      if (result.count > 0) {
+        fileLog(`WARN unread overdue: ${describeOverdue(result)} — no wake recorded for these`)
+        log.warn(`[mesh-waker] unread overdue: ${describeOverdue(result)}`)
+      }
+    } catch (error) {
+      fileLog(`unread watchdog failed: ${error.message}`)
+      // The point of this watchdog is that nothing degrades quietly — a failed pass has to
+      // be readable from /mesh/status, not only from a log tail (T-mwxcog4).
+      state.overdueUnread = {
+        ...state.overdueUnread,
+        attemptedAt: Date.now(),
+        lastError: String(error?.message ?? error),
+      }
+    }
+  }
+
+  /**
+   * Rotation watchdog (T-mx1lsm37).
+   *
+   * Nothing permanent was watching session size, so rotation only ever happened when the owner
+   * asked for it. This is the always-on coarse signal: for every session the workspace registry
+   * names (coordinator or worker), look at its log size and, when it is over the threshold, tell
+   * that workspace's coordinator ONCE per cooldown window.
+   *
+   * Deliberate limits:
+   *   - it does not rotate anything (owner 2026-11-29: fix the signal, keep it manual)
+   *   - it does not decompress logs or count turns — `session-rotation.mjs` owns the precise
+   *     metrics, and a second implementation would be a duplicate capability
+   *   - it reads only `statSync().size`, the registry and the archive markers
+   *
+   * Every outcome is logged, including the boring ones: a watchdog that logs only when it fires is
+   * indistinguishable from one that never runs.
+   */
+  async function checkRotationOverdue() {
+    if (!(c.rotationWatchdogMs > 0)) return
+    const startedAt = Date.now()
+    const firedRows = []
+    let fired = 0
+    let suppressed = 0
+    try {
+      refreshWorkspacesFromDisk()
+      // Session id -> its log file on this machine. Built once per pass; discoverSessions() already
+      // tolerates a missing root and sorts by mtime.
+      const byId = new Map()
+      for (const session of discoverSessions()) byId.set(session.id, session)
+      const archived = archivedSessionIds()
+      const isArchived = (sessionId) => archived.has(sessionId) && !archivedTombstones.has(sessionId)
+
+      // Registered sessions, in registry order: the coordinator first, then workers by role.
+      const registered = []
+      for (const [slug, entry] of Object.entries(workspaces.workspaces ?? {})) {
+        if (entry?.coordinator) registered.push({ slug, sessionId: String(entry.coordinator), role: 'coordinator' })
+        for (const [role, worker] of Object.entries(entry?.workers ?? {})) {
+          if (worker?.sessionId) registered.push({ slug, sessionId: String(worker.sessionId), role: `worker:${role}` })
+        }
+      }
+      const currentIds = new Set(registered.map((row) => row.sessionId))
+
+      // Rotate the ledger forward: expired entries and entries for sessions that are no longer the
+      // registered one both disappear, so a rotated workspace gets a fresh window instead of
+      // inheriting the old session's silence.
+      const cooldowns = pruneCooldownLedger(loadRotationCooldowns(), currentIds, {
+        now: startedAt,
+        cooldownMs: c.rotationWatchdogCooldownMs,
+      })
+
+      const thresholdMB = c.rotationWatchdogMB
+      // Coordinators that cannot be reached: one WARN per workspace per pass, not per session.
+      const unreachable = new Set()
+
+      for (const row of registered) {
+        const session = byId.get(row.sessionId) ?? null
+        const archivedNow = isArchived(row.sessionId)
+        let logBytes = 0
+        let hasLog = false
+        if (session) {
+          try {
+            logBytes = statSync(session.log).size
+            hasLog = true
+          } catch {
+            hasLog = false
+          }
+        }
+        const verdict = classifyRotationCandidate({
+          registered: true,
+          archived: archivedNow,
+          hasLog,
+          logBytes,
+          thresholdMB,
+          cooldownMs: c.rotationWatchdogCooldownMs,
+          lastNotifiedAt: cooldowns[row.sessionId]?.at ?? 0,
+          now: startedAt,
+        })
+        const sizeText = verdict.logMB === null ? '-' : String(verdict.logMB)
+        fileLog(`rotation-watchdog session=${row.sessionId} size=${sizeText} outcome=${verdict.outcome}`)
+        if (verdict.outcome !== 'fire') {
+          if (verdict.outcome === 'cooldown') suppressed += 1
+          continue
+        }
+
+        // Delivery target: that workspace's coordinator, and nobody else. A missing coordinator is
+        // recorded and skipped — quietly delivering to some other session would be worse than a
+        // missed reminder, because the wrong session would act on it.
+        const entry = workspaces.workspaces[row.slug] ?? {}
+        const coordinatorId = entry.coordinator ? String(entry.coordinator) : null
+        if (!coordinatorId) {
+          unreachable.add(row.slug)
+          fileLog(`rotation-watchdog session=${row.sessionId} outcome=coordinator-missing workspace=${row.slug} (no coordinator registered; skipped)`)
+          suppressed += 1
+          continue
+        }
+        if (coordinatorId !== row.sessionId && !byId.has(coordinatorId)) {
+          if (!unreachable.has(row.slug)) {
+            unreachable.add(row.slug)
+            fileLog(
+              `rotation-watchdog workspace=${row.slug} coordinator=${coordinatorId} is not a session on this machine; reminders for this workspace are skipped (never redirected)`,
+            )
+          }
+          suppressed += 1
+          continue
+        }
+
+        const title = sessionIndex[row.sessionId]?.title ?? null
+        const birth = session?.birthtimeMs && session.birthtimeMs > 0 ? session.birthtimeMs : null
+        const ageDays = birth && birth <= startedAt ? (startedAt - birth) / 86_400_000 : null
+        const text = describeRotationNotice({
+          title,
+          sessionId: row.sessionId,
+          role: row.role,
+          logMB: verdict.logMB,
+          thresholdMB,
+          ageDays,
+          now: startedAt,
+          lastNotifiedAt: cooldowns[row.sessionId]?.at ?? 0,
+          // Deployment-supplied execution hint; empty by default so waker never invents one.
+          advice: c.rotationWatchdogAdvice,
+        })
+        try {
+          await promptWithResume(coordinatorId, text, 'queue')
+          cooldowns[row.sessionId] = { at: startedAt, role: row.role, logMB: verdict.logMB }
+          fired += 1
+          firedRows.push({ sessionId: row.sessionId, role: row.role, logMB: verdict.logMB, lastNotifiedAt: startedAt })
+          fileLog(
+            `rotation-watchdog session=${row.sessionId} size=${sizeText} outcome=fired coordinator=${coordinatorId} workspace=${row.slug}`,
+          )
+        } catch (error) {
+          // Not marked as notified: the reminder did not land, so the next pass should try again
+          // rather than stay silent for a day.
+          suppressed += 1
+          fileLog(`rotation-watchdog session=${row.sessionId} outcome=delivery-failed coordinator=${coordinatorId} error=${error.message}`)
+        }
+      }
+
+      saveRotationCooldowns(cooldowns)
+      state.rotationOverdue = firedRows
+      state.rotationWatchdog = {
+        enabled: true,
+        checkedAt: startedAt,
+        fired: (state.rotationWatchdog?.fired ?? 0) + fired,
+        suppressed: (state.rotationWatchdog?.suppressed ?? 0) + suppressed,
+        lastError: null,
+      }
+    } catch (error) {
+      fileLog(`rotation watchdog failed: ${error.message}`)
+      state.rotationWatchdog = {
+        ...state.rotationWatchdog,
+        enabled: true,
+        checkedAt: startedAt,
+        lastError: String(error?.message ?? error),
+      }
+    }
+  }
+
   function disposeHubWork() {
+
     hubTasks?.stop()
     for (const timer of hubTimers) {
       clearTimeout(timer)
@@ -3366,6 +4524,9 @@ export function apply(ctx, config) {
     hubTimers.length = 0
     if (pullTimer) clearTimeout(pullTimer)
     pullTimer = null
+    // T-486: dropped deferred wakes would otherwise fire after teardown.
+    for (const timer of deferredWakeTimers.values()) clearTimeout(timer)
+    deferredWakeTimers.clear()
     hubFeaturesStarted = false
   }
 
@@ -3482,6 +4643,128 @@ export function apply(ctx, config) {
     }
   }
 
+  /**
+   * Accept a role projection push from `rotate-session` (T-mwzvjvwz).
+   *
+   * Operates on the RAW file, not on `workspaces`/`normalizeWorkspaceEntry`: the requirement is
+   * that a push leaves every other field of that entry byte-identical, and the normalizer is a
+   * whitelist that would rewrite them. Read-patch-write is synchronous, so two concurrent pushes
+   * for different workspaces cannot interleave and lose each other's update (Node runs the handler
+   * body without yielding, and the write is temp-file + rename).
+   *
+   * Returns { ok, status, body } so the route can answer without a second guess.
+   */
+  function pushRoleProjection({ workspace, roleSessions, sourceUpdatedAt, pushedBy, reason }) {
+    const slug = sanitizeSlug(String(workspace ?? '').trim())
+    if (!slug) return { ok: false, status: 400, body: { error: 'workspace is required' } }
+    const normalized = normalizeRoleSessions(roleSessions)
+    if (!normalized) return { ok: false, status: 400, body: { error: 'roleSessions must be an object of { sessionId } rows' } }
+
+    let raw = null
+    try {
+      raw = JSON.parse(readFileSync(workspacesFile, 'utf8'))
+    } catch (error) {
+      if (error?.code !== 'ENOENT') {
+        fileLog(`role projection push failed to read ${workspacesFile}: ${error.message}`)
+        return { ok: false, status: 500, body: { error: `cannot read workspaces.json: ${error.message}` } }
+      }
+      raw = { machine: workspaces.machine ?? '', workspaces: {} }
+    }
+    if (!raw || typeof raw !== 'object') raw = { machine: workspaces.machine ?? '', workspaces: {} }
+    if (!raw.workspaces || typeof raw.workspaces !== 'object') raw.workspaces = {}
+    const entry = raw.workspaces[slug]
+    if (!entry || typeof entry !== 'object') {
+      // Never invent a workspace: a typo in the slug would silently create a phantom entry that
+      // every later reader treats as real.
+      return { ok: false, status: 409, body: { error: `unknown workspace ${JSON.stringify(slug)}` } }
+    }
+
+    const at = Date.now()
+    // T-489: `unresolved` means the push named a session this machine cannot use — no such session,
+    // or it is archived. It used to be computed with `isLive()`, which made "exists but not loaded"
+    // look identical to "dead", and that is what the downstream gate then treated as "park it".
+    // Idle sessions are reported separately (see `idle`) because they ARE usable: the delivery path
+    // resumes a cold agent.
+    const unresolved = []
+    const idle = []
+    // Built once per push rather than per role: discoverSessions() walks the sessions tree.
+    let present = null
+    const presentIds = () => {
+      if (present) return present
+      present = new Set()
+      try {
+        for (const session of discoverSessions()) present.add(session.id)
+      } catch {
+        /* unreadable root: everything below is "missing", which is the honest answer */
+      }
+      return present
+    }
+    const archivedIds = archivedSessionIds()
+    for (const [role, row] of Object.entries(normalized)) {
+      // Stamp each accepted row with when it landed. The caller's "since" is a claim about when
+      // the role changed hands; "pushedAt" is when this machine heard about it. Conflating them
+      // would make a stale re-send look like a fresh rotation. The body carries only sessionId
+      // and since, so this has to be filled in here — copying it from the request left every
+      // stored row at 0.
+      row.pushedAt = at
+      const isArchived = archivedIds.has(row.sessionId) && !archivedTombstones.has(row.sessionId)
+      if (isArchived || !presentIds().has(row.sessionId)) unresolved.push(row.sessionId)
+      else if (!isLive(row.sessionId)) idle.push(row.sessionId)
+    }
+
+    // Patch only the two projection keys; `entry` is otherwise the raw parsed object, so every
+    // other field is re-serialized exactly as it came off disk.
+    const sourceUpdatedAtStored = normalizeSourceUpdatedAt(sourceUpdatedAt)
+    entry.roleSessions = normalized
+    entry.roleProjection = {
+      source: 'team.json',
+      // Stored verbatim (or null): the gate on the repo side compares this against team.json's
+      // own `updatedAt`, so any numeric massaging here breaks that comparison.
+      sourceUpdatedAt: sourceUpdatedAtStored,
+      pushedAt: at,
+      pushedBy: pushedBy ? String(pushedBy) : null,
+      unresolved,
+      // T-489: exists but not loaded. Not a problem — the delivery path resumes it — but visible
+      // so a reader is not left guessing whether a cold role session is broken.
+      idle,
+    }
+
+    try {
+      mkdirSync(dirname(workspacesFile), { recursive: true })
+      const temp = `${workspacesFile}.roles.tmp`
+      writeFileSync(temp, `${JSON.stringify(raw, null, 2)}\n`, { mode: 0o600 })
+      renameSync(temp, workspacesFile)
+    } catch (error) {
+      // A silent failure here would be the worst outcome: the pusher would believe the projection
+      // landed. The caller gets a non-2xx and the log says why.
+      fileLog(`role projection push to ${workspacesFile} failed: ${error.message}`)
+      return { ok: false, status: 500, body: { error: `cannot write workspaces.json: ${error.message}` } }
+    }
+
+    // Keep this process's view in step without dropping fields the normalizer does not model.
+    const fresh = readWorkspacesFromDisk()
+    workspaces.machine = fresh.machine
+    workspaces.workspaces = fresh.workspaces
+    dirtyWorkspaces.clear()
+
+    if (unresolved.length) {
+      fileLog(
+        `WARN role projection ${slug}: ${unresolved.length} session(s) unresolved (${unresolved.join(', ')}) idle=${idle.length} roles=${Object.keys(normalized).length} by=${pushedBy ?? '-'} reason=${reason ?? '-'} sourceUpdatedAt=${sourceUpdatedAtStored ?? '-'}`,
+      )
+    } else {
+      fileLog(
+        `role projection ${slug}: roles=${Object.keys(normalized).length} sourceUpdatedAt=${sourceUpdatedAtStored ?? '-'} by=${pushedBy ?? '-'} reason=${reason ?? '-'}`,
+      )
+    }
+    return {
+      ok: true,
+      status: 200,
+      // Echo the stored form, not the raw input: a caller can then assert that what it sent is
+      // what this machine kept, including the null case.
+      body: { ok: true, workspace: slug, roles: Object.keys(normalized).length, sourceUpdatedAt: sourceUpdatedAtStored, unresolved, idle },
+    }
+  }
+
   /** Normalize one registry entry (shared by the loader and the on-demand reader). */
   function normalizeWorkspaceEntry(value) {
     const workers = {}
@@ -3526,6 +4809,84 @@ export function apply(ctx, config) {
       ...(coordinators.length ? { coordinators } : {}),
       ...(typeof value.slug === 'string' && value.slug ? { slug: String(value.slug) } : {}),
       ...(value.ephemeral === true ? { ephemeral: true } : {}),
+      // T-mwzvjvwz: the role → current-session projection pushed by rotate-session. This is a
+      // whitelist, so without these two lines a push would be written and then silently dropped
+      // on the next read — the worst possible failure for a projection (it would look applied).
+      ...(normalizeRoleSessions(value.roleSessions) ? { roleSessions: normalizeRoleSessions(value.roleSessions) } : {}),
+      ...(normalizeRoleProjection(value.roleProjection) ? { roleProjection: normalizeRoleProjection(value.roleProjection) } : {}),
+    }
+  }
+
+  /**
+   * Normalize the `roleSessions` map (T-mwzvjvwz): `{ role: { sessionId, since, pushedAt } }`.
+   *
+   * Returns null for a shape that carries nothing, so an entry without a projection stays
+   * byte-identical on disk instead of gaining empty objects.
+   */
+  function normalizeRoleSessions(value) {
+    if (!value || typeof value !== 'object' || Array.isArray(value)) return null
+    const out = {}
+    for (const [role, row] of Object.entries(value)) {
+      if (!row || typeof row !== 'object') continue
+      const sessionId = String(row.sessionId ?? '').trim()
+      if (!sessionId) continue
+      out[sanitizeSlug(role)] = {
+        sessionId,
+        // `since` is a MILLISECOND NUMBER by contract (rotate-session sends
+        // `Date.parse(active.since) || 0`), so it round-trips as a number: push 1763000000000 and
+        // GET returns 1763000000000. Absent stays 0 here rather than null because a "role held
+        // since epoch 0" is meaningless-but-harmless, whereas a null would force every reader to
+        // branch. Deliberately NOT the same rule as sourceUpdatedAt: that one is an opaque date
+        // string and numeric massaging destroys it (T-mwzwrgg5).
+        since: Number.isFinite(Number(row.since)) ? Number(row.since) : 0,
+        pushedAt: Number.isFinite(Number(row.pushedAt)) ? Number(row.pushedAt) : 0,
+      }
+    }
+    return Object.keys(out).length ? out : null
+  }
+
+  /**
+   * `sourceUpdatedAt` is an OPAQUE STRING, never a number (T-mwzwrgg5).
+   *
+   * The value travels from `team.json.updatedAt`, which is a human-readable date like
+   * "2026-11-19". Coercing it numerically produced NaN, which `Number.isFinite` then turned into
+   * 0 — so every real push stored `sourceUpdatedAt: 0`, and the repo-side gate comparing the
+   * projection against `team.json` compared "0" with "2026-11-19" and could never agree. The type
+   * was never pinned down by the contract, so both sides assumed a different one; this function
+   * is the single place that decides it.
+   *
+   * Rules: store the caller's value verbatim as a string; absent, null or empty becomes null.
+   * No Number(), no parseInt, no timestamp conversion — the caller's format is the caller's
+   * business, and this side only needs equality.
+   */
+  function normalizeSourceUpdatedAt(value) {
+    if (value === undefined || value === null) return null
+    if (typeof value === 'number') {
+      // A numeric caller is accepted rather than rejected, but converted through the same string
+      // path so a round-trip is still lossless: 1795000002000 comes back as "1795000002000".
+      return Number.isFinite(value) ? String(value) : null
+    }
+    const text = String(value)
+    return text.trim() === '' ? null : text
+  }
+
+  /** Normalize `roleProjection` (T-mwzvjvwz): provenance of the last accepted push. */
+  function normalizeRoleProjection(value) {
+    if (!value || typeof value !== 'object' || Array.isArray(value)) return null
+    const num = (input) => (Number.isFinite(Number(input)) ? Number(input) : 0)
+    return {
+      source: String(value.source ?? 'team.json'),
+      // Read-through of the same rule, so a value written by an older build (0) is repaired to
+      // null on the next read instead of being compared as "0".
+      sourceUpdatedAt: normalizeSourceUpdatedAt(value.sourceUpdatedAt),
+      pushedAt: num(value.pushedAt),
+      pushedBy: value.pushedBy ? String(value.pushedBy) : null,
+      // T-489 semantics, now pinned: `unresolved` = the push named a session this machine cannot
+      // use (no such session, or archived). It USED to be computed with isLive(), which conflated
+      // "not loaded right now" with "dead" — a cold-but-valid session was reported as unresolved
+      // and the relay then parked its mail. `idle` carries that case now, because it is normal.
+      unresolved: Array.isArray(value.unresolved) ? value.unresolved.map(String).slice(0, 50) : [],
+      idle: Array.isArray(value.idle) ? value.idle.map(String).slice(0, 50) : [],
     }
   }
 
@@ -3617,6 +4978,55 @@ export function apply(ctx, config) {
     return sanitizeSlug(slug) || slug
   }
 
+  /**
+   * Can this cwd still be used? A `git worktree remove` leaves the session record alive but its
+   * directory gone, and a dispatch into it silently lands in the machine-wide ledger and does
+   * nothing (T-mws1zens: 4 of 9 dispatches from a xiajiang lead session).
+   *
+   * `unc` and `unknown` are deliberately distinct from `missing`: a network path may be
+   * unreachable merely because the other machine is off, and a relative path is not ours to
+   * judge — neither may be treated as proof of deletion.
+   */
+  function cwdStateOf(cwd) {
+    const path = String(cwd ?? '').trim()
+    if (!path) return { state: 'unknown', path: null, reason: 'no cwd recorded' }
+    if (/^\\\\/.test(path)) return { state: 'unc', path, reason: 'network path (UNC); existence not checked' }
+    if (!isAbsolute(path)) return { state: 'unknown', path, reason: 'not an absolute path' }
+    try {
+      return existsSync(path)
+        ? { state: 'exists', path, reason: null }
+        : { state: 'missing', path, reason: 'directory does not exist' }
+    } catch (error) {
+      return { state: 'unknown', path, reason: `cannot stat: ${error.message}` }
+    }
+  }
+
+  /**
+   * Refuse to dispatch into a session whose working directory is gone. `warning` carries the
+   * softer cases (unknown/UNC) so they are never silent; the caller decides where to surface it.
+   */
+  function assertTargetCwdUsable(session) {
+    const cwd = session?.cwd ?? sessionCwdOf(session?.id) ?? null
+    const state = cwdStateOf(cwd)
+    if (state.state !== 'missing') {
+      const warning =
+        state.state === 'unc' || state.state === 'unknown'
+          ? `target session ${session?.id ?? '-'} cwd ${state.reason}${state.path ? ` (${state.path})` : ''}`
+          : null
+      return { ok: true, cwd: state.path, warning }
+    }
+    const title = session?.title ? ` "${session.title}"` : ''
+    const error = new Error(
+      `target session ${session?.id ?? '-'}${title} cannot work: its cwd ${state.path} does not exist ` +
+        '(the worktree was probably removed with `git worktree remove`). Refusing to dispatch — a task ' +
+        'there could never run. Options: archive that session and dispatch to the main-tree session of ' +
+        'the same project, or recreate the worktree first and then dispatch again.',
+    )
+    error.status = 409
+    error.details = { sessionId: session?.id ?? null, cwd: state.path, reason: 'cwd-missing' }
+    throw error
+  }
+
   /** Register a cwd once. Existing entries (and human edits) stay byte-identical. */
   function ensureWorkspace(cwd) {
     const path = String(cwd ?? '').trim()
@@ -3626,7 +5036,17 @@ export function apply(ctx, config) {
     refreshWorkspacesFromDisk()
     const keyPath = workspaceKeyPath(path)
     for (const [slug, value] of Object.entries(workspaces.workspaces)) {
+      // An existing entry always answers, even for a path that has since been deleted: reads
+      // must never rewrite or drop the registry (removal is POST /mesh/workspaces/prune).
       if (workspaceKeyPath(value.cwd) === keyPath) return canonicalSlugOf(slug, value)
+    }
+    // T-mws1zens: never invent a workspace for a directory that is gone. Registering it gave
+    // every deleted worktree a slug of its own (lv016 / lv013 / a1scan) that then looked like
+    // a real workspace nobody could ever work in.
+    const state = cwdStateOf(path)
+    if (state.state === 'missing') {
+      fileLog(`workspace not registered: ${path} does not exist (dispatch there is refused)`)
+      return null
     }
     const base = slugifyCwd(path)
     for (const [slug, value] of Object.entries(workspaces.workspaces)) {
@@ -3883,17 +5303,34 @@ export function apply(ctx, config) {
     for (const [slug, list] of sessionsBySlug) {
       const entry = workspaces.workspaces[slug]
       if (!entry) continue
-      // T-395: an explicit claim list is the truth. Only legacy entries (no coordinators[])
-      // fall back to deriving a coordinator from session titles.
+      // T-395: an explicit claim list is the truth; legacy entries fall back only to the
+      // scalar field — never to a session title (user-renamable, not an identity).
       const claimedMembers = Array.isArray(entry.coordinators) ? entry.coordinators : []
-      // Legacy-only members are a projection of the scalar field; title derivation (T-287)
-      // still owns that field, so the projection is dropped and re-synthesized on next read.
+      // Legacy-only members are a projection of the scalar field; the projection is dropped
+      // and re-synthesized on next read.
       const onlyLegacy = claimedMembers.length > 0 && claimedMembers.every((member) => member.approvedBy === 'legacy')
       if (claimedMembers.length && !onlyLegacy) {
         const expired = expireCoordinators(claimedMembers, { now: Date.now(), pendingTtlMs: c.coordinatorPendingTtlMs })
         entry.coordinators = claimedMembers
         const beforeCoordinator = entry.coordinator ?? null
-        const { primary } = syncPrimary(entry)
+        // T-mwwdyc7i: only *repair* the primary when the registry disagrees with itself in a
+        // way that has one right answer (zero or several primaries over exactly one live claim).
+        // With several live claims and no flagged primary, deriving a winner from `claimedAt`
+        // silently elected one of them — the "somebody else chose for me" failure this task is
+        // about. Left untouched, liveRequesterOf() reports `no-primary` and the receipt stays
+        // file-only, which is the honest answer.
+        const approvedLive = claimedMembers.filter(
+          (member) =>
+            member.status === 'approved' &&
+            (member.permanent === true || !Number.isFinite(member.leaseUntil) || member.leaseUntil > Date.now()),
+        )
+        const flagged = approvedLive.filter((member) => member.isPrimary === true)
+        const { primary } =
+          flagged.length === 1
+            ? { primary: flagged[0] }
+            : approvedLive.length <= 1
+              ? syncPrimary(entry)
+              : { primary: null }
         if (expired || beforeCoordinator !== (entry.coordinator ?? null)) changed = true
         if (expired) fileLog(`workspace ${slug} coordinators expired (primary=${primary?.sessionId ?? 'none'})`)
       } else {
@@ -3901,34 +5338,19 @@ export function apply(ctx, config) {
           delete entry.coordinators
           changed = true
         }
-        // T-376: an archived session must never be derived as the coordinator. A just-archived
-        // test session can still be live and have the newest last_active, and DSH refuses to
-        // delete live sessions — derivation is the only place that can exclude it.
-        const coordinators = list.filter((session) => isCoordinatorTitle(session.title) && session.archived !== true)
-        coordinators.sort((left, right) => Number(right.last_active ?? 0) - Number(left.last_active ?? 0))
-        const coordinator = coordinators[0] ?? null
-        const nextCoordinator = coordinator ? coordinator.id : null
-        const previousCoordinator = entry.coordinator ?? null
-        if (previousCoordinator !== nextCoordinator) {
-          if (nextCoordinator) entry.coordinator = nextCoordinator
-          else delete entry.coordinator
-          changed = true
-          // Correction of a retired/pointless binding must be visible in the log (T-287).
-          fileLog(`workspace ${slug} coordinator ${previousCoordinator ?? '(none)'} -> ${nextCoordinator ?? '(none)'}`)
-          changed = true
-        }
-        if (nextCoordinator) {
-          const idleMs = Date.now() - Number(coordinator.last_active ?? 0)
-          const stale = idleMs > 7 * 24 * 60 * 60 * 1000
-          if (stale && entry.coordinatorStale !== true) {
-            entry.coordinatorStale = true
+        // No title derivation: a coordinator is approved through coordinators[] (claim/approve)
+        // or the legacy scalar field. A title is user-renamable and never proves identity.
+        // Clear a legacy scalar only when its session is gone or archived.
+        if (entry.coordinator) {
+          const legacy = list.find((session) => session.id === entry.coordinator)
+          if (!legacy || legacy.archived === true) {
+            const previousCoordinator = entry.coordinator
+            delete entry.coordinator
             changed = true
-            fileLog(`WARN workspace ${slug} coordinator idle for ${Math.round(idleMs / 86400000)}d: ${nextCoordinator}`)
-          } else if (!stale && entry.coordinatorStale === true) {
-            delete entry.coordinatorStale
-            changed = true
+            fileLog(`workspace ${slug} legacy coordinator ${previousCoordinator} cleared (archived/missing)`)
           }
-        } else if (entry.coordinatorStale === true) {
+        }
+        if (entry.coordinatorStale === true) {
           delete entry.coordinatorStale
           changed = true
         }
@@ -3937,63 +5359,61 @@ export function apply(ctx, config) {
       // a title fragment: it is parked in rolesUnrecognized instead of roles. Roles a human
       // wrote stay: anything not derivable from the current titles is kept as-is, so cleanup
       // can never delete a hand-written value (T-286's constraint).
+      //
+      // T-mwwdyc7i: title derivation is display/compat only. When the entry already carries an
+      // explicit `roles` list, that list is the truth and this pass must not overwrite it with
+      // whatever the current titles happen to look like — it only records, separately, which
+      // title-derived roles are NOT registered (`rolesUnrecognized`), so the divergence stays
+      // visible instead of being silently applied.
+      // title-identity-allowed: display — feeds rolesUnrecognized/roles cleanup, never identity or routing
       const { roles: knownRoles, unrecognized } = classifyRoleCandidates(list.map((session) => session.title))
-      const derived = new Set([...knownRoles, ...unrecognized])
+      const registeredFromWorkers = new Set(
+        Object.entries(entry.workers && typeof entry.workers === 'object' ? entry.workers : {})
+          .filter(([, worker]) => worker && typeof worker === 'object' && (worker.sessionId || worker.role))
+          .map(([workerRole]) => workerRole),
+      )
       const existingRoles = Array.isArray(entry.roles) ? entry.roles.map(String) : []
-      const manualRoles = existingRoles.filter((role) => !derived.has(role))
-      const nextRoles = [...manualRoles]
-      for (const role of knownRoles) if (!nextRoles.includes(role)) nextRoles.push(role)
-      const removed = existingRoles.filter((role) => derived.has(role) && !knownRoles.includes(role))
-      if (removed.length) fileLog(`workspaces: roles cleaned ${removed.length} → unrecognized`)
+      const hasExplicitRoles = existingRoles.length > 0
+      const derived = new Set([...knownRoles, ...unrecognized])
+      let nextRoles
+      let unrecognizedNext
+      if (hasExplicitRoles) {
+        // Registry first: the explicit list is the truth, so title-derived KNOWN roles are never
+        // merged in (that is title-as-identity). What stays allowed is hygiene: a value that is
+        // both non-whitelisted AND derivable from a current title was written by the old
+        // auto-derivation, not by a human, so it moves to rolesUnrecognized. A hand-written role
+        // that no title implies is kept (T-286).
+        const cleaned = existingRoles.filter((role) => !derived.has(role) || knownRoles.includes(role))
+        nextRoles = [...new Set([...cleaned, ...registeredFromWorkers])]
+        const removed = existingRoles.filter((role) => !nextRoles.includes(role))
+        if (removed.length) fileLog(`workspaces: roles cleaned ${removed.length} → unrecognized`)
+        const dropped = knownRoles.filter((role) => !nextRoles.includes(role))
+        if (dropped.length) {
+          fileLog(`workspaces: ${slug} title-derived roles ${dropped.join(',')} not applied (roles are registry-explicit)`)
+        }
+        unrecognizedNext = [...new Set([...unrecognized, ...dropped])]
+      } else {
+        const manualRoles = existingRoles.filter((role) => !derived.has(role))
+        nextRoles = [...manualRoles]
+        for (const role of knownRoles) if (!nextRoles.includes(role)) nextRoles.push(role)
+        const removed = existingRoles.filter((role) => derived.has(role) && !knownRoles.includes(role))
+        if (removed.length) fileLog(`workspaces: roles cleaned ${removed.length} → unrecognized`)
+        unrecognizedNext = unrecognized
+      }
       if (JSON.stringify(nextRoles) !== JSON.stringify(existingRoles)) {
         if (nextRoles.length) entry.roles = nextRoles
         else delete entry.roles
         changed = true
       }
       const previousUnrecognized = Array.isArray(entry.rolesUnrecognized) ? entry.rolesUnrecognized.map(String) : []
-      if (JSON.stringify(unrecognized) !== JSON.stringify(previousUnrecognized)) {
-        if (unrecognized.length) entry.rolesUnrecognized = unrecognized
+      if (JSON.stringify(unrecognizedNext) !== JSON.stringify(previousUnrecognized)) {
+        if (unrecognizedNext.length) entry.rolesUnrecognized = unrecognizedNext
         else delete entry.rolesUnrecognized
         changed = true
       }
-      // Workers (T-372): the most recently active session per role, so a dispatch can address
-      // a role instead of a session id. A coordinator title contributes no role.
-      const derivedWorkers = {}
-      for (const session of list) {
-        if (!session.id || !session.title) continue
-        // T-376: an archived session is not a worker candidate either.
-        if (session.archived === true) continue
-        let sessionRoles = []
-        try {
-          sessionRoles = classifyRoleCandidates([session.title]).roles
-        } catch {
-          sessionRoles = []
-        }
-        for (const role of sessionRoles) {
-          const candidate = {
-            sessionId: session.id,
-            ...(session.cwd ? { cwd: session.cwd } : {}),
-            updatedAt: Number(session.last_active ?? 0),
-          }
-          const previous = derivedWorkers[role]
-          if (!previous || candidate.updatedAt > previous.updatedAt) derivedWorkers[role] = candidate
-        }
-      }
-      const previousWorkers = entry.workers && typeof entry.workers === 'object' ? entry.workers : {}
-      const nextWorkers = { ...previousWorkers, ...derivedWorkers }
-      // Keep updatedAt stable when the role already points at the same session: a restart
-      // must not rewrite the registry just because the session log was touched.
-      for (const [role, worker] of Object.entries(nextWorkers)) {
-        const previous = previousWorkers[role]
-        if (previous && previous.sessionId === worker.sessionId && Number.isFinite(Number(previous.updatedAt))) {
-          nextWorkers[role] = { ...worker, updatedAt: Number(previous.updatedAt) }
-        }
-      }
-      if (JSON.stringify(nextWorkers) !== JSON.stringify(previousWorkers)) {
-        if (Object.keys(nextWorkers).length) entry.workers = nextWorkers
-        else delete entry.workers
-        changed = true
-      }
+      // Workers are explicit (T-372 registration): the registry never binds a worker from a
+      // session title. Titles are user-renamable and must not decide identity; register via
+      // POST /mesh/workspaces/workers or rotate-session --role. Existing entries are kept.
     }
     if (changed) {
       // Only the slugs this pass actually rewrote may override the file (T-370).
@@ -4049,15 +5469,23 @@ export function apply(ctx, config) {
   }
 
   function routeForCwds(targetCwd, requesterCwd) {
+    // A requester cwd that no longer exists (or is unknown) yields no slug; the origin string
+    // must stay readable instead of saying "machine/null" (T-mws1zens).
+    const requesterSlug = requesterCwd ? ensureWorkspace(requesterCwd) : null
+    const originOfRequester = requesterSlug ? locationOf(requesterSlug) : `${workspaces.machine}/unknown`
     if (!targetCwd) {
-      const origin = requesterCwd ? locationOf(ensureWorkspace(requesterCwd)) : `${workspaces.machine}/unknown`
-      return { scope: 'machine', workspace: null, dir: localDir, origin, peers: [], scopeUncertain: true }
+      return { scope: 'machine', workspace: null, dir: localDir, origin: originOfRequester, peers: [], scopeUncertain: true }
     }
     const targetSlug = ensureWorkspace(targetCwd)
-    if (!requesterCwd) {
+    // T-mws1zens: a cwd that does not exist is not registered (ensureWorkspace refuses), so
+    // there is no workspace tier to put the row in. Keep it in the machine ledger and say the
+    // layer is uncertain instead of inventing a workspace whose directory is gone.
+    if (!targetSlug) {
+      return { scope: 'machine', workspace: null, dir: localDir, origin: originOfRequester, peers: [], scopeUncertain: true }
+    }
+    if (!requesterCwd || !requesterSlug) {
       return { scope: 'workspace', workspace: targetSlug, dir: wsDirFor(targetSlug), origin: locationOf(targetSlug), peers: [], scopeUncertain: true }
     }
-    const requesterSlug = ensureWorkspace(requesterCwd)
     if (requesterSlug === targetSlug) {
       return { scope: 'workspace', workspace: targetSlug, dir: wsDirFor(targetSlug), origin: locationOf(targetSlug), peers: [], scopeUncertain: false }
     }
@@ -4510,10 +5938,34 @@ export function apply(ctx, config) {
     fileLog,
     // 列举本机会话（requester 推断）
     listLocalSessions,
+    // T-mwwdyc7i: the workspace registry entry for a cwd. Identity comes from here (approval +
+    // live lease), never from a session title — see WORKLOG:594 and receipt-flow's fallback.
+    getWorkspaceEntry: (cwd) => {
+      const wanted = workspaceKeyPath(cwd)
+      if (!wanted) return null
+      refreshWorkspacesFromDisk()
+      const hit = Object.entries(workspaces.workspaces).find(([, entry]) => workspaceKeyPath(entry.cwd) === wanted)
+      return hit ? { slug: hit[0], ...hit[1] } : null
+    },
     // 按 id / 标题解析本机会话
     resolveLocalSession,
     // 真正投递（queue / steer）
     promptWithResume,
+    // T-467: queue-mode receipts can be merged into one notice instead of one turn each.
+    receiptDigest: {
+      enabled: c.receiptDigest === 'on',
+      enqueue(receipt, task, sessionId) {
+        // Write the counters up front so a row plainly says "queued, never notified"
+        // (receiptNotifyCount=0) instead of leaving the fields undefined (T-476).
+        taskRegistry.updateTaskRow(receipt.taskId, {
+          receiptDigestSessionId: sessionId,
+          receiptNotifyCount: 0,
+          receiptNotifiedAt: null,
+        })
+        armReceiptWatchdog(sessionId)
+        scheduleIdleDigest(sessionId)
+      },
+    },
     // 回执渲染成通知文本
     receiptBody,
     // 回执落盘
@@ -4535,14 +5987,253 @@ export function apply(ctx, config) {
   // are advisory and never settle the hub row.
   const HUB_TASK_RESULT = { completed: 'completed', partial: 'partial', error: 'error', failed: 'error', aborted: 'error', blocked: 'error', lost: 'lost' }
 
+  // Advisory receipt for a digest task nobody claimed (T-mwgtchp6). It reports the
+  // situation to the dispatcher; the task stays pending (later stalled) and only
+  // mesh_complete closes it. Written to receipts.jsonl so the record survives a restart.
+  const sendUnclaimedNotice = createUnclaimedNotice({
+    buildReceipt,
+    writeReceiptFile,
+    dirForRow,
+    receiptDirForTask,
+    rowFor: (taskId) => taskRows.get(taskId) ?? null,
+    deliverNotice: (mode, receipt, label, targetSessionId) =>
+      receiptFlow.deliverNotice(mode, receiptNoticeText(receipt, { includeSummary: true }), label, targetSessionId),
+    fileLog,
+    config: { receiptSummaryChars: c.receiptSummaryChars },
+  })
+
   // ══ 子系统：任务生命周期与结算 ══════════════════════════════════════════════════
   // 职责：pending 登记、started 认领、not-started 看门狗与 dormant 恢复、settle、turn 事件入口
   // 实现：createTaskLifecycle(deps)（模块级，T-320）；本区只做依赖装配
   // 对外入口：lifecycle.registerPendingTask / settleTask / handleSessionEvent / cancelPendingTask / clearPending
   // 注意：排队 re-arm 与 dormant 恢复不能删（T-279）；结算后回执交给「回执投递」
+  // Settle hook (T-452): an opt-in local script that scans when tasks settle. Off when no
+  // command is configured — then the factory holds no timer and notify() is inert.
+  const SETTLE_HOOK_STATUSES = new Set(['completed', 'partial', 'error', 'lost', 'aborted', 'blocked', 'failed'])
+  const settleHook = createSettleHook({
+    command: c.settleHookCommand,
+    args: c.settleHookArgs,
+    timeoutMs: c.settleHookTimeoutMs,
+    debounceMs: c.settleHookDebounceMs,
+    fileLog,
+  })
+
+  // ---------------------------------------------------------------- task digest (T-459)
+  //
+  // With digestDelivery='on' a dispatch only lands on the board; after a turn ends one short
+  // notice lists the unacked tasks. Ack is a board marker (mesh_ack), never a receipt, and a
+  // digest task only settles when the worker declares it (mesh_complete).
+  // T-470: sessionId -> injectedAt. Set BEFORE the prompt is awaited (the host can start the
+  // digest turn while promptWithResume is still resolving; a turn/start then arrives before
+  // any post-await bookkeeping and used to leave a permanent flag). Entries also expire so a
+  // prompt the host never turns into a turn can only block for DIGEST_INFLIGHT_STALE_MS.
+  const DIGEST_INFLIGHT_STALE_MS = 10 * 60 * 1000
+  // T-476: one diagnostic line per session per minute proves whether turn/end reaches us.
+  const turnEndSeenAt = new Map()
+  const TURN_END_LOG_INTERVAL_MS = 60_000
+
+  const digestInFlight = new Map()
+  const receiptDigestInFlight = new Map()
+  let digestWatchdogTimers = new Map()
+  let receiptWatchdogTimers = new Map()
+
+  function inFlight(map, sessionId) {
+    const at = map.get(sessionId)
+    if (!at) return false
+    if (Date.now() - at < DIGEST_INFLIGHT_STALE_MS) return true
+    map.delete(sessionId)
+    fileLog(`digest in-flight flag expired session=${sessionId} age=${Date.now() - at}ms`)
+    return false
+  }
+  // One pending idle trigger per session: a burst of dispatches must coalesce into one digest.
+  const digestIdleTimers = new Map()
+
+  // T-476: a deferral must never depend on the host telling us the turn ended — a long
+  // conversation can go hours without a turn/end we can act on. Each deferral re-arms this
+  // same per-session timer, with a doubling delay capped at 60s, until the digest lands.
+  const digestRetryAttempts = new Map()
+
+  function scheduleIdleDigest(sessionId, { delayMs = null } = {}) {
+    if ((c.digestDelivery !== 'on' && c.receiptDigest !== 'on') || !sessionId) return
+    armDigestWatchdog(sessionId)
+    if (digestIdleTimers.has(sessionId)) return
+    const wait = delayMs ?? c.digestIdleDebounceMs
+    const timer = setTimeout(() => {
+      digestIdleTimers.delete(sessionId)
+      void maybeInjectDigest(sessionId, { requireIdle: true })
+      void maybeInjectReceiptDigest(sessionId, { requireIdle: true })
+    }, wait)
+    timer.unref?.()
+    digestIdleTimers.set(sessionId, timer)
+  }
+
+  /** One WARN per session when a digest task is still unnotified after the window (T-470). */
+  function armDigestWatchdog(sessionId) {
+    if (c.digestDelivery !== 'on' || digestWatchdogTimers.has(sessionId)) return
+    const timer = setTimeout(() => {
+      digestWatchdogTimers.delete(sessionId)
+      const stuck = [...taskRows.values()].filter(
+        (row) => row.targetSessionId === sessionId && row.status === 'pending' && row.declaredOnly === true && !row.ackedAt && !Number(row.notifyCount),
+      )
+      if (!stuck.length) return
+      fileLog(
+        `WARN digest not-notified session=${sessionId} waited=${c.digestNotifyWarnMs}ms tasks=${stuck.map((row) => row.taskId).join(',')}`,
+      )
+      // Last resort. A queue-mode digest is a followup, not an interruption, so delivering
+      // while the turn is still open is safe — and better than losing the notice because the
+      // host never told us the turn ended (T-476).
+      void maybeInjectDigest(sessionId, { requireIdle: false })
+    }, c.digestNotifyWarnMs)
+    timer.unref?.()
+    digestWatchdogTimers.set(sessionId, timer)
+  }
+
+  /** Re-arm after a deferral: no retry counter is kept per digest, only a capped backoff. */
+  function retryLater(sessionId) {
+    const attempts = (digestRetryAttempts.get(sessionId) ?? 0) + 1
+    digestRetryAttempts.set(sessionId, attempts)
+    if (attempts > 6) {
+      // Bounded: a session that stays busy for hours should not be re-polled forever.
+      // turn/end (fast path) and the watchdog (last resort) still cover it.
+      fileLog(`digest retry capped session=${sessionId} attempts=${attempts}`)
+      return
+    }
+    const delay = Math.min(c.digestIdleDebounceMs * 2 ** Math.min(attempts, 5), 60_000)
+    scheduleIdleDigest(sessionId, { delayMs: delay })
+  }
+
+  function clearRetryState(sessionId) {
+    digestRetryAttempts.delete(sessionId)
+  }
+
+  /**
+   * Receipt watchdog (T-476): a queued receipt that is still unnotified after
+   * `receiptNotifyWarnMs` means the deferral chain broke, not that the requester is busy.
+   * Log it once and try once more — the row keeps receiptNotifyCount=0 so anyone can tell
+   * "never notified" from "notified, still unread".
+   */
+  function armReceiptWatchdog(sessionId) {
+    if (c.receiptDigest !== 'on' || receiptWatchdogTimers.has(sessionId)) return
+    const timer = setTimeout(() => {
+      receiptWatchdogTimers.delete(sessionId)
+      const stuck = [...taskRows.values()].filter(
+        (row) =>
+          row.receiptDigestSessionId === sessionId && row.settledAt && !row.ackedAt && !Number(row.receiptNotifyCount),
+      )
+      if (!stuck.length) return
+      fileLog(
+        `WARN receipt-digest not-notified session=${sessionId} waited=${c.receiptNotifyWarnMs}ms tasks=${stuck.map((row) => row.taskId).join(',')}`,
+      )
+      // Last resort: the requester waited long enough, and a queue-mode digest does not
+      // interrupt the running turn — deliver now rather than lose the notice (T-476).
+      void maybeInjectReceiptDigest(sessionId, { requireIdle: false })
+    }, c.receiptNotifyWarnMs)
+    timer.unref?.()
+    receiptWatchdogTimers.set(sessionId, timer)
+  }
+
+  function clearIdleDigestTimers() {
+    digestRetryAttempts.clear()
+    for (const timer of digestIdleTimers.values()) clearTimeout(timer)
+    digestIdleTimers.clear()
+    for (const timer of digestWatchdogTimers.values()) clearTimeout(timer)
+    digestWatchdogTimers.clear()
+    digestWatchdogTimers = new Map()
+    for (const timer of receiptWatchdogTimers.values()) clearTimeout(timer)
+    receiptWatchdogTimers.clear()
+    receiptWatchdogTimers = new Map()
+  }
+
+  async function maybeInjectDigest(sessionId, { requireIdle = false } = {}) {
+    if (c.digestDelivery !== 'on' || !sessionId) return null
+    if (inFlight(digestInFlight, sessionId)) {
+      fileLog(`digest skipped session=${sessionId} reason=in-flight`)
+      return null
+    }
+    // From the idle trigger: never interrupt a running turn; its turn/end will call us.
+    if (requireIdle && liveness.get(sessionId)?.openTurn != null) {
+      fileLog(`digest deferred session=${sessionId} reason=turn-open`)
+      retryLater(sessionId)
+      return null
+    }
+    // Never jump ahead of a queue-mode task that still waits for its own turn.
+    const ahead = [...pendingTasks.values()].some(
+      (task) => task.sessionId === sessionId && !task.settled && !task.declaredOnly && task.mode === 'queue',
+    )
+    if (ahead) return null
+    const rows = digestCandidates([...taskRows.values()], { sessionId, now: Date.now() })
+    if (!rows.length) return null
+    const text = buildDigestText(rows)
+    // Claim the session BEFORE the await: the host may start the digest turn (and emit
+    // turn/start) while promptWithResume is still resolving (T-470).
+    digestInFlight.set(sessionId, Date.now())
+    try {
+      await promptWithResume(sessionId, text, 'queue')
+    } catch (error) {
+      digestInFlight.delete(sessionId)
+      fileLog(`digest injection failed session=${sessionId}: ${error?.message ?? error}`)
+      return null
+    }
+    const now = Date.now()
+    for (const row of rows) {
+      taskRegistry.updateTaskRow(row.taskId, {
+        notifiedAt: Number(row.notifiedAt) || now,
+        notifyCount: (Number(row.notifyCount) || 0) + 1,
+      })
+    }
+    clearRetryState(sessionId)
+    fileLog(
+      `digest session=${sessionId} tasks=${rows.length} ids=${rows.map((row) => row.taskId).join(',')} notifyCount=${(Number(rows[0].notifyCount) || 0) + 1}`,
+    )
+    return { count: rows.length, ids: rows.map((row) => row.taskId) }
+  }
+
+  async function maybeInjectReceiptDigest(sessionId, { requireIdle = false } = {}) {
+    if (c.receiptDigest !== 'on' || !sessionId) return null
+    if (inFlight(receiptDigestInFlight, sessionId)) {
+      fileLog(`receipt-digest skipped session=${sessionId} reason=in-flight`)
+      return null
+    }
+    if (requireIdle && liveness.get(sessionId)?.openTurn != null) {
+      fileLog(`receipt-digest deferred session=${sessionId} reason=turn-open`)
+      retryLater(sessionId)
+      return null
+    }
+    const now = Date.now()
+    const rows = receiptDigestCandidates([...taskRows.values()], { sessionId, now })
+    if (!rows.length) return null
+    const text = buildReceiptDigestText(rows)
+    receiptDigestInFlight.set(sessionId, Date.now())
+    try {
+      await promptWithResume(sessionId, text, 'queue')
+    } catch (error) {
+      receiptDigestInFlight.delete(sessionId)
+      fileLog(`receipt-digest injection failed session=${sessionId}: ${error?.message ?? error}`)
+      return null
+    }
+    for (const row of rows) {
+      // 每次都刷新 receiptNotifiedAt：它必须表示**最近一次**投递时间。
+      // 原先写的是 `Number(row.receiptNotifiedAt) || now`，第一次之后就被冻结，于是
+      // count 在涨、时间戳不动——账本上只剩「第一次什么时候推的」，重推时刻无从得知，
+      // 也没法判断退避是否生效（2026-11-23 dogfood 实测 T-MWT7FKP7：count 1→2 而
+      // receiptNotifiedAt 始终停在首次值）。首次时间对审计也有用，单独留 firstReceiptNotifiedAt。
+      taskRegistry.updateTaskRow(row.taskId, {
+        firstReceiptNotifiedAt: Number(row.firstReceiptNotifiedAt) || Number(row.receiptNotifiedAt) || now,
+        receiptNotifiedAt: now,
+        receiptNotifyCount: (Number(row.receiptNotifyCount) || 0) + 1,
+      })
+    }
+    clearRetryState(sessionId)
+    fileLog(`receipt-digest session=${sessionId} tasks=${rows.length} ids=${rows.map((row) => row.taskId).join(',')}`)
+    return { count: rows.length, ids: rows.map((row) => row.taskId) }
+  }
+
   const lifecycle = createTaskLifecycle({
     // 在飞任务（taskId → task）
     pendingTasks,
+    // 任务库内存索引（claimSweep 直接遍历 deps.taskRows，漏传会抛
+    // TypeError: deps.taskRows is not iterable 并让 host 退出）
+    taskRows,
     // 看门狗 / dormant 定时器
     receiptTimers,
     // 会话活跃账本（openTurn）
@@ -4561,6 +6252,8 @@ export function apply(ctx, config) {
       receiptMode: c.receiptMode,
       requireNamespacedIds: c.requireNamespacedIds,
       startedClaimWindowMs: c.startedClaimWindowMs,
+      digestClaimWarnMs: c.digestClaimWarnMs,
+      claimSweepMs: c.claimSweepMs,
     },
     // 写 waker 日志
     fileLog,
@@ -4568,6 +6261,9 @@ export function apply(ctx, config) {
     taskRegistry,
     // 结算后交回执（投递实例）
     receiptFlow,
+    // Digest 任务「已通知但一直没人声明完成」的 advisory 回执（T-mwgtchp6）：只告知，
+    // 绝不结算任务本身 —— 结算权仍归 worker 的 mesh_complete。
+    sendUnclaimedNotice,
     // 写 apply() 的 lastReceipt 镜像
     setLastReceipt: (value) => {
       lastReceipt = value
@@ -4606,6 +6302,13 @@ export function apply(ctx, config) {
     // Cross-machine tasks (T-388): a settled receipt also settles the hub row. Declared
     // (mesh_complete) and observed (turn/end) both land here; whichever settles first wins.
     onSettled: (taskId, receipt) => {
+      // T-452: the local hook fires first so its spawn never waits on hub I/O. Only the
+      // terminal statuses that the hub settle path also understands trigger a scan.
+      try {
+        if (SETTLE_HOOK_STATUSES.has(String(receipt?.status ?? ''))) settleHook.notify(taskId, receipt)
+      } catch (error) {
+        fileLog(`settle hook notify failed for ${taskId}: ${error?.message ?? error}`)
+      }
       const result = HUB_TASK_RESULT[receipt?.status]
       if (!result || !hubTaskIds.has(taskId)) return
       void hubTasks?.settleTask(taskId, {
@@ -4615,6 +6318,10 @@ export function apply(ctx, config) {
       })
     },
   })
+
+  // Boot-time start of the digest-claim sweep (T-mwgtchp6): rows loaded from a previous
+  // process have no in-memory timer, so the sweep is what keeps them observable.
+  lifecycle.armClaimWatchdog()
 
   // ══ 子系统：跨机任务消费（T1 P5，T-388） ══════════════════════════════════════
   // 职责：拉 pending → 条件认领 → blob 取正文 → 按 intent 投递 → 心跳续租 → settle
@@ -5052,6 +6759,16 @@ export function apply(ctx, config) {
         pendingTasks.set(taskId, task)
         const timer = setTimeout(() => {
           receiptTimers.delete(timer)
+          // T-mwxjfvwn: a restored batch task is not automatically dead. The plugin restarting
+          // says nothing about the session — T-MWXHO5U1 was declared lost while still running.
+          // Ask first; only a session that is gone, archived, or quiet gets the lost verdict.
+          const liveness = receiptFlow.sessionAlive(row.sessionId)
+          if (liveness.alive || !liveness.known) {
+            fileLog(
+              `batch ${batchId} task ${taskId} kept pending after restart (session ${row.sessionId}: ${liveness.reason}); restart reconciliation owns the verdict`,
+            )
+            return
+          }
           lifecycle.settleTask(taskId, task, {
             turn: null,
             status: 'lost',
@@ -5079,6 +6796,8 @@ export function apply(ctx, config) {
     batchSweepTimer = null
     if (lockSweepTimer) clearInterval(lockSweepTimer)
     lockSweepTimer = null
+    settleHook.dispose()
+    clearIdleDigestTimers()
     state.pendingTasks = 0
   }
 
@@ -5087,7 +6806,26 @@ export function apply(ctx, config) {
 
   if (typeof ctx.on === 'function') {
     ctx.effect(() => {
-      const off = ctx.on('session/event', lifecycle.handleSessionEvent)
+      const off = ctx.on('session/event', (session, event) => {
+        const eventSessionId = typeof session === 'string' ? session : session?.id ?? session?.sessionId
+        const type = String(event?.data?.type ?? event?.type ?? '')
+        // A digest prompt becomes the next turn: clear the in-flight marker when it starts.
+        if (type === 'turn/start' && eventSessionId) {
+          digestInFlight.delete(eventSessionId)
+          receiptDigestInFlight.delete(eventSessionId)
+        }
+        lifecycle.handleSessionEvent(session, event)
+        if (type === 'turn/end' && eventSessionId) {
+          const lastSeen = turnEndSeenAt.get(eventSessionId) ?? 0
+          const now = Date.now()
+          if (now - lastSeen >= TURN_END_LOG_INTERVAL_MS) {
+            turnEndSeenAt.set(eventSessionId, now)
+            fileLog(`turn-end seen session=${eventSessionId} turn=${event.turn ?? event?.data?.turn ?? '-'}`)
+          }
+          void maybeInjectDigest(eventSessionId)
+          void maybeInjectReceiptDigest(eventSessionId)
+        }
+      })
       return typeof off === 'function' ? off : undefined
     })
     // Remote approvals: disabled installs delegate straight to the next answerer.
@@ -5228,6 +6966,136 @@ export function apply(ctx, config) {
     return hit ? String(hit).trim() : ''
   }
 
+  /**
+   * T-487: is `target` a *different machine's* agent? Returns the peer row, or null.
+   *
+   * Deliberately excludes this machine's own name: sending to yourself is never meaningful over
+   * the hub, and treating it as remote would hide the real mistake (naming an agent instead of
+   * a session). Never throws — peer discovery is best effort; a hub outage must fall through to
+   * the local path rather than fail a dispatch that would have worked locally.
+   */
+  async function resolveRemoteAgentTarget(target) {
+    if (!hubReady || !selfName) return null
+    if (target === selfName) return null
+    try {
+      const res = await hubFetch('/api/peers?offline=1', {
+        headers: { authorization: `Bearer ${c.token}` },
+        signal: AbortSignal.timeout(3000),
+      })
+      if (!res.ok) return null
+      const data = await res.json()
+      const peer = (data.peers ?? []).find((row) => row?.name === target)
+      if (!peer) return null
+      // Same machine, same agent id: not a remote target.
+      if (peer.name === selfName) return null
+      return peer
+    } catch {
+      return null
+    }
+  }
+
+  /**
+   * T-487: the hub branch of mesh_dispatch — same three steps the CLI uses (T-389), so a hub
+   * task is indistinguishable from one dispatched by `dsh-mesh-dispatch --transport hub`:
+   *   1. upload the body as a blob and check the returned sha256
+   *   2. create the task row on the hub carrying text_ref
+   *   3. record the local reference row (so the returning receipt can be matched)
+   * Any failure throws before step 3, so a half-made task never looks local and cannot run twice.
+   */
+  async function dispatchOverHub(agent, args, text, requester, peer = null, callerSession = null) {
+    const taskId =
+      String(args.taskId ?? '').trim() ||
+      `${String(args.taskPrefix ?? 'DMSH').toUpperCase()}-${new Date().toISOString().slice(0, 10).replace(/-/g, '')}-${String(Date.now() % 100000).padStart(5, '0')}`
+    if (!HUB_TASK_ID_RE.test(taskId)) {
+      throw new Error(`taskId "${taskId}" is not <PREFIX>-<YYYYMMDD>-<SEQ>; the hub rejects bare ids like T-123`)
+    }
+    const callerCwd = sessionCwdOf(callerSession) ?? sessionCwdOf(requester) ?? c.sessionCwd ?? c.workspacePath ?? null
+    const originWs = String(args.originWs ?? (callerCwd ? workspaceSlugForPath(callerCwd) : '') ?? '').trim()
+    if (!originWs) {
+      throw new Error(
+        'a hub dispatch needs to say which workspace it came from: pass originWs:"<slug>", ' +
+          'or dispatch from a session whose workspace is known',
+      )
+    }
+    const subject = (String(args.subject ?? '').trim() || previewText(text, 120)).slice(0, 120)
+    const bytes = Buffer.byteLength(text, 'utf8')
+    const sha = sha256Hex(text)
+
+    // 1. blob
+    const blobRes = await hubFetch(`/api/blob?name=${encodeURIComponent(`task-${taskId}.txt`)}&sha256=${sha}`, {
+      method: 'POST',
+      headers: { authorization: `Bearer ${c.token}`, 'content-type': 'text/plain; charset=utf-8' },
+      body: text,
+      signal: AbortSignal.timeout(30000),
+    })
+    const blob = await blobRes.json().catch(() => null)
+    if (!blobRes.ok) throw new Error(`blob upload failed: HTTP ${blobRes.status} ${blob?.error ?? ''}`.trim())
+    if (blob?.sha256 && blob.sha256 !== sha) {
+      throw new Error(`blob sha256 mismatch: sent ${sha.slice(0, 12)}…, hub stored ${String(blob.sha256).slice(0, 12)}…`)
+    }
+
+    // 2. task row (field names are the hub's, not ours: target_agent / text_ref / origin_ws)
+    const taskRes = await hubFetch('/api/tasks', {
+      method: 'POST',
+      headers: { authorization: `Bearer ${c.token}`, 'content-type': 'application/json' },
+      body: JSON.stringify({
+        task_id: taskId,
+        target_agent: agent,
+        origin_ws: originWs,
+        subject,
+        intent: 'auto',
+        requester: requester || null,
+        thread: args.thread ?? null,
+        batch_id: args.batchId ?? null,
+        text_ref: `sha256:${sha}`,
+        text_bytes: bytes,
+        ...(args.deadline ? { deadline_ms: Date.now() + durationToMs(args.deadline) } : {}),
+        ...(args.expectBranch ? { expect: String(args.expectBranch) } : {}),
+      }),
+      signal: AbortSignal.timeout(20000),
+    })
+    const taskJson = await taskRes.json().catch(() => null)
+    if (taskRes.status === 409) throw new Error(`hub already has task ${taskId}; pass another taskId`)
+    if (!taskRes.ok) throw new Error(`hub rejected the task: HTTP ${taskRes.status} ${taskJson?.error ?? ''}`.trim())
+
+    // 3. local reference row — the only local trace, and what makes the receipt matchable
+    const refRes = await hubFetch('/api/receipts/hub-ref', {
+      method: 'POST',
+      headers: { authorization: `Bearer ${c.token}`, 'content-type': 'application/json' },
+      body: JSON.stringify({
+        taskId,
+        textRef: `sha256:${sha}`,
+        textBytes: bytes,
+        targetAgent: agent,
+        originWs,
+        subject,
+        requester,
+        thread: args.thread,
+        batchId: args.batchId,
+      }),
+      signal: AbortSignal.timeout(10000),
+    }).catch(() => null)
+    if (refRes && !refRes.ok) {
+      const detail = await refRes.text().catch(() => '')
+      throw new Error(
+        `task ${taskId} exists on the hub but the local reference row failed: HTTP ${refRes.status} ${detail.slice(0, 160)}; ` +
+          'the receipt will not match unless it is recorded',
+      )
+    }
+
+    fileLog(`dispatch -> hub agent=${agent} task=${taskId} chars=${text.length} bytes=${bytes}`)
+    return {
+      ok: true,
+      transport: 'hub',
+      target: agent,
+      host: peer?.host ?? null,
+      taskId,
+      textRef: `sha256:${sha}`,
+      textBytes: bytes,
+      note: 'created on the hub; the remote consumer claims it and its receipt returns here',
+    }
+  }
+
   async function dispatchLocalTask(args = {}, extra = null) {
     // Probe once: hosts differ in what they pass as the tool handler's second argument.
     if (!toolExtraLogged && extra && typeof extra === 'object') {
@@ -5254,6 +7122,22 @@ export function apply(ctx, config) {
     if (!target) throw new Error('target is required unless a known thread is given (pass target, or thread with a known binding)')
     if (!text.trim()) throw new Error('text is required')
     if (text.length > 64 * 1024) throw new Error('text is too large (max 64 KiB)')
+
+    // T-487: ONE entry, routed here instead of asking the model to choose between "local" and
+    // "hub". The recurring failure was a session addressing its own machine's agent id through
+    // mesh_send (5 times in 3 weeks); deciding by target shape in one place removes that class.
+    //
+    // Local wins: a session on this box must always be reachable by its name even if a peer
+    // shares it, because local dispatch is the common case. Only when nothing local matches do
+    // we treat the name as a remote agent.
+    if (!thread && target && selfName && target === selfName) {
+      throw new Error(
+        `"${target}" is this machine's own agent id — every session here shares it, so it is not a ` +
+          'dispatch target. Name the session instead: target = a session id or a unique title substring ' +
+          '(list_local_sessions shows them).',
+      )
+    }
+
     let session = null
     let createdSession = false
     let createdWorkspacePath = null
@@ -5264,6 +7148,13 @@ export function apply(ctx, config) {
         throw new Error(`thread "${thread}" target is unavailable (${target}): ${error.message}; pass target to re-bind it`)
       }
       if (args.createIfMissing !== true) {
+        // T-487: nothing local matched. Before failing, check whether the caller named a
+        // *remote* agent — that is the case people were reaching for with mesh_send, and it
+        // must work through this same entry rather than a second tool they have to remember.
+        if (explicitTarget && !thread) {
+          const remote = await resolveRemoteAgentTarget(explicitTarget)
+          if (remote) return await dispatchOverHub(explicitTarget, args, text, requester, remote, callerSession)
+        }
         throw new Error(
           `找不到会话 "${target}"；可用 list_local_sessions 查看，或设 createIfMissing:true 新建（${error.message}）`,
         )
@@ -5298,6 +7189,10 @@ export function apply(ctx, config) {
     const targetCwd = sessionCwdOf(session.id) ?? createdWorkspacePath ?? null
     const dispatchGit = readGitContext(targetCwd)
     const dispatchWarnings = []
+    // T-mws1zens: never accept a task for a directory that is already gone. Checked before
+    // anything is registered, so a refused dispatch leaves no task row behind.
+    const cwdCheck = assertTargetCwdUsable({ id: session.id, title: session.title, cwd: targetCwd })
+    if (cwdCheck.warning) dispatchWarnings.push(cwdCheck.warning)
     if (expectBranch && dispatchGit?.branch !== expectBranch) {
       dispatchWarnings.push(
         `branch mismatch: target ${session.id} is on ${dispatchGit?.branch ?? '(no git)'}, expected ${expectBranch}`,
@@ -5319,28 +7214,67 @@ export function apply(ctx, config) {
       ? withTaskHeader(text, { taskId: meta.taskId, batchId: meta.batchId, requester, thread })
       : text
     const deliveryMode = args.mode === 'steer' ? 'steer' : 'queue'
+    // T-460: digest only changes *queue* delivery; steer keeps injecting immediately.
+    const digestQueue = c.digestDelivery === 'on' && deliveryMode === 'queue'
     // T-418: a workspace lock from someone else parks the task instead of racing the worktree.
     const sessionLock = lockForSession(session.id)
     const waitForLock = Boolean(sessionLock) && !lockExempt(sessionLock.lock, callerSession, requester)
+    // declaredOnly 只在**真的会走 digest 调度**时才成立：被锁挂起的任务不是 declared-only，
+    // 它会在释放锁后真正投递（原先在锁判定之前无条件置 true，锁等待的任务也被标成
+    // 「仅声明」，与它随后的实际投递矛盾）。
+    if (digestQueue && !waitForLock) meta.declaredOnly = true
     let taskId = null
     try {
-      taskId = lifecycle.registerPendingTask(session, meta, deliveryMode, text)
+      // T-mws1zens: pass the cwd we already resolved. A session created a moment ago is not in
+      // the host index yet, so letting the lifecycle ask `sessionCwdOf()` again made its first
+      // task land in local/ (scope=machine) while this response said nothing about it.
+      taskId = lifecycle.registerPendingTask(session, meta, deliveryMode, text, { targetCwd })
+      // T-mws...（dogfood 2026-11-23）：**锁优先于 digest**。原先 `digestQueue` 分支排在
+      // `waitForLock` 前面，于是 `digestDelivery:on` + `mode:queue` 的派单会直接进 digest
+      // 调度、**完全跳过锁等待**，而返回体照旧带 `waitingLock` 与「task queued as
+      // waiting-lock」的 warning —— 调用方据此以为 worktree 没被并发触碰，实际任务已经
+      // 投出去并且 7 秒就跑完了（锁 38 秒后才释放）。字段说排队、事实没排队。
+      // digest 只是「投递时机」的优化，不能凌驾于并发保护之上。
       if (waitForLock) {
         lifecycle.deferForLock(taskId, { text: deliveredText, mode: deliveryMode, workspace: sessionLock.workspace })
+      } else if (digestQueue) {
+        // T-459/T-460/T-462: board only; an idle session is notified after the debounce, a
+        // busy one after its next turn/end. Nothing is injected right now.
+        scheduleIdleDigest(session.id)
       } else {
-        await promptWithResume(session.id, deliveredText, deliveryMode)
+        await promptWithResume(session.id, deliveredText + roleCardText(session), deliveryMode)
       }
     } catch (error) {
       if (taskId) lifecycle.cancelPendingTask(taskId)
       throw error
     }
     if (thread) threadFlow.bindThread(thread, session, taskId)
+    if (waitForLock) {
+      // 被锁挂起：既不能说自己「delivered」，也不该记成 digest-queued。
+      fileLog(
+        `mesh_dispatch: ${text.length} chars waiting-lock session=${session.id} task=${taskId} workspace=${sessionLock.workspace} owner=${sessionLock.lock.ownerSessionId} requester=${requester || '-'}`,
+      )
+    } else if (digestQueue) {
+      // Board only: nothing was delivered, so the line must not claim it was.
+      fileLog(`mesh_dispatch: ${text.length} chars digest-queued session=${session.id} task=${taskId} requester=${requester || '-'}${meta.batchId ? ` batch=${meta.batchId}` : ''}`)
+    } else {
     fileLog(
-      `mesh_dispatch: ${text.length} chars (delivered ${deliveredText.length}) -> ${session.id} (${session.title ?? 'no title'}) task=${taskId}${meta.batchId ? ` batch=${meta.batchId}` : ''}${thread ? ` thread=${thread}` : ''} requester=${requester || '-'} caller=${callerSession || '-'} created=${createdSession} header=${c.injectHeader}${explicitTarget ? ' explicit-target' : thread ? ' via-thread' : ''}`,
+      `mesh_dispatch: ${text.length} chars (delivered ${deliveredText.length}) -> ${session.id} (${session.title ?? 'no title'}) task=${taskId} mode=${deliveryMode}${meta.batchId ? ` batch=${meta.batchId}` : ''}${thread ? ` thread=${thread}` : ''} requester=${requester || '-'} caller=${callerSession || '-'} created=${createdSession} header=${c.injectHeader}${explicitTarget ? ' explicit-target' : thread ? ' via-thread' : ''}`,
     )
+    }
     const effectiveWorkspacePath = createdWorkspacePath ?? sessionCwdOf(session.id) ?? null
+    // T-mws1zens: say where the task actually landed. The response used to name only the
+    // session's workspace, so a task filed in the machine-wide ledger looked like it was in
+    // the project's own ledger until someone opened the file.
+    const landedRow = taskId ? taskRows.get(taskId) ?? null : null
+    const ledgerScope = landedRow?.scope ?? null
     const warnings = [
       ...dispatchWarnings,
+      ...(landedRow?.scope === 'machine' && landedRow?.scopeUncertain === true
+        ? [
+            `task ${taskId} was filed in the machine-wide ledger (local/) because its workspace could not be resolved; set workspacePath explicitly or dispatch from a session in that workspace`,
+          ]
+        : []),
       ...(waitForLock
         ? [
             `workspace ${sessionLock.workspace} is locked by ${sessionLock.lock.ownerSessionId} until ${new Date(sessionLock.lock.expiresAt).toISOString()}; task queued as waiting-lock`,
@@ -5362,9 +7296,16 @@ export function apply(ctx, config) {
       // whether a new worker landed in the right workspace (T-402).
       workspacePath: effectiveWorkspacePath,
       workspace: workspaceSlugForPath(effectiveWorkspacePath),
+      // T-mws1zens: the ledger tier the row was really written to (workspace vs machine), so a
+      // caller never has to infer it from the session's workspace.
+      ledgerScope,
+      ledgerWorkspace: landedRow?.workspace ?? null,
       // Dispatch-time git snapshot (T-416): null when the cwd is not a git repo or git is
       // unavailable. The receipt carries the settled-time snapshot for comparison.
       git: dispatchGit,
+      // digestQueued 只在**真的走 digest 调度**时出现；被锁挂起时它是 false（任务没进
+      // digest，而是等在锁队列里），否则调用方会同时看到「排队等锁」与「已进 digest」两个矛盾的承诺。
+      ...(digestQueue && !waitForLock ? { digestQueued: true } : {}),
       ...(waitForLock
         ? {
             waitingLock: {
@@ -5376,6 +7317,121 @@ export function apply(ctx, config) {
         : {}),
       ...(warnings.length ? { warnings, warning: warnings[0] } : {}),
     }
+  }
+
+  /**
+   * Rebind an inbound conversation's delivery target, optionally replaying its parked backlog
+   * (T-mwzfxyb7).
+   *
+   * This is the agent-side escape hatch owner asked for: a session that was auto-created for a
+   * conversation it should not own can hand the conversation to the right session — or, if the
+   * conversation is genuinely its own, bind it to itself. Rebinding an already-bound conversation
+   * is allowed on purpose (the caller may know better than the automatic choice), but it is never
+   * silent: the old and new targets and the caller go to the log and to /mesh/status.
+   */
+  async function meshRebind(args = {}, extra = null) {
+    const conversation = String(args.conversation ?? '').trim()
+    if (!conversation) throw new Error('conversation is required')
+    const caller = callerSessionFrom(extra)
+    const wanted = String(args.to ?? '').trim()
+    // No `to`: bind to the calling session — the "this mail is mine, bind it" path.
+    if (!wanted && !caller) {
+      throw new Error('mesh_rebind needs `to`, or a calling session to bind to (the host did not pass one)')
+    }
+    let targetId = wanted || caller
+    if (wanted) {
+      // Resolve `to` strictly: a typo must be an error, not a silent no-op that leaves the
+      // conversation pointing at the old session.
+      try {
+        targetId = resolveLocalSession({ session: wanted, title: wanted }).id
+      } catch (error) {
+        throw new Error(`mesh_rebind target "${wanted}" not found: ${error.message}`)
+      }
+    }
+    if (!targetId) throw new Error('mesh_rebind could not resolve a target session')
+
+    let entry = conversations[conversation]
+    if (!entry) {
+      entry = { sessionId: null, createdAt: 0, wakes: 0, title: null }
+      conversations[conversation] = entry
+    }
+    const previous = entry.deliverTo || entry.panelSessionId || null
+    const roleWanted = String(args.deliverRole ?? '').trim()
+    if (roleWanted) entry.deliverRole = sanitizeSlug(roleWanted)
+    else if (args.deliverRole === null || args.deliverRole === '') delete entry.deliverRole
+    entry.deliverTo = targetId
+    entry.panelSessionId = null
+    // A manual rebind must not inherit the previous auto-create metadata (its workspace/title
+    // belong to the other session), or a later recovery would recreate the wrong thing.
+    entry.deliverToAuto = { workspacePath: entry.deliverToAuto?.workspacePath ?? null, title: entry.title ?? null, boundBy: caller ?? 'manual' }
+    entry.createdAt = entry.createdAt || Date.now()
+    saveConversations()
+    fileLog(
+      `conversation=${conversation} target=rebound session=${targetId} reason=rebind previous=${previous ?? '-'} by=${caller ?? '-'}`,
+    )
+
+    let replayed = 0
+    let cleared = 0
+    if (args.replay === true) {
+      const result = await replayUnboundConversation(conversation, targetId)
+      replayed = result.replayed
+      cleared = result.cleared
+      if (result.error) {
+        fileLog(`WARN replay of ${conversation} into ${targetId} failed: ${result.error}; backlog kept`)
+      }
+    }
+    return {
+      ok: true,
+      conversation,
+      sessionId: targetId,
+      previousSessionId: previous,
+      rebound: true,
+      replayed,
+      cleared,
+      pendingUnbound: state.unboundPending,
+      // Echo the role so a caller can confirm it stuck (T-mwzvjvwz); null means "no role".
+      deliverRole: entry.deliverRole ?? null,
+    }
+  }
+
+  /**
+   * Deliver a conversation's parked backlog into `sessionId`, then drop those rows from
+   * unbound.jsonl and mark the messages read (T-mwzfxyb7).
+   *
+   * The queue stores references, not bodies — the hub still holds the mail — so the actual text
+   * comes from backfillConversation(). If that fetch fails the rows are KEPT: clearing the only
+   * pointer to mail that was never delivered would lose it, which is the exact failure T-426 was
+   * trying to prevent.
+   */
+  async function replayUnboundConversation(conversation, sessionId) {
+    const rows = readUnboundQueue().filter((row) => row?.conversation === conversation)
+    if (!rows.length) return { replayed: 0, cleared: 0 }
+    let injected = 0
+    try {
+      injected = await backfillConversation(conversation, sessionId)
+    } catch (error) {
+      return { replayed: 0, cleared: 0, error: error.message }
+    }
+    const ids = rows.flatMap((row) => (Array.isArray(row.messages) ? row.messages.map((m) => m?.id) : [])).filter(Boolean)
+    if (ids.length) {
+      try {
+        await markRead(ids.map((id) => ({ id })))
+      } catch (error) {
+        fileLog(`replay of ${conversation}: markRead failed (${error.message}); the queue rows still go`)
+      }
+    }
+    const kept = readUnboundQueue().filter((row) => row?.conversation !== conversation)
+    try {
+      writeFileSync(UNBOUND_PATH, kept.length ? `${kept.map((row) => JSON.stringify(row)).join('\n')}\n` : '')
+    } catch (error) {
+      fileLog(`replay of ${conversation}: rewriting the unbound queue failed (${error.message})`)
+      return { replayed: injected, cleared: 0, error: error.message }
+    }
+    state.unboundPending = countUnboundConversations()
+    fileLog(
+      `conversation=${conversation} target=replayed session=${sessionId} messages=${injected} rows=${rows.length} pending=${state.unboundPending}`,
+    )
+    return { replayed: injected, cleared: rows.length }
   }
 
   /** Worker-side thread actions: list / subscribe / release (T-254). */
@@ -5414,6 +7470,142 @@ export function apply(ctx, config) {
 
   const COMPLETE_STATUS = { done: 'completed', partial: 'partial', blocked: 'failed' }
 
+  // A declared answer is prose a human must read, so it may be long — but one receipt line
+  // still has to stay bounded. 20k code points is ~60 KB of CJK and far past any answer
+  // anyone types into a turn; beyond it the text is cut and the receipt says so.
+  const ANSWER_MAX_CHARS = 20_000
+
+  function normalizeAnswer(raw) {
+    if (raw === undefined || raw === null) return { answer: null, answerChars: 0, answerTruncated: false }
+    const text = String(raw)
+    if (!text.trim()) return { answer: null, answerChars: 0, answerTruncated: false }
+    const chars = Array.from(text)
+    if (chars.length <= ANSWER_MAX_CHARS) return { answer: text, answerChars: chars.length, answerTruncated: false }
+    return { answer: chars.slice(0, ANSWER_MAX_CHARS).join(''), answerChars: chars.length, answerTruncated: true }
+  }
+
+  /**
+   * A `lost` row is not a verdict, it is a missing declaration (T-484). A host restart
+   * marks every in-flight task lost and tells its dispatcher to resend; when the worker then
+   * actually finishes the work, refusing the declaration leaves the board permanently wrong
+   * (product in git, row lost). So a declared completion flips the row to settled, keeps the
+   * original lost timestamp and notifies the dispatcher that nothing needs resending.
+   *
+   * T-mwtaoe4s generalizes it: `pending`/`started`/`waiting-lock` rows are the same shape
+   * (the row exists, the in-memory task does not). For those the note is "the runtime lost
+   * track of it" rather than "it was marked lost", and no lost/recovered timestamps are touched.
+   */
+  function settleRowByDeclaration(row, { requested, summary, detail, caller, answer = null, answerChars = 0, answerTruncated = false }) {
+    const now = Date.now()
+    const receiptStatus = COMPLETE_STATUS[requested]
+    const wasLost = row.status === 'lost'
+    const lostAt = wasLost ? Number(row.lostAt) || Number(row.settledAt) || null : null
+    const startedAt = Number(row.startedAt)
+    const createdAt = Number(row.createdAt)
+    const durationMs = Number.isFinite(startedAt) && startedAt > 0 ? Math.max(0, now - startedAt) : Number.isFinite(createdAt) ? Math.max(0, now - createdAt) : null
+    taskRegistry.updateTaskRow(row.taskId, {
+      status: 'settled',
+      receiptStatus,
+      reasonKind: requested,
+      reasonDetail:
+        detail ||
+        (wasLost ? 'declared after the task had been marked lost by a host restart' : `declared while the row was still ${row.status}`),
+      ...(wasLost ? { recoveredAt: now, lostAt } : { startedAt: Number.isFinite(startedAt) ? startedAt : createdAt ?? null }),
+      settledAt: now,
+      durationMs,
+      receiptSummary: summary,
+      receiptRef: c.receiptFile,
+      receiptAnswer: answer,
+      receiptAnswerChars: answer ? answerChars : 0,
+    })
+    const updated = taskRows.get(row.taskId) ?? row
+    // The note must name what actually happened, or the dispatcher reads a false story
+    // (T-mwxn99u7): a `not-started` row is an advisory that fired too early — the runtime did
+    // NOT lose the task, so saying "运行时状态已丢失" would be fiction.
+    const note = wasLost
+      ? '此前因宿主重启被标 lost，worker 已补交，无需重派'
+      : row.receiptStatus === 'not-started'
+        ? `任务行曾被判 not-started（等待 turn/start 超时，属咨询性告警，非终态），worker 后续仍在推进并声明完成；按声明结算`
+        : `任务行仍是 ${row.status}（运行时状态已丢失，宿主重启或插件重载），worker 声明完成，按声明结算`
+    const receipt = buildReceipt({
+      taskId: row.taskId,
+      sessionId: row.targetSessionId ?? null,
+      turn: null,
+      status: receiptStatus,
+      reasonKind: requested,
+      reasonDetail: note,
+      injectedAt: Number(row.notifiedAt) || Number(row.createdAt) || null,
+      endedAt: now,
+      summary: summary ? `${note}：${summary}` : note,
+      answer,
+      answerChars,
+      answerTruncated,
+      receiptMode: ['file', 'queue', 'wake'].includes(updated.receiptMode) ? updated.receiptMode : c.receiptMode,
+      summaryChars: c.receiptSummaryChars,
+      source: 'declared',
+      noticeSummary: true,
+    })
+    try {
+      writeReceiptFile(receipt, dirForRow(updated))
+    } catch (error) {
+      fileLog(`recovered receipt write failed task=${row.taskId}: ${error?.message ?? error}`)
+    }
+    void receiptFlow
+      .deliverReceipt(receipt, {
+        requester: updated.requester ?? null,
+        // T-mwxx12b8: task rows carry `requester`, never `requesterSessionId` — that field
+        // only exists on in-memory task objects. Reading it here always produced null, so
+        // deliverReceipt() skipped the digest branch and deliverNotice() fell back to
+        // config.receiptTo. Three xiajiang receipts went to a stale `mesh · 协调` session
+        // (session-7fa21aa4) instead of their dispatcher (session-9127441f…) that way.
+        // resolveRequesterSessionId() already handles "id or title" and returns null on failure,
+        // exactly as routeForSessions() uses it (index.js:4798).
+        requesterSessionId: resolveRequesterSessionId(updated.requester),
+        requesterInferred: false,
+      })
+      .catch((error) => {
+        fileLog(`recovered receipt delivery failed task=${row.taskId}: ${error?.message ?? error}`)
+      })
+    fileLog(
+      `mesh_complete ${row.taskId} settled ${row.status} -> ${receiptStatus} by ${caller}` +
+        (wasLost ? ` (lostAt=${lostAt ?? '-'})` : ''),
+    )
+    return receipt
+  }
+
+  /**
+   * A refused declaration used to be a log line nobody reads. The dispatcher gets an
+   * advisory instead — clearly marked so it is not mistaken for a second receipt.
+   */
+  function notifyRefusedDeclaration(row, { requested, caller }) {
+    // T-mwxx12b8: `row` is a disk row, so `row.requesterSessionId` was always undefined and this
+    // advisory was forced to file mode even when the dispatcher was perfectly resolvable.
+    const requesterSessionId = resolveRequesterSessionId(row.requester)
+    const mode = requesterSessionId ? 'queue' : 'file'
+    const text =
+      `[RECEIPT-ADVISORY] ${row.taskId} already ${row.receiptStatus ?? row.status}` +
+      ` — duplicate ${requested} declaration from ${caller} ignored; nothing changed`
+    try {
+      void receiptFlow
+        .deliverNotice(mode, text, `receipt ${row.taskId} duplicate-declaration`, requesterSessionId ?? '')
+        .catch((error) => {
+          fileLog(`refused-declaration advisory failed task=${row.taskId}: ${error?.message ?? error}`)
+        })
+    } catch (error) {
+      fileLog(`refused-declaration advisory failed task=${row.taskId}: ${error?.message ?? error}`)
+    }
+    fileLog(`mesh_complete ${row.taskId} advisory sent: already ${row.status} by ${caller}`)
+  }
+
+  /**
+   * Row statuses a declaration may still settle. `lost` was the first one (T-484); `pending`,
+   * `started` and `waiting-lock` are the same shape — the row exists but no in-memory task does,
+   * which happens whenever the host restarts or the plugin reloads mid-task. Refusing those with
+   * `alreadySettled:true` told the worker its work was already done, so it stopped (T-mwtaoe4s).
+   * Only genuinely terminal rows stay refused.
+   */
+  const DECLARABLE_ROW_STATUSES = new Set(['lost', 'pending', 'started', 'waiting-lock'])
+
   /** Settle a task because its target session declared the outcome (0.7.31). */
   function completeTaskDeclared(args = {}, extra = null) {
     const caller = callerSessionFrom(extra)
@@ -5428,7 +7620,37 @@ export function apply(ctx, config) {
     if (!task) {
       const row = taskRows.get(taskId)
       if (!row) throw new Error(`unknown task "${taskId}"`)
+      const summary = String(args.summary ?? '').slice(0, 300)
+      const detail = String(args.detail ?? '').replace(/\s+/g, ' ').trim().slice(0, 300)
+      const declaredAnswer = normalizeAnswer(args.answer)
+      // T-484/T-mwtaoe4s: a row that exists but has no in-memory task may still be settled by a
+      // declaration — `lost` is what a restart did to it, `pending`/`started`/`waiting-lock`
+      // mean the runtime lost track. Answering `alreadySettled` to any of them told the worker
+      // its work was already done, so it stopped and nobody ever recorded the outcome.
+      //
+      // T-mwxn99u7: a row whose receiptStatus is `not-started` is ALSO declarable, whatever its
+      // status says. `not-started` is an advisory ("no turn/start seen yet"), not a verdict on
+      // the work — settleTask() records it as `status: 'stalled'` WITH a settledAt, which then
+      // looked terminal and refused the declaration. Live case: this very task was marked
+      // not-started while running, and mesh_complete answered alreadySettled:true, so the
+      // outcome could not be recorded at all.
+      if (DECLARABLE_ROW_STATUSES.has(row.status) || row.receiptStatus === 'not-started') {
+        const receipt = settleRowByDeclaration(row, { requested, summary, detail, caller, ...declaredAnswer })
+        return {
+          ok: true,
+          taskId,
+          status: requested,
+          receiptStatus: receipt?.status ?? COMPLETE_STATUS[requested],
+          source: 'declared',
+          // Kept for the lost path (T-484) so its wording stays intact; a pending row now also
+          // reports recovered:true because it too was recovered by declaration.
+          recovered: true,
+          declaredRowStatus: row.status,
+          summary: receipt?.summary ?? '',
+        }
+      }
       fileLog(`mesh_complete ${taskId} ignored: already settled (${row.status}) by ${caller}`)
+      notifyRefusedDeclaration(row, { requested, caller })
       return { ok: true, alreadySettled: true, taskId, status: row.status, source: 'declared' }
     }
     if (task.sessionId !== caller) {
@@ -5439,7 +7661,14 @@ export function apply(ctx, config) {
       .replace(/\s+/g, ' ')
       .trim()
       .slice(0, 300)
+    // T-487: a consultation has an answer, not a summary. The full text goes into the
+    // receipt (bounded, and flagged when truncated) while `summary` stays the short signal
+    // the notice carries. Omitting it keeps the old behaviour byte for byte.
+    const { answer, answerChars, answerTruncated } = normalizeAnswer(args.answer)
     const receipt = lifecycle.settleTask(taskId, task, {
+      answer,
+      answerChars,
+      answerTruncated,
       turn: liveness.get(task.sessionId)?.openTurn ?? null,
       status: COMPLETE_STATUS[requested],
       reasonKind: requested,
@@ -5455,6 +7684,7 @@ export function apply(ctx, config) {
       receiptStatus: receipt?.status ?? COMPLETE_STATUS[requested],
       source: 'declared',
       summary: receipt?.summary ?? '',
+      ...(answer ? { answerChars, answerTruncated } : {}),
     }
   }
 
@@ -5520,9 +7750,12 @@ export function apply(ctx, config) {
     dispatch: { ok: false, error: null },
     ask: { ok: false, error: null },
     thread: { ok: false, error: null },
+    rebind: { ok: false, error: null },
     complete: { ok: false, error: null },
     cancel: { ok: false, error: null },
     lock: { ok: false, error: null },
+    tasks: { ok: false, error: null },
+    ack: { ok: false, error: null },
   }
 
   // ══ 子系统：工具注册与代码自检 ══════════════════════════════════════════════════
@@ -5631,6 +7864,16 @@ export function apply(ctx, config) {
     })
     installModelTool(threadDefinition, 'thread')
 
+    const rebindDefinition = await buildToolDefinition({
+      name: MESH_REBIND_TOOL.name,
+      description: MESH_REBIND_TOOL.description,
+      parameters: MESH_REBIND_TOOL.parameters,
+      required: MESH_REBIND_TOOL.required,
+      output: REBIND_OUTPUT,
+      execute: (args, extra) => meshRebind(args, extra),
+    })
+    installModelTool(rebindDefinition, 'rebind')
+
     const cancelDefinition = await buildToolDefinition({
       name: MESH_CANCEL_TOOL.name,
       description: MESH_CANCEL_TOOL.description,
@@ -5650,6 +7893,26 @@ export function apply(ctx, config) {
       execute: (args, extra) => meshLock(args, extra),
     })
     installModelTool(lockDefinition, 'lock')
+
+    const tasksDefinition = await buildToolDefinition({
+      name: MESH_TASKS_TOOL.name,
+      description: MESH_TASKS_TOOL.description,
+      parameters: MESH_TASKS_TOOL.parameters,
+      required: MESH_TASKS_TOOL.required,
+      output: TASKS_OUTPUT,
+      execute: (args, extra) => meshTasks(args, extra),
+    })
+    installModelTool(tasksDefinition, 'tasks')
+
+    const ackDefinition = await buildToolDefinition({
+      name: MESH_ACK_TOOL.name,
+      description: MESH_ACK_TOOL.description,
+      parameters: MESH_ACK_TOOL.parameters,
+      required: MESH_ACK_TOOL.required,
+      output: ACK_OUTPUT,
+      execute: (args, extra) => meshAck(args, extra),
+    })
+    installModelTool(ackDefinition, 'ack')
 
     const completeDefinition = await buildToolDefinition({
       name: MESH_COMPLETE_TOOL.name,
@@ -5733,15 +7996,54 @@ export function apply(ctx, config) {
   // Split legacy single files into tier files before anything loads or rewrites rows.
   migrateLegacyStorage()
   taskRegistry.loadTaskRegistry()
+  // T-483: receipts only reach their dispatcher when the row carries receiptDigestSessionId.
+  // Rows that settled while the old file-only default was active never got one; the number
+  // makes the migration visible instead of silently swallowed.
+  {
+    const silent = [...taskRows.values()].filter(
+      // T-mwxx12b8: disk rows have `requester`, not `requesterSessionId`; the old predicate was
+      // falsy for every row, so this counter reported 0 forever and hid the migration backlog.
+      (row) => row.settledAt && !row.receiptDigestSessionId && !row.receiptAckedAt && resolveRequesterSessionId(row.requester),
+    ).length
+    fileLog(`receipt-digest migration: ${silent} settled row(s) without a receipt-digest target`)
+  }
   // A receipt must live with its task row (T-300): fix historical mismatches once, idempotently.
   realignReceiptTiersAtBoot()
   threadFlow.loadThreads()
+  // T-490: the unbound queue must survive a restart, or parked mail looks like it vanished.
+  // Counting conversations (not rows) is what a human acts on: one bind clears one entry's worth.
+  state.unboundPending = new Set(readUnboundQueue().map((row) => row?.conversation).filter(Boolean)).size
+  if (state.unboundPending > 0) {
+    fileLog(`${state.unboundPending} conversation(s) parked with no delivery target — bind with POST /mesh/bind`)
+  }
+  // T-mwzfxyb7: load the auto-create ledger so /mesh/status and the hourly ceiling survive a
+  // restart. This deliberately does NOT replay the parked backlog: an upgrade must not spawn one
+  // session per historical conversation at once. Replay is explicit (mesh_rebind({replay:true})).
+  {
+    const { recent } = refreshAutoCreateState()
+    fileLog(
+      `unbound auto-create: cumulative=${state.unboundAutoCreated ?? 0} last_hour=${recent.length} limit=${c.unboundAutoCreateMaxPerHour} mode=${c.unboundDeliveryMode}`,
+    )
+  }
   // Migrate inline bodies before anything reads or rewrites rows (idempotent, T-277).
   compactTaskTexts()
-  // Once per process: pending/started rows from a previous host process can never settle.
+  // Once per process: pending/started rows from a previous host process have no in-memory
+  // handle, but that alone does not prove the task is dead — the DSH session is persisted and
+  // may still be working (T-mwxjfvwn). reconcileOrphanTasks() only writes `lost` when the
+  // session is gone or archived; everything else is held for the grace window below, because at
+  // boot a persisted session reports live=false / lastActivityAt=null until it emits again.
   void receiptFlow.reconcileOrphanTasks().catch((error) => {
     fileLog(`restart reconciliation failed: ${error && error.message ? error.message : error}`)
   })
+  // Second phase: judge the held rows once the grace window has passed. By then "still no sign
+  // of life" is evidence instead of the absence of it. One-shot, never a recurring sweep.
+  const restartRecheckTimer = setTimeout(() => {
+    void receiptFlow.recheckDeferredTasks().catch((error) => {
+      fileLog(`restart recheck failed: ${error && error.message ? error.message : error}`)
+    })
+  }, c.restartGraceMs)
+  restartRecheckTimer.unref?.()
+  receiptTimers.add(restartRecheckTimer)
   restoreBatches()
   autoBindTopics()
   batchSweepTimer = setInterval(sweepBatches, Math.max(1000, Math.min(30000, Math.floor(c.waitLongMs / 2))))
@@ -5768,7 +8070,51 @@ export function apply(ctx, config) {
           res.end()
           return
         }
-        if (path === '/mesh/sessions' && req.method === 'GET') {
+        if (path.startsWith('/mesh/sessions/') && req.method === 'GET') {
+      // T-488: the read-only counterpart of mesh_cancel. Asking whether a session is
+      // running must never be the thing that stops it.
+      if (!fromLoopback(req)) {
+        res.writeHead(403, { 'content-type': 'application/json' })
+        res.end('{"error":"loopback only"}')
+        return
+      }
+      let sessionId = ''
+      try {
+        sessionId = decodeURIComponent(path.slice('/mesh/sessions/'.length))
+      } catch {
+        sessionId = ''
+      }
+      const known = sessionId ? listLocalSessions().find((session) => session.id === sessionId) : null
+      if (!known) {
+        res.writeHead(404, { 'content-type': 'application/json', 'access-control-allow-origin': '*' })
+        res.end(JSON.stringify({ ok: false, error: `session not found: ${sessionId || '(empty id)'}` }))
+        return
+      }
+      const turnState = sessionTurnState(known.id)
+      res.writeHead(200, { 'content-type': 'application/json', 'access-control-allow-origin': '*' })
+      res.end(
+        JSON.stringify({
+          ok: true,
+          session: {
+            id: known.id,
+            title: known.title,
+            cwd: known.cwd,
+            workspace: known.workspace,
+            archived: known.archived === true,
+            live: known.live === true,
+            turnOpen: turnState.turnOpen,
+            turn: turnState.turn,
+            lastActivityAt: turnState.lastActivityAt,
+            lastTurnStartedAt: turnState.lastTurnStartedAt,
+            // A count, named as one: how many unsettled tasks this session owns.
+            pendingTaskCount: turnState.pendingTaskCount,
+          },
+        }),
+      )
+      return
+    }
+
+    if (path === '/mesh/sessions' && req.method === 'GET') {
       if (!fromLoopback(req)) {
         res.writeHead(403, { 'content-type': 'application/json' })
         res.end('{"error":"loopback only"}')
@@ -5923,7 +8269,17 @@ export function apply(ctx, config) {
         view[slug] = { ...entry, workers }
       }
       // T-418: every workspace reports its advisory lock (null when free); reads stay unblocked.
-      for (const slug of Object.keys(view)) view[slug] = { ...view[slug], lock: workspaceLocks.lockFor(slug) }
+      // T-mws1zens: cwdExists lets ops-side checks report zombie workspaces without walking the
+      // disk themselves. `null` means "not checkable" (UNC share or no cwd) — never a fake false.
+      for (const slug of Object.keys(view)) {
+        const state = cwdStateOf(view[slug]?.cwd)
+        view[slug] = {
+          ...view[slug],
+          lock: workspaceLocks.lockFor(slug),
+          cwdExists: state.state === 'exists' ? true : state.state === 'missing' ? false : null,
+          cwdExistsReason: state.reason,
+        }
+      }
       res.writeHead(200, { 'content-type': 'application/json', 'access-control-allow-origin': '*' })
       res.end(
         JSON.stringify({
@@ -5938,6 +8294,85 @@ export function apply(ctx, config) {
           source: 'file',
         }),
       )
+      return
+    }
+
+    if (path === '/mesh/roles' && req.method === 'GET') {
+      // Read the role projection for one workspace (T-mwzvjvwz). Loopback because it names
+      // sessions, and sessions are local: another machine has no business enumerating them.
+      if (!fromLoopback(req)) {
+        res.writeHead(403, { 'content-type': 'application/json' })
+        res.end('{"error":"loopback only"}')
+        return
+      }
+      const roleQuery = new URL(req.url ?? '/', 'http://localhost').searchParams
+      const slug = sanitizeSlug(String(roleQuery.get('workspace') ?? '').trim())
+      if (!slug) {
+        res.writeHead(400, { 'content-type': 'application/json' })
+        res.end(JSON.stringify({ error: 'workspace is required' }))
+        return
+      }
+      refreshWorkspacesFromDisk()
+      const entry = workspaces.workspaces[slug]
+      if (!entry) {
+        res.writeHead(404, { 'content-type': 'application/json' })
+        res.end(JSON.stringify({ error: `unknown workspace ${JSON.stringify(slug)}` }))
+        return
+      }
+      res.writeHead(200, { 'content-type': 'application/json', 'access-control-allow-origin': '*' })
+      res.end(
+        JSON.stringify({
+          ok: true,
+          workspace: slug,
+          // Always objects, never null: a consumer comparing projections should not have to
+          // branch on "no projection yet" before reading a field.
+          roleSessions: entry.roleSessions ?? {},
+          roleProjection: entry.roleProjection ?? { source: 'team.json', sourceUpdatedAt: null, pushedAt: 0, pushedBy: null, unresolved: [], idle: [] },
+        }),
+      )
+      return
+    }
+
+    if (path === '/mesh/roles' && req.method === 'POST') {
+      // Accept the role → session projection from rotate-session (T-mwzvjvwz). waker is the only
+      // writer of workspaces.json, so the repo-side script announces instead of editing ~/.dsh.
+      if (!fromLoopback(req)) {
+        res.writeHead(403, { 'content-type': 'application/json' })
+        res.end('{"error":"loopback only"}')
+        return
+      }
+      const chunks = []
+      let size = 0
+      for await (const chunk of req) {
+        size += chunk.length
+        if (size > MAX_BODY) {
+          res.writeHead(413).end()
+          return
+        }
+        chunks.push(chunk)
+      }
+      let draft = null
+      try {
+        draft = JSON.parse(Buffer.concat(chunks).toString('utf8') || '{}')
+      } catch (error) {
+        res.writeHead(400, { 'content-type': 'application/json' })
+        res.end(JSON.stringify({ error: `invalid JSON: ${error.message}` }))
+        return
+      }
+      if (!draft || typeof draft !== 'object' || Array.isArray(draft)) {
+        res.writeHead(400, { 'content-type': 'application/json' })
+        res.end(JSON.stringify({ error: 'body must be a JSON object' }))
+        return
+      }
+      const result = pushRoleProjection({
+        workspace: draft.workspace,
+        roleSessions: draft.roleSessions,
+        sourceUpdatedAt: draft.sourceUpdatedAt,
+        pushedBy: draft.pushedBy,
+        reason: draft.reason,
+      })
+      res.writeHead(result.status, { 'content-type': 'application/json', 'access-control-allow-origin': '*' })
+      res.end(JSON.stringify(result.body))
       return
     }
 
@@ -6130,6 +8565,108 @@ export function apply(ctx, config) {
       return
     }
 
+    if (path === '/mesh/workspaces/prune' && req.method === 'POST') {
+      // T-mws1zens: remove registry entries whose cwd is gone (a removed git worktree leaves a
+      // session record and, before the guard, a workspace of its own). Registry-only: no files
+      // under ws/<slug>/ are deleted, and the write goes through removedWorkspaces so the next
+      // save cannot resurrect the entry.
+      if (!fromLoopback(req)) {
+        res.writeHead(403, { 'content-type': 'application/json' })
+        res.end('{"error":"loopback only"}')
+        return
+      }
+      try {
+        const draft = await readJsonRequest(req)
+        const apply = draft.apply === true
+        const force = draft.force === true
+        refreshWorkspacesFromDisk()
+        const stale = []
+        const skipped = []
+        for (const [slug, entry] of Object.entries(workspaces.workspaces)) {
+          const cwd = String(entry.cwd ?? '')
+          const state = cwdStateOf(cwd)
+          const workers = Object.keys(entry.workers ?? {})
+          const coordinators = (entry.coordinators ?? []).map((member) => member.sessionId).filter(Boolean)
+          const base = {
+            slug,
+            cwd,
+            cwdState: state.state,
+            workerCount: workers.length,
+            workers,
+            coordinatorCount: coordinators.length,
+            coordinators,
+          }
+          if (entry.ephemeral === true) {
+            skipped.push({ ...base, reason: 'ephemeral: the registry marks it as a throwaway workspace' })
+            continue
+          }
+          if (state.state === 'unc') {
+            // An offline laptop makes existsSync false for a real share; never prune on that.
+            skipped.push({ ...base, reason: 'unc: network path, existence is not checked' })
+            continue
+          }
+          if (state.state === 'unknown') {
+            skipped.push({ ...base, reason: `unknown: ${state.reason}` })
+            continue
+          }
+          if (state.state === 'exists') continue
+          if ((workers.length || coordinators.length) && !force) {
+            skipped.push({
+              ...base,
+              reason: 'has-members: workers/coordinators are still registered; pass force:true to remove it anyway',
+            })
+            continue
+          }
+          stale.push({ ...base, reason: 'cwd-missing: the directory does not exist' })
+        }
+        let backup = null
+        const removed = []
+        if (apply && stale.length) {
+          const stamp = new Date()
+            .toLocaleString('sv-SE', { hour12: false })
+            .replace(/[-: ]/g, (ch) => (ch === ' ' ? '-' : ''))
+          backup = `${workspacesFile}.bak-prune-${stamp}`
+          try {
+            writeFileSync(backup, readFileSync(workspacesFile), { mode: 0o600 })
+          } catch (error) {
+            backup = null
+            throw new Error(`prune needs a backup before writing and could not create one: ${error.message}`)
+          }
+          for (const item of stale) {
+            delete workspaces.workspaces[item.slug]
+            removedWorkspaces.add(item.slug)
+            removed.push(item.slug)
+          }
+          if (!saveWorkspaces()) throw new Error('workspaces.json write failed; nothing was removed')
+          fileLog(`workspaces pruned: ${removed.join(',')}${backup ? ` (backup ${backup})` : ''}`)
+        }
+        res.writeHead(200, { 'content-type': 'application/json', 'access-control-allow-origin': '*' })
+        res.end(
+          JSON.stringify({
+            ok: true,
+            // dryRun is the default: nothing is written unless the caller explicitly says apply.
+            dryRun: !apply,
+            applied: apply,
+            force,
+            // Would be removed (dry-run) / were removed (apply).
+            stale,
+            staleCount: stale.length,
+            // Inspected but deliberately kept, each with a reason.
+            skipped,
+            skippedCount: skipped.length,
+            removed,
+            removedCount: removed.length,
+            backup,
+            file: workspacesFile,
+          }),
+        )
+      } catch (error) {
+        res.writeHead(400, { 'content-type': 'application/json', 'access-control-allow-origin': '*' })
+        res.end(JSON.stringify({ ok: false, error: error.message }))
+      }
+      return
+    }
+
     if (path === '/mesh/workspaces/reload' && req.method === 'POST') {
       // Explicit reload for scripts: same read, with the metadata that says what happened.
       if (!fromLoopback(req)) {
@@ -6267,6 +8804,42 @@ export function apply(ctx, config) {
             .map((row) => taskRegistry.taskRowForApi(row, { withText: params.get('include') === 'text' })),
         }),
       )
+      return
+    }
+
+    if (path === '/mesh/tasks/ack' && req.method === 'POST') {
+      // T-459: loopback ack (no receipt, no injection) — same shape as the mesh_ack tool.
+      if (!fromLoopback(req)) {
+        res.writeHead(403, { 'content-type': 'application/json' })
+        res.end('{"error":"loopback only"}')
+        return
+      }
+      const raw = await readRequestBuffer()
+      if (!raw) {
+        res.writeHead(413).end()
+        return
+      }
+      let draft = {}
+      try {
+        draft = JSON.parse(raw.toString('utf8') || '{}')
+      } catch {
+        res.writeHead(400, { 'content-type': 'application/json' })
+        res.end('{"ok":false,"error":"invalid JSON body"}')
+        return
+      }
+      try {
+        const result = ackTasks({
+          ids: draft.ids,
+          by: String(draft.by ?? 'loopback'),
+          force: draft.force === true,
+          dismissClaim: draft.dismissClaim === true,
+        })
+        res.writeHead(200, { 'content-type': 'application/json', 'access-control-allow-origin': '*' })
+        res.end(JSON.stringify(result))
+      } catch (error) {
+        res.writeHead(400, { 'content-type': 'application/json', 'access-control-allow-origin': '*' })
+        res.end(JSON.stringify({ ok: false, error: error.message }))
+      }
       return
     }
 
@@ -6445,6 +9018,32 @@ export function apply(ctx, config) {
       return
     }
 
+    if (path === '/mesh/sessions/rename' && req.method === 'POST') {
+      // 原地改名：只换标题，session id 不变，不打断在飞回合、不丢上下文。
+      // create+archive 是「换人」，不是改名——对正在干活的会话用它会直接把活截断。
+      if (!fromLoopback(req)) {
+        res.writeHead(403, { 'content-type': 'application/json' })
+        res.end('{"error":"loopback only"}')
+        return
+      }
+      const chunks = []
+      for await (const chunk of req) chunks.push(chunk)
+      try {
+        const draft = JSON.parse(Buffer.concat(chunks).toString('utf8') || '{}')
+        const target = resolveLocalSession(draft)
+        const title = String(draft.title ?? '').trim().slice(0, 60)
+        if (!title) throw new Error('title is required')
+        await ctx.sessionController.rename({ sessionId: target.id, title })
+        fileLog(`renamed local session ${target.id}: "${target.title ?? ''}" -> "${title}"`)
+        res.writeHead(200, { 'content-type': 'application/json', 'access-control-allow-origin': '*' })
+        res.end(JSON.stringify({ ok: true, sessionId: target.id, oldTitle: target.title ?? null, title }))
+      } catch (error) {
+        res.writeHead(400, { 'content-type': 'application/json', 'access-control-allow-origin': '*' })
+        res.end(JSON.stringify({ ok: false, error: error.message }))
+      }
+      return
+    }
+
     if (path === '/mesh/sessions/archive' && req.method === 'POST') {
       if (!fromLoopback(req)) {
         res.writeHead(403, { 'content-type': 'application/json' })
@@ -6591,13 +9190,17 @@ export function apply(ctx, config) {
         const autoApprove = bootstrap && !c.coordinatorOwnerTokenFile
         const approved = autoApprove || ownerOk
         const now = Date.now()
+        const permanent = draft.permanent === true
         const member = {
           sessionId,
           ...(draft.channel ? { channel: String(draft.channel).slice(0, 40) } : {}),
           isPrimary: false,
           status: approved ? 'approved' : 'pending',
           claimedAt: approved ? now : null,
-          leaseUntil: approved ? now + c.coordinatorLeaseMs : null,
+          // T-mwmcgl07: keep the intent on the member, not just in this expression — the
+          // approve step runs later (and always runs later during a rotation).
+          permanent,
+          leaseUntil: approved && !permanent ? now + c.coordinatorLeaseMs : null,
           ...(autoApprove ? { approvedBy: 'bootstrap' } : approved ? { approvedBy: 'owner' } : {}),
           requestedAt: now,
         }
@@ -6674,7 +9277,10 @@ export function apply(ctx, config) {
           const now = Date.now()
           target.status = 'approved'
           target.claimedAt = now
-          target.leaseUntil = now + c.coordinatorLeaseMs
+          // T-mwmcgl07: a permanent claim stays permanent. Rotation is exactly the case where
+          // the new session claims before the old one approves, so an unconditional lease
+          // here silently downgraded every rotation to a 10-minute membership.
+          target.leaseUntil = target.permanent === true ? null : now + c.coordinatorLeaseMs
           target.approvedBy = byApproved ? by : 'owner'
           recordAudit(fileLog, 'coordinator.approve', { slug, session: sessionId, by: target.approvedBy })
           return { ok: true }
@@ -6765,14 +9371,15 @@ export function apply(ctx, config) {
         if (!target || target.status !== 'approved') {
           return { ok: false, status: 404, body: { ok: false, error: 'not an approved coordinator of that workspace' } }
         }
-        target.leaseUntil = Date.now() + c.coordinatorLeaseMs
+        target.leaseUntil = target.leaseUntil === null ? null : Date.now() + c.coordinatorLeaseMs
         return { ok: true }
       })
       if (!outcome.ok) {
         sendCoordinator(res, outcome.status, outcome.body)
         return
       }
-      sendCoordinator(res, 200, { ok: true, slug, sessionId, leaseUntil: Date.now() + c.coordinatorLeaseMs })
+      const member = outcome.entry.coordinators.find((item) => item.sessionId === sessionId)
+      sendCoordinator(res, 200, { ok: true, slug, sessionId, leaseUntil: member?.leaseUntil ?? null })
       return
     }
 
@@ -6860,6 +9467,7 @@ export function apply(ctx, config) {
           session: draft.session,
           reason: draft.reason ? String(draft.reason).slice(0, 200) : null,
           by: 'loopback',
+          dryRun: draft.dryRun === true,
         })
         sendCoordinator(res, 200, result)
       } catch (error) {
@@ -6925,7 +9533,11 @@ export function apply(ctx, config) {
         const prompt = String(draft.prompt ?? '').trim()
         let prompted = false
         if (prompt) {
-          await promptWithResume(sessionId, prompt, draft.mode === 'steer' ? 'steer' : 'queue')
+          await promptWithResume(
+            sessionId,
+            prompt + roleCardText({ id: sessionId, title, cwd: workspacePath ?? null }),
+            draft.mode === 'steer' ? 'steer' : 'queue',
+          )
           prompted = true
         }
         fileLog(`created local session ${sessionId} title="${title}" workspacePath=${workspacePath ?? '(default)'} prompted=${prompted}`)
@@ -6973,6 +9585,12 @@ export function apply(ctx, config) {
         const routedTo = String(draft.routedTo ?? meta.routedTo ?? '').trim()
         if (routedTo) meta.routedTo = routedTo.slice(0, 120)
         const explicitTarget = Boolean(String(draft.session ?? draft.title ?? '').trim())
+        // A caller that already names a session id is not title addressing: ignore a title that
+        // merely repeats it (T-478 regression), and gate only real title-only addressing.
+        const hasSessionId = /^session-[A-Za-z0-9-]+$/.test(String(draft.session ?? '').trim())
+        if (draft.title && !hasSessionId && !c.allowTitleAddressing) {
+          throw new Error('title addressing is disabled: pass a session id (legacy clients can set allowTitleAddressing: true)')
+        }
         let target
         if (!explicitTarget) {
           if (!thread) throw new Error('session/title is required unless a known thread is given')
@@ -6997,6 +9615,9 @@ export function apply(ctx, config) {
           String(draft.workspace ?? '').trim()
         let taskId = null
         let deliveredText = text
+        // T-mws1zens: same guard as mesh_dispatch — refuse before a task row exists, so a
+        // caller never sees ok:true for work that cannot run.
+        const injectCwdCheck = assertTargetCwdUsable(target)
         // T-418: a workspace lock held by another session parks the task instead of injecting.
         const injectLock = lockForSession(target.id)
         const injectWaitsForLock =
@@ -7004,6 +9625,8 @@ export function apply(ctx, config) {
         try {
           if (!meta.taskId) meta.taskId = `T-${Date.now().toString(36)}`
           // Register before prompting: a very fast turn can end before this request returns.
+          // T-460: digest only applies to queue delivery; steer still injects immediately.
+          if (c.digestDelivery === 'on' && mode === 'queue') meta.declaredOnly = true
           taskId = lifecycle.registerPendingTask(target, meta, mode, text)
           deliveredText = c.injectHeader
             ? withTaskHeader(text, {
@@ -7014,17 +9637,25 @@ export function apply(ctx, config) {
                 thread,
               })
             : text
-          if (injectWaitsForLock) {
+          if (c.digestDelivery === 'on' && mode === 'queue') {
+            // T-459/T-462: board only; notify after the debounce (idle) or the next turn/end.
+            scheduleIdleDigest(target.id)
+          } else if (injectWaitsForLock) {
             lifecycle.deferForLock(taskId, { text: deliveredText, mode, workspace: injectLock.workspace })
           } else {
-            await promptWithResume(target.id, deliveredText, mode)
+            await promptWithResume(target.id, deliveredText + roleCardText(target), mode)
           }
         } catch (error) {
           if (taskId) lifecycle.cancelPendingTask(taskId)
           throw error
         }
         if (thread) threadFlow.bindThread(thread, target, taskId)
+        if (c.digestDelivery === 'on' && mode === 'queue') {
+          // Board only: the digest (not this request) is what reaches the session.
+          fileLog(`digest-queued task=${taskId} session=${target.id} mode=${mode}`)
+        } else {
         fileLog(`injected ${text.length} chars (delivered ${deliveredText.length}) into local session ${target.id} (${target.title ?? 'no title'}) mode=${mode}${taskId ? ` task=${taskId}` : ''}${batchId ? ` batch=${batchId}` : ''}${thread ? ` thread=${thread}` : ''}${explicitTarget ? '' : ' via-thread'} header=${c.injectHeader}`)
+        }
         res.writeHead(200, { 'content-type': 'application/json', 'access-control-allow-origin': '*' })
         res.end(
           JSON.stringify({
@@ -7039,6 +9670,8 @@ export function apply(ctx, config) {
               ? { waitingLock: { workspace: injectLock.workspace, ownerSessionId: injectLock.lock.ownerSessionId, expiresAt: injectLock.lock.expiresAt } }
               : {}),
             ...(taskId && pendingTasks.get(taskId)?.idWarning ? { warning: pendingTasks.get(taskId).idWarning } : {}),
+            // T-mws1zens: cwd unknown/UNC is not an error, but it is never silent either.
+            ...(injectCwdCheck.warning ? { cwdWarning: injectCwdCheck.warning } : {}),
           }),
         )
       } catch (error) {
@@ -7049,7 +9682,11 @@ export function apply(ctx, config) {
           JSON.stringify({
             ok: false,
             error: error.message,
-            ...(error?.details ? { conflict: error.details } : {}),
+            ...(error?.details && error.details.reason === 'cwd-missing'
+              ? { details: error.details }
+              : error?.details
+                ? { conflict: error.details }
+                : {}),
           }),
         )
       }
@@ -7120,6 +9757,10 @@ export function apply(ctx, config) {
               nextPollIn: nextPullAt ? Math.max(0, Math.round((nextPullAt - Date.now()) / 1000)) : null,
               caFingerprint: caFingerprint ? `${caFingerprint.slice(0, 16)}…` : null,
               hubConnected: hubReady,
+              // T-486/T-mwxcog4: the unread reconciliation view. It was computed and stored on
+              // state but never put on the wire, so ops-check could only ever say "not checked
+              // yet" and a working watchdog looked identical to a dead one.
+              overdueUnread: state.overdueUnread,
               // Task receipts: count waiting for turn/end, the latest settled one, and where
               // they go. The file path is a local path, never a credential.
               pendingTasks: pendingTasks.size,
@@ -7175,23 +9816,59 @@ export function apply(ctx, config) {
                 dispatch: toolState.dispatch.ok,
                 ask: toolState.ask.ok,
                 thread: toolState.thread.ok,
+                rebind: toolState.rebind.ok,
                 complete: toolState.complete.ok,
                 cancel: toolState.cancel.ok,
                 lock: toolState.lock.ok,
+                tasks: toolState.tasks.ok,
+                ack: toolState.ack.ok,
               },
               toolsError:
                 toolState.dispatch.error ??
                 toolState.ask.error ??
                 toolState.thread.error ??
+                toolState.rebind.error ??
                 toolState.complete.error ??
                 toolState.cancel.error ??
                 toolState.lock.error ??
+                toolState.tasks.error ??
+                toolState.ack.error ??
                 null,
               // T-418: advisory workspace locks are in-memory; this is the live view.
               workspaceLocks: { count: workspaceLocks.count(), locks: workspaceLocks.list() },
               // Effective limits and optional-seam state, so operators never have to guess.
               limits: { maxInlineBytes: c.maxInlineBytes },
               seams: { approval: seams.approval, questions: seams.questions },
+              // T-mwzvjvwz: the role projection for THIS workspace, in the shape the gate
+              // compares. All zeros when nothing has been pushed yet; the field itself is always
+              // present so "no projection" and "field missing" stay distinguishable.
+              roleProjection: (() => {
+                const own = c.workspacePath || c.sessionCwd || null
+                let slug = null
+                for (const [candidate, value] of Object.entries(workspaces.workspaces ?? {})) {
+                  if (own && value?.cwd && resolve(String(value.cwd)) === resolve(String(own))) {
+                    slug = candidate
+                    break
+                  }
+                }
+                const entry = slug ? workspaces.workspaces[slug] : null
+                const projection = entry?.roleProjection ?? null
+                const roles = entry?.roleSessions && typeof entry.roleSessions === 'object' ? Object.keys(entry.roleSessions).length : 0
+                return {
+                  workspace: slug,
+                  // Verbatim string (or null), because the gate compares this against
+                  // team.json.updatedAt, which is a date like "2026-11-19" — numeric massaging
+                  // here is exactly the bug T-mwzwrgg5 fixed.
+                  sourceUpdatedAt: normalizeSourceUpdatedAt(projection?.sourceUpdatedAt),
+                  pushedAt: Number(projection?.pushedAt) || 0,
+                  roles,
+                  // T-489: unresolved = the push could not use it (no such session, or archived);
+                  // idle = exists but was not loaded, which is normal and still deliverable. Keeping
+                  // them separate is the point: a cold role session is not a broken one.
+                  unresolved: Array.isArray(projection?.unresolved) ? projection.unresolved.length : 0,
+                  idle: Array.isArray(projection?.idle) ? projection.idle.length : 0,
+                }
+              })(),
               ...state,
               throttled: throttleSummary(),
               historyCached: history.size,
@@ -7728,7 +10405,15 @@ export function apply(ctx, config) {
         const ts = Date.now()
         const throttleKey = meta.conversation || '_default'
         const interval = meta.conversation ? c.conversationCooldownMs : c.cooldownMs
-        if (ts - (recentByKey.get(throttleKey) ?? 0) < interval) return
+        const lastFor = recentByKey.get(throttleKey) ?? 0
+        if (ts - lastFor < interval) {
+          // T-486: cooldown used to `return` and lose the wake. Re-arm it for when the
+          // cooldown ends, and record why it did not run now.
+          recentByKey.set(throttleKey, ts)
+          state.wakeSuppressed.cooldown += 1
+          scheduleDeferredWake('cooldown', interval - (ts - lastFor) + 50, meta)
+          return
+        }
         recentByKey.set(throttleKey, ts)
         lastWakeAt = ts
         void wake(meta)

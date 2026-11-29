@@ -36,7 +36,7 @@ dsh 的机器会关机。任何"把 dsh 当服务端"的方案（A2A server、MC
 ## 一、在常开主机上跑起来（Docker）
 
 ```bash
-cd /volume1/docker/dsh-mesh
+cd /opt/dsh-mesh
 cp .env.example .env
 # 编辑 .env，填一个强随机 MESH_ADMIN_TOKEN
 docker compose up -d
@@ -84,7 +84,7 @@ node scripts/make-cert.mjs --out certs --ip <frps 公网地址> --days 3650
 agent 令牌**只返回一次**，中枢只存 `sha256`。
 
 ```bash
-ADMIN=$(cat /volume1/docker/dsh-mesh/data/admin.token)   # 或自己的 MESH_ADMIN_TOKEN
+ADMIN=$(cat /opt/dsh-mesh/data/admin.token)   # 或自己的 MESH_ADMIN_TOKEN
 
 curl -X POST http://127.0.0.1:8790/api/admin/agents \
   -H "Authorization: Bearer $ADMIN" \
@@ -133,7 +133,7 @@ curl -H "Authorization: Bearer $ADMIN" '.../api/admin/audit?limit=100'
       config:
         serverName: mesh
         transport: streamable-http
-        url: 'http://192.168.1.10:8790/mcp'          # 局域网；跨网络见下方文档
+        url: 'http://<host>:8790/mcp'          # 局域网；跨网络见下方文档
         headers:
           Authorization: 'Bearer mesh_xxxxxxxxxxxx'   # 上面领到的 agent token
         failOnStartupError: false

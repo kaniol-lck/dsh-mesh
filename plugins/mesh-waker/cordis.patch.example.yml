@@ -49,3 +49,13 @@
         # MCP tools are logged with an `mcp__<server>__` prefix (the hub send appears as
         # mcp__mesh__mesh_send), so both the bare name and the prefixed one are listed.
         sendToolNames: ['mesh_send', 'mcp__mesh__mesh_send']
+        # Rotation watchdog (T-mx1lsm37): sessions that have outgrown their log get ONE reminder
+        # per cooldown window, delivered to the workspace coordinator. Rotating is never automatic
+        # (owner 2026-11-29: fix the signal, keep it manual). 0 disables the whole pass.
+        rotationWatchdogMs: 21600000
+        rotationWatchdogMB: 8
+        rotationWatchdogCooldownMs: 86400000
+        # Optional one-line hint appended to the reminder, for the rotation command that is
+        # right for THIS machine. Empty by default: waker must not assume a tool exists, and it
+        # carries no repo path of its own (those drift). Fill it in cordis.patch.yml if wanted.
+        rotationWatchdogAdvice: ''
