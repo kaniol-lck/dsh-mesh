@@ -14,6 +14,10 @@
 - **`discoverSessions()` 增加 `birthtimeMs`**（T-mx1lsm37）：这是「会话文件存在多久」唯一的廉价线索，用于提醒里的「已 N 天未轮换」；文件系统不报时省略该句而不是编一个数字。
 - 新增配置键 `rotationWatchdogMs` / `rotationWatchdogMB` / `rotationWatchdogCooldownMs`（`rotationWatchdogMs: 0` 关闭整个巡检，且检查在读盘前就返回），已写进 `cordis.patch.example.yml` 与 README 配置表；`check-config-docs` 现 115 键全覆盖。
 
+### Fixed
+
+- **修掉轮换提醒里那条跑不通的命令**（T-mx1mvxy6，协调 2026-11-29 验收发现）：`a0bb40d` 的提醒正文以「精确指标跑 `node .worklog/bin/session-rotation.mjs --json`」结尾，而**该路径不存在**（真实位置在 `.worklog/ops/tools/`），收件人照做第一步就 `MODULE_NOT_FOUND`——一条不可执行的「可执行建议」比不给建议更糟，会让人以为工具坏了。**更该修的是为什么会写错**：waker 硬编了仓库内部路径，违反 2026-11-28 刚定的「waker 与 `.worklog` 解耦」（角色投影走 `workspaces.json` 而不读账本正是同一原则），而且 `.worklog/ops/tools/` 属 ops、随时会搬。现改为中性表述「精确指标请用本仓的会话指标工具」——收件人本来就知道自己仓里的工具在哪，不需要 waker 教。**没有**改成 `.worklog/ops/tools/session-rotation.mjs`（那只是把一个会漂的路径换成另一个会漂的路径），也不新增配置键（协调已认可首选方案）。新增两条防回归断言：提醒正文与模块源码都不得出现 `.worklog/`、`session-rotation` 或任何形如 `node xxx.mjs` 的可执行建议。
+
 ## [0.9.0] - 2026-11-28
 
 ### Added

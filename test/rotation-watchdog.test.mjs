@@ -476,8 +476,8 @@ test('rotation: the notice states its own evidence and its own limit', async () 
     assert.ok(notice)
     const text = notice.text ?? JSON.stringify(notice)
     assert.match(text, /依据=日志大小/)
-    assert.match(text, /不看 turn\/压缩次数/)
-    assert.match(text, /session-rotation\.mjs/)
+    assert.match(text, /看不到 turn \/ 压缩次数/)
+    assert.match(text, /本仓的会话指标工具/)
     assert.match(text, /本轮不自动轮换/)
     assert.match(text, new RegExp(BIG_WORKER))
     assert.match(text, /worker:waker/)
@@ -533,4 +533,50 @@ test('rotation: the cooldown ledger drops expired and no-longer-registered sessi
   // rotation would inherit the old session's silence for a full day.
   assert.deepEqual(Object.keys(out).sort(), ['kept'])
   assert.equal(out.kept.at, now - 1000)
+})
+
+// ── the notice must not carry repo-internal paths (T-mx1mvxy6) ─────────────
+// The first version ended with "精确指标跑 node .worklog/bin/session-rotation.mjs --json". That
+// path does not exist (the tool lives elsewhere in the repo), so the one thing a recipient would do
+// first — run the suggested command — failed with MODULE_NOT_FOUND. A non-executable "executable"
+// suggestion is worse than none: it reads as "the tool is broken".
+//
+// The deeper fault is that waker hard-coded a path into a repo it does not own: `.worklog/` belongs
+// to other roles and moves. This pins the rule at the source, so a future edit cannot quietly
+// reintroduce a drifting path.
+test('rotation: the notice names no repo-internal path or command', async () => {
+  const { describeRotationNotice } = await import('../plugins/mesh-waker/lib/rotation-watchdog.mjs')
+  const text = describeRotationNotice({
+    title: 'mesh · waker 2',
+    sessionId: 'session-x',
+    role: 'worker:waker',
+    logMB: 9.3,
+    thresholdMB: 8,
+    ageDays: 12,
+  })
+
+  // No repo-internal directory literal, in any spelling.
+  assert.doesNotMatch(text, /\.worklog/i)
+  assert.doesNotMatch(text, /\.worklog\//)
+  // No script filename either: naming the tool is the same coupling as naming its path, and the
+  // recipient already knows where their own repo keeps it.
+  assert.doesNotMatch(text, /session-rotation/i)
+  // No shell-looking suggestion at all: no "node <something>", no backtick command, no bare .mjs.
+  assert.doesNotMatch(text, /\bnode\s+\S+\.m?js/i)
+  assert.doesNotMatch(text, /\.mjs\b/i)
+
+  // And it still says the two things that make it trustworthy: what it measured, and that it did
+  // not rotate anything.
+  assert.match(text, /依据=日志大小/)
+  assert.match(text, /本轮不自动轮换/)
+})
+
+test('rotation: the shipped module carries no .worklog path literal', async () => {
+  // The acceptance criterion for T-mx1mvxy6, checked against the file itself rather than a copy of
+  // its text: waker must not encode another role's directory layout.
+  const source = fs.readFileSync(path.join(REPO, 'plugins', 'mesh-waker', 'lib', 'rotation-watchdog.mjs'), 'utf8')
+  assert.equal(/\.worklog\//.test(source), false, 'the module must contain no .worklog/ path')
+  // Comments may name the design boundary (why the precise metrics live elsewhere); what must not
+  // appear is a path a reader could try to execute.
+  assert.equal(/node\s+\.worklog/i.test(source), false)
 })

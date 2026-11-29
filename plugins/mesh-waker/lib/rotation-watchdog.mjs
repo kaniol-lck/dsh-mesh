@@ -82,8 +82,8 @@ export function describeRotationNotice({
   const repeat = Number(lastNotifiedAt) > 0 ? `（上次提醒 ${describeAge(now - Number(lastNotifiedAt))} 前）` : ''
   return (
     `[轮换提醒] ${label}（${sessionId}${rolePart}）日志 ${logMB}MB ≥ 阈值 ${thresholdMB}MB${agePart}${repeat}。` +
-    '依据=日志大小（waker 只看得到这个，不看 turn/压缩次数）；精确指标跑 ' +
-    'node .worklog/bin/session-rotation.mjs --json。' +
+    '依据=日志大小（waker 只看得到日志体积，看不到 turn / 压缩次数）。' +
+    '精确指标请用本仓的会话指标工具。' +
     '本轮不自动轮换：owner 2026-11-29 决定只修信号、仍人工执行。'
   )
 }
