@@ -2,7 +2,7 @@
 
 本项目从 0.1.0 开始记录。格式参考 [Keep a Changelog](https://keepachangelog.com/)，版本号遵循 SemVer。
 
-> 最新发布：`0.10.0`（尚未发布）。
+> 最新发布：`0.10.0`（npm `latest`）。
 
 ## [0.10.0] - 2026-11-29
 
