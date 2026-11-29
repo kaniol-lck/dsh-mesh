@@ -21,6 +21,9 @@
 
 ### Fixed
 
+- **角色接力把「闲置」当成了「死亡」**（T-489，L1 2026-11-29 复核发现）：`isLive()` 的语义是「此刻已加载进内存」，而 `roleSessionFor()` 用它决定要不要按角色投递——于是一个**存在但闲置**的合法会话被当成解析不到，上游走 `parkUnbound(reason=role-unresolved)`：既不投递也不唤醒，日志还看着像会话没了。本机 dsh-mesh 的 5 个常驻角色会话（l2/portal/docs/hub/ops）长期是 `ok:true, archived:false, live:false`，即**按角色投递对它们全部失效**。现新增 `sessionPresence()` 把四态分开：`live`（在内存）/ `idle`（存在但未加载，**正常投递**，`promptWithResume()` 会先 `agents.resume` 唤醒）/ `archived` / `missing`；`roleSessionFor()` 只在 `archived` 与 `missing` 时返回 null。接力分支同时改用 presence 判定，避免对闲置会话每次投递都重新解析并虚增 `roleHandoffs`。
+- **`roleProjection.unresolved` 语义收窄，并新增 `idle`**（T-489）：原来 `unresolved` 用 `isLive()` 计算，把「未加载」与「查无此会话」混为一谈，下游于是把闲置当死亡。现在 `unresolved` = **用不了**的 sessionId（本机查无此会话，或已归档），`idle` = **存在但当时未加载**（正常状态，列出来只为让人不必猜冷会话是不是坏了）。字段名保留、向后兼容（老数据无 `idle` 按空数组处理）；`POST /mesh/roles` 响应、`GET /mesh/roles`、`/mesh/status.roleProjection`（两个计数）三处一致；README 增「角色投影（`/mesh/roles`）」一节，把三态与 `unresolved`/`idle` 语义写成稳定契约。
+
 - **修掉轮换提醒里那条跑不通的命令**（T-mx1mvxy6，协调 2026-11-29 验收发现）：`a0bb40d` 的提醒正文以「精确指标跑 `node .worklog/bin/session-rotation.mjs --json`」结尾，而**该路径不存在**（真实位置在 `.worklog/ops/tools/`），收件人照做第一步就 `MODULE_NOT_FOUND`——一条不可执行的「可执行建议」比不给建议更糟，会让人以为工具坏了。**更该修的是为什么会写错**：waker 硬编了仓库内部路径，违反 2026-11-28 刚定的「waker 与 `.worklog` 解耦」（角色投影走 `workspaces.json` 而不读账本正是同一原则），而且 `.worklog/ops/tools/` 属 ops、随时会搬。现改为中性表述「精确指标请用本仓的会话指标工具」——收件人本来就知道自己仓里的工具在哪，不需要 waker 教。**没有**改成 `.worklog/ops/tools/session-rotation.mjs`（那只是把一个会漂的路径换成另一个会漂的路径），也不新增配置键（协调已认可首选方案）。新增两条防回归断言：提醒正文与模块源码都不得出现 `.worklog/`、`session-rotation` 或任何形如 `node xxx.mjs` 的可执行建议。
 
 ## [0.9.0] - 2026-11-28

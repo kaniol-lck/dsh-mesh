@@ -3283,6 +3283,36 @@ export function apply(ctx, config) {
    * projection is normal (rotate-session may not have pushed yet, or the session died since), and
    * a dead id is not a delivery target.
    */
+  /**
+   * How this plugin can observe a session (T-489).
+   *
+   * `isLive()` answers "is it loaded into memory RIGHT NOW", which is not the same question as
+   * "does this session exist". Treating the two as one made every idle-but-legitimate session look
+   * dead: five resident role sessions in dsh-mesh all report `ok:true, archived:false,
+   * live:false` through `GET /mesh/sessions/<id>`, and the role relay parked their mail instead of
+   * delivering it — no delivery, no wake, and a log line calling it unresolved.
+   *
+   * Four states, deliberately named:
+   *   live      loaded now
+   *   idle      exists on disk, not loaded — a perfectly good delivery target, because
+   *             promptWithResume() resumes a cold agent before its second attempt
+   *   archived  rotated away; must never receive anything
+   *   missing   no such session on this machine
+   */
+  function sessionPresence(sessionId) {
+    const id = String(sessionId ?? '').trim()
+    if (!id) return 'missing'
+    const archived = archivedSessionIds()
+    if (archived.has(id) && !archivedTombstones.has(id)) return 'archived'
+    if (isLive(id)) return 'live'
+    try {
+      if (discoverSessions().some((entry) => entry.id === id)) return 'idle'
+    } catch {
+      /* an unreadable sessions root means "cannot tell"; fall through to missing */
+    }
+    return 'missing'
+  }
+
   function roleSessionFor(role, entry) {
     const wanted = sanitizeSlug(String(role ?? '').trim())
     if (!wanted) return null
@@ -3316,9 +3346,18 @@ export function apply(ctx, config) {
         return null
       }
       const sessionId = all[chosen].roleSessions[wanted].sessionId
-      if (!isLive(sessionId)) {
-        fileLog('role ' + wanted + ': workspace ' + chosen + ' points at ' + sessionId + ', which is not live; parking')
+      // T-489: only "no such session" and "archived" refuse the relay. An idle session (exists,
+      // not loaded) is a valid target — promptWithResume() resumes it — and refusing it here is
+      // what made rotation-dependent delivery go dark whenever a role session happened to be cold.
+      const presence = sessionPresence(sessionId)
+      if (presence === 'missing' || presence === 'archived') {
+        fileLog(
+          'role ' + wanted + ': workspace ' + chosen + ' points at ' + sessionId + ', which is ' + presence + '; parking',
+        )
         return null
+      }
+      if (presence === 'idle') {
+        fileLog('role ' + wanted + ': workspace ' + chosen + ' points at ' + sessionId + ', idle; delivering (will resume)')
       }
       return sessionId
     } catch (error) {
@@ -3486,29 +3525,35 @@ export function apply(ctx, config) {
     // is named but cannot be resolved the mail is PARKED, never delivered to an inbox and never
     // handed to auto-create — silently doing either would put a conversation in a session its
     // owner did not choose.
-    if (entry.deliverRole && (!entry.deliverTo || !isLive(entry.deliverTo))) {
-      const from = entry.deliverTo ?? null
-      const resolved = roleSessionFor(entry.deliverRole, entry)
-      if (resolved) {
-        entry.deliverTo = resolved
-        entry.deliverToAuto = null
-        saveConversations()
-        state.roleHandoffs += 1
-        state.lastRoleHandoff = { conversation, role: entry.deliverRole, from, to: resolved, at: Date.now() }
-        fileLog(`conversation=${conversation} rebound old=${from ?? '-'} new=${resolved} by role=${entry.deliverRole}`)
-      } else {
-        const parked = await parkUnbound(conversation, meta, messages)
-        state.lastDeferredReason = 'role-unresolved'
-        state.lastDeferredAt = Date.now()
-        state.lastDeferredConversation = conversation
-        if (!parked) {
-          fileLog(`conversation=${conversation} target=deferred reason=role-unresolved-park-failed role=${entry.deliverRole}`)
-          return { outcome: 'deferred', reason: 'role-unresolved-park-failed' }
+    // T-489: the relay is for a target that is GONE, not one that is merely cold. `isLive()` alone
+    // would re-resolve (and re-count a handoff) on every message to an idle session — and idle is
+    // the normal state of a role session between tasks.
+    if (entry.deliverRole) {
+      const current = entry.deliverTo ? sessionPresence(entry.deliverTo) : 'missing'
+      if (!entry.deliverTo || current === 'missing' || current === 'archived') {
+        const from = entry.deliverTo ?? null
+        const resolved = roleSessionFor(entry.deliverRole, entry)
+        if (resolved) {
+          entry.deliverTo = resolved
+          entry.deliverToAuto = null
+          saveConversations()
+          state.roleHandoffs += 1
+          state.lastRoleHandoff = { conversation, role: entry.deliverRole, from, to: resolved, at: Date.now() }
+          fileLog(`conversation=${conversation} rebound old=${from ?? '-'} new=${resolved} by role=${entry.deliverRole}`)
+        } else {
+          const parked = await parkUnbound(conversation, meta, messages)
+          state.lastDeferredReason = 'role-unresolved'
+          state.lastDeferredAt = Date.now()
+          state.lastDeferredConversation = conversation
+          if (!parked) {
+            fileLog(`conversation=${conversation} target=deferred reason=role-unresolved-park-failed role=${entry.deliverRole}`)
+            return { outcome: 'deferred', reason: 'role-unresolved-park-failed' }
+          }
+          fileLog(
+            `conversation=${conversation} target=parked reason=role-unresolved role=${entry.deliverRole} messages=${messages.length} pending=${state.unboundPending}`,
+          )
+          return { outcome: 'parked', reason: 'role-unresolved', messages: messages.length }
         }
-        fileLog(
-          `conversation=${conversation} target=parked reason=role-unresolved role=${entry.deliverRole} messages=${messages.length} pending=${state.unboundPending}`,
-        )
-        return { outcome: 'parked', reason: 'role-unresolved', messages: messages.length }
       }
     }
 
@@ -4635,10 +4680,26 @@ export function apply(ctx, config) {
     }
 
     const at = Date.now()
-    // A session id counts as unresolved when it does not name a session this plugin can see.
-    // It is still recorded: the push is a statement about another workspace's intent, and
-    // dropping it would leave no trace that a role points at something dead.
+    // T-489: `unresolved` means the push named a session this machine cannot use — no such session,
+    // or it is archived. It used to be computed with `isLive()`, which made "exists but not loaded"
+    // look identical to "dead", and that is what the downstream gate then treated as "park it".
+    // Idle sessions are reported separately (see `idle`) because they ARE usable: the delivery path
+    // resumes a cold agent.
     const unresolved = []
+    const idle = []
+    // Built once per push rather than per role: discoverSessions() walks the sessions tree.
+    let present = null
+    const presentIds = () => {
+      if (present) return present
+      present = new Set()
+      try {
+        for (const session of discoverSessions()) present.add(session.id)
+      } catch {
+        /* unreadable root: everything below is "missing", which is the honest answer */
+      }
+      return present
+    }
+    const archivedIds = archivedSessionIds()
     for (const [role, row] of Object.entries(normalized)) {
       // Stamp each accepted row with when it landed. The caller's "since" is a claim about when
       // the role changed hands; "pushedAt" is when this machine heard about it. Conflating them
@@ -4646,7 +4707,9 @@ export function apply(ctx, config) {
       // and since, so this has to be filled in here — copying it from the request left every
       // stored row at 0.
       row.pushedAt = at
-      if (!isLive(row.sessionId)) unresolved.push(row.sessionId)
+      const isArchived = archivedIds.has(row.sessionId) && !archivedTombstones.has(row.sessionId)
+      if (isArchived || !presentIds().has(row.sessionId)) unresolved.push(row.sessionId)
+      else if (!isLive(row.sessionId)) idle.push(row.sessionId)
     }
 
     // Patch only the two projection keys; `entry` is otherwise the raw parsed object, so every
@@ -4661,6 +4724,9 @@ export function apply(ctx, config) {
       pushedAt: at,
       pushedBy: pushedBy ? String(pushedBy) : null,
       unresolved,
+      // T-489: exists but not loaded. Not a problem — the delivery path resumes it — but visible
+      // so a reader is not left guessing whether a cold role session is broken.
+      idle,
     }
 
     try {
@@ -4683,7 +4749,7 @@ export function apply(ctx, config) {
 
     if (unresolved.length) {
       fileLog(
-        `WARN role projection ${slug}: ${unresolved.length} session(s) unresolved (${unresolved.join(', ')}) roles=${Object.keys(normalized).length} by=${pushedBy ?? '-'} reason=${reason ?? '-'} sourceUpdatedAt=${sourceUpdatedAtStored ?? '-'}`,
+        `WARN role projection ${slug}: ${unresolved.length} session(s) unresolved (${unresolved.join(', ')}) idle=${idle.length} roles=${Object.keys(normalized).length} by=${pushedBy ?? '-'} reason=${reason ?? '-'} sourceUpdatedAt=${sourceUpdatedAtStored ?? '-'}`,
       )
     } else {
       fileLog(
@@ -4695,7 +4761,7 @@ export function apply(ctx, config) {
       status: 200,
       // Echo the stored form, not the raw input: a caller can then assert that what it sent is
       // what this machine kept, including the null case.
-      body: { ok: true, workspace: slug, roles: Object.keys(normalized).length, sourceUpdatedAt: sourceUpdatedAtStored, unresolved },
+      body: { ok: true, workspace: slug, roles: Object.keys(normalized).length, sourceUpdatedAt: sourceUpdatedAtStored, unresolved, idle },
     }
   }
 
@@ -4815,10 +4881,12 @@ export function apply(ctx, config) {
       sourceUpdatedAt: normalizeSourceUpdatedAt(value.sourceUpdatedAt),
       pushedAt: num(value.pushedAt),
       pushedBy: value.pushedBy ? String(value.pushedBy) : null,
-      // A session id that does not resolve to a live session is kept here rather than rejected:
-      // the projection is a claim about another workspace, and refusing it would lose the only
-      // record that someone tried to point a role at a session this machine cannot see.
+      // T-489 semantics, now pinned: `unresolved` = the push named a session this machine cannot
+      // use (no such session, or archived). It USED to be computed with isLive(), which conflated
+      // "not loaded right now" with "dead" — a cold-but-valid session was reported as unresolved
+      // and the relay then parked its mail. `idle` carries that case now, because it is normal.
       unresolved: Array.isArray(value.unresolved) ? value.unresolved.map(String).slice(0, 50) : [],
+      idle: Array.isArray(value.idle) ? value.idle.map(String).slice(0, 50) : [],
     }
   }
 
@@ -8259,7 +8327,7 @@ export function apply(ctx, config) {
           // Always objects, never null: a consumer comparing projections should not have to
           // branch on "no projection yet" before reading a field.
           roleSessions: entry.roleSessions ?? {},
-          roleProjection: entry.roleProjection ?? { source: 'team.json', sourceUpdatedAt: null, pushedAt: 0, pushedBy: null, unresolved: [] },
+          roleProjection: entry.roleProjection ?? { source: 'team.json', sourceUpdatedAt: null, pushedAt: 0, pushedBy: null, unresolved: [], idle: [] },
         }),
       )
       return
@@ -9794,7 +9862,11 @@ export function apply(ctx, config) {
                   sourceUpdatedAt: normalizeSourceUpdatedAt(projection?.sourceUpdatedAt),
                   pushedAt: Number(projection?.pushedAt) || 0,
                   roles,
+                  // T-489: unresolved = the push could not use it (no such session, or archived);
+                  // idle = exists but was not loaded, which is normal and still deliverable. Keeping
+                  // them separate is the point: a cold role session is not a broken one.
                   unresolved: Array.isArray(projection?.unresolved) ? projection.unresolved.length : 0,
+                  idle: Array.isArray(projection?.idle) ? projection.idle.length : 0,
                 }
               })(),
               ...state,

@@ -65,6 +65,7 @@ async function startHarness({
   promptFails = false,
   liveSessions = [CONVERSATION_OWNER],
   seedSessions = null,
+  archivedSessions = [],
   loopbackOnly = true,
 } = {}) {
   const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'waker-roles-'))
@@ -194,7 +195,7 @@ async function startHarness({
       resume: async () => {},
     },
     workspaceRegistry: {
-      archivedSessionIds: () => new Set(),
+      archivedSessionIds: () => new Set(archivedSessions),
       archiveSession: async () => {},
       resolveByPath: async () => null,
       create: async (p) => ({ id: 'ws-test', path: p }),
@@ -349,7 +350,14 @@ const seedRegistry = () => ({
 
 // ── 1. the push endpoint: happy path, and the three refusals ─────────────────
 test('roles: a push is stored on the workspace entry and answers 200', async () => {
-  const h = await startHarness({ workspacesSeed: seedRegistry(), liveSessions: [LIVE_NEW, CONVERSATION_OWNER] })
+  const h = await startHarness({
+    workspacesSeed: seedRegistry(),
+    liveSessions: [LIVE_NEW, CONVERSATION_OWNER],
+    seedSessions: [
+      { id: CONVERSATION_OWNER, title: 'conversation owner' },
+      { id: LIVE_NEW, title: 'role holder' },
+    ],
+  })
   try {
     const res = await fetch(`${h.base}/mesh/roles`, {
       method: 'POST',
@@ -884,4 +892,135 @@ test('roles: the old seed-constant expectation fails under POSIX rules, the new 
   assert.notDeepEqual(winResolved.workspaces['ws-beta'], seedRegistry().workspaces['ws-beta'])
   const winBefore = JSON.parse(JSON.stringify(winResolved.workspaces['ws-beta']))
   assert.deepEqual(JSON.parse(JSON.stringify(winResolved.workspaces['ws-beta'])), winBefore)
+})
+
+// ── T-489: "exists but not loaded" is not "dead" ────────────────────────────
+// The plugin's only liveness signal was `Boolean(ctx.agents.get(id))`, i.e. "loaded into memory
+// right now". Five resident role sessions in dsh-mesh sit at `ok:true, archived:false, live:false`
+// between tasks, so every role-addressed message to them was parked with `role-unresolved`: no
+// delivery, no wake, and a log line that read like the session was gone.
+//
+// These cases pin the distinction: idle delivers (and resumes), archived and missing still park.
+
+test('roles: an idle role session is delivered to, not parked', async () => {
+  const conversation = `conv-idle-${Date.now()}`
+  const h = await startHarness({
+    workspacesSeed: seedRegistry(),
+    hubMessages: [{ id: 'm-idle-1', sender: 'peer-b', conversation, body: 'mail for a cold role' }],
+    conversations: {
+      [conversation]: { sessionId: null, createdAt: Date.now(), wakes: 0, title: 'idle relay', deliverTo: DEAD, deliverRole: 'waker' },
+    },
+    // The role holder EXISTS on disk but is NOT in liveSessions: this is the dsh-mesh situation.
+    seedSessions: [
+      { id: CONVERSATION_OWNER, title: 'conversation owner' },
+      { id: LIVE_NEW, title: 'idle role holder' },
+    ],
+    liveSessions: [CONVERSATION_OWNER],
+  })
+  try {
+    await fetch(`${h.base}/mesh/roles`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ workspace: 'ws-alpha', roleSessions: { waker: { sessionId: LIVE_NEW } }, sourceUpdatedAt: '2026-11-29' }),
+    })
+
+    const delivered = await waitFor(() => h.state.prompts.find((prompt) => prompt.sessionId === LIVE_NEW))
+    assert.ok(delivered, `an idle role session must still receive the mail, log:\n${h.log()}`)
+    // It was a relay, so the conversation now points at the (cold but valid) holder.
+    assert.equal(h.conversationsNow()[conversation].deliverTo, LIVE_NEW)
+    // The log says idle, not unresolved — the wording is what made the old behaviour look correct.
+    assert.match(h.log(), new RegExp(`role waker: workspace ws-alpha points at ${LIVE_NEW}, idle; delivering`))
+    assert.doesNotMatch(h.log(), /target=parked reason=role-unresolved/)
+    assert.equal(h.unboundRows().length, 0)
+  } finally {
+    h.close()
+  }
+})
+
+test('roles: an archived role session still parks, never delivers', async () => {
+  const conversation = `conv-arch-${Date.now()}`
+  const h = await startHarness({
+    workspacesSeed: seedRegistry(),
+    hubMessages: [{ id: 'm-arch-1', sender: 'peer-b', conversation, body: 'mail for a rotated session' }],
+    conversations: {
+      [conversation]: { sessionId: null, createdAt: Date.now(), wakes: 0, title: 'archived relay', deliverTo: DEAD, deliverRole: 'waker' },
+    },
+    seedSessions: [
+      { id: CONVERSATION_OWNER, title: 'conversation owner' },
+      { id: LIVE_NEW, title: 'archived role holder' },
+    ],
+    liveSessions: [CONVERSATION_OWNER],
+    // Exists on disk, but the workspace registry says it was archived: never a target.
+    archivedSessions: [LIVE_NEW],
+  })
+  try {
+    await fetch(`${h.base}/mesh/roles`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ workspace: 'ws-alpha', roleSessions: { waker: { sessionId: LIVE_NEW } } }),
+    })
+    const parked = await waitFor(() => /target=parked reason=role-unresolved/.test(h.log()))
+    assert.ok(parked, `an archived holder must park, log:\n${h.log()}`)
+    assert.equal(h.state.prompts.length, 0, 'and must not be delivered to')
+    assert.equal(h.unboundRows().filter((row) => row.conversation === conversation).length, 1)
+  } finally {
+    h.close()
+  }
+})
+
+test('roles: unresolved and idle are reported separately on push', async () => {
+  const h = await startHarness({
+    workspacesSeed: seedRegistry(),
+    seedSessions: [
+      { id: CONVERSATION_OWNER, title: 'conversation owner' },
+      { id: LIVE_NEW, title: 'idle holder' },
+    ],
+    // Neither LIVE_NEW (on disk, cold) nor the ghost (nowhere) is loaded.
+    liveSessions: [CONVERSATION_OWNER],
+  })
+  try {
+    const res = await fetch(`${h.base}/mesh/roles`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({
+        workspace: 'ws-alpha',
+        roleSessions: { waker: { sessionId: LIVE_NEW }, l1: { sessionId: 'session-nowhere' } },
+        sourceUpdatedAt: '2026-11-29',
+      }),
+    })
+    assert.equal(res.status, 200)
+    const body = await res.json()
+    // The cold one is idle (usable), the missing one is unresolved (not).
+    assert.deepEqual(body.idle, [LIVE_NEW], 'a session that exists but is cold must be idle, not unresolved')
+    assert.deepEqual(body.unresolved, ['session-nowhere'], 'a session that does not exist is unresolved')
+
+    const stored = h.workspacesRaw().workspaces['ws-alpha'].roleProjection
+    assert.deepEqual(stored.idle, [LIVE_NEW])
+    assert.deepEqual(stored.unresolved, ['session-nowhere'])
+
+    const read = await (await fetch(`${h.base}/mesh/roles?workspace=ws-alpha`)).json()
+    assert.deepEqual(read.roleProjection.idle, [LIVE_NEW])
+    assert.deepEqual(read.roleProjection.unresolved, ['session-nowhere'])
+
+    const status = await (await fetch(`${h.base}/mesh/status`)).json()
+    assert.equal(status.roleProjection.idle, 1)
+    assert.equal(status.roleProjection.unresolved, 1)
+  } finally {
+    h.close()
+  }
+})
+
+test('roles: a workspace with no projection still answers both counts as zero', async () => {
+  const h = await startHarness({ workspacesSeed: seedRegistry() })
+  try {
+    const status = await (await fetch(`${h.base}/mesh/status`)).json()
+    // Backward compatible: the field exists (0) even before anything is pushed.
+    assert.equal(status.roleProjection.unresolved, 0)
+    assert.equal(status.roleProjection.idle, 0)
+    const read = await (await fetch(`${h.base}/mesh/roles?workspace=ws-alpha`)).json()
+    assert.deepEqual(read.roleProjection.idle, [])
+    assert.deepEqual(read.roleProjection.unresolved, [])
+  } finally {
+    h.close()
+  }
 })

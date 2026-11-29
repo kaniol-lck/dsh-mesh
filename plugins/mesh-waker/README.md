@@ -841,6 +841,27 @@ cd hub && cp .env.example .env && docker compose up -d --build
 
 MIT
 
+## 角色投影（`/mesh/roles`，0.9.0 起）
+
+工作区的「角色 → 当前会话」只有一份真源在仓库侧（`team.json`，`rotate-session` 是唯一写者）。waker 作为 `workspaces.json` 的唯一写者，接收**通告**而不是被直接改文件：`POST /mesh/roles`（loopback only）把映射写进工作区条目的 `roleSessions` 与 `roleProjection`；`GET /mesh/roles?workspace=<slug>` 读回。`/mesh/status.roleProjection` 给出当前工作区的计数。
+
+### 三个状态，别混（T-489）
+
+判断一个角色指向的会话能不能用，**不能用「此刻有没有加载进内存」**——闲置是常驻角色会话的正常状态（本机 dsh-mesh 的 5 个常驻会话长期是 `ok:true, archived:false, live:false`）。三者分开：
+
+| 状态 | 含义 | 投递行为 |
+|---|---|---|
+| `live` | 已加载进内存 | 直接投递 |
+| `idle` | 会话**存在**但未加载 | **正常投递**；`promptWithResume()` 会先 `agents.resume` 把冷会话唤起来再投 |
+| `archived` / `missing` | 已归档 / 本机查无此会话 | 不投递，park 并记 `role-unresolved` |
+
+### `unresolved` 与 `idle` 的语义
+
+- `roleProjection.unresolved`：推送里**用不了**的 sessionId 列表——本机查无此会话，或该会话已归档。这是需要人看一眼的信号。
+- `roleProjection.idle`：**存在但当时未加载**的 sessionId 列表。这是**正常**状态，不需要处理；列出来只是为了让人不必猜「冷会话是不是坏了」。
+
+> 0.9.0 之前 `unresolved` 是用「是否加载」算的，于是冷会话被报成 unresolved，接力随之 park——既不投递也不唤醒，日志还看着像会话没了。T-489 修的就是这个。`unresolved` 字段名保留（向后兼容），含义收窄；`idle` 是新增字段，`/mesh/status.roleProjection` 同时给两个计数。老数据里没有 `idle` 时按空数组处理。
+
 ## 跨机消息绑定（`/mesh/bind`）
 
 这条路径**只服务跨机来件**：hub 把消息 ping 给 waker，若该 `conversation` 有 `deliverTo`（或面板绑定 `panelSessionId`），waker 直接把 wake prompt 投进那个会话（默认 `mode: 'queue'`，像用户打字一样排队）。**未绑定的 conversation 会新建一个会话并绑上**（`unboundDeliveryMode` 默认 `'auto-create'`，T-mwzfxyb7）：会话建在收件箱工作区（`workspacePath`/`sessionCwd`）、标题取对话名、绑定并记 `deliverToAuto`，日志写 `conversation=<c> target=auto-created session=<id> reason=unbound`；同一对话后续消息复用该会话。没有配置收件箱工作区时**直接 park，不猜路径**。每小时最多建 `unboundAutoCreateMaxPerHour`（默认 6）个，超限退回 park 并 `WARN`；计数持久化，重启不清零。
