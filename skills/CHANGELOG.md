@@ -2,7 +2,13 @@
 
 本项目从 0.1.0 开始记录。格式参考 [Keep a Changelog](https://keepachangelog.com/)，版本号遵循 SemVer。
 
-> 最新发布：`0.4.0`。
+> 最新发布：`0.4.1`。
+
+## [0.4.1] - 2026-11-29
+
+### Added
+
+- `worklog` 技能：`roadmap.mjs` 新增 `--no-html`，宿主要有自己的看板生成器时可以关掉 `roadmap.html`，避免两份 HTML 各自漂移。
 
 ## [0.4.0] - 2026-11-29
 

@@ -19,13 +19,15 @@ whenToUse: 多个 agent 会话并行做一个项目；需要可审计的任务�
   todo/<role>.md     ← 最小可派活单位：一条一行，可被脚本解析
   WORKLOG.md         ← 叙事与决策：为什么这么做、事故、发布记录
   gates.json         ← 可选：阶段性验收定义
-  roadmap.html       ← 生成物：本地看板
+  checks.json        ← 生成物：门禁检查缓存（供看板读取）
+  roadmap.html       ← 生成物：本地看板（`--no-html` 可关闭）
 <out>                ← 生成物：ROADMAP.md 的自动段（放在仓库根或上级目录）
 ```
 
 - `todo/<role>.md`：每个角色/会话一个文件，避免同文件并发写；
 - `WORKLOG.md`：只写「发生了什么、为什么」；任务状态不放这里；
-- `ROADMAP.md`：由脚本生成，**不要手改**自动段。
+- `ROADMAP.md`：由脚本生成，**不要手改**自动段；
+- `roadmap.html`：默认生成的本地看板。宿主若自带看板生成器（例如本仓的 `board.html`），用 `--no-html` 关掉它，避免两份 HTML 各自漂移。
 
 ## 3. 条目格式
 
