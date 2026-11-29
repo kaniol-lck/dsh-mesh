@@ -31,7 +31,8 @@ import { classifyTurnEnd, buildReceipt, receiptNoticeText, deriveLivenessState, 
 import { MESH_DISPATCH_TOOL, MESH_ASK_TOOL, DISPATCH_OUTPUT, ASK_OUTPUT, MESH_COMPLETE_TOOL, COMPLETE_OUTPUT, MESH_THREAD_TOOL, THREAD_OUTPUT, MESH_REBIND_TOOL, REBIND_OUTPUT, MESH_CANCEL_TOOL, CANCEL_OUTPUT, MESH_LOCK_TOOL, LOCK_OUTPUT, MESH_TASKS_TOOL, TASKS_OUTPUT, MESH_ACK_TOOL, ACK_OUTPUT, validateToolSchema, buildDispatchMeta } from './lib/tools.mjs'
 import { hubConsoleUrlFor, SESSION_PAGE_DEFAULT, SESSION_PAGE_MAX, paginateSessions, normalizeThread, withTaskHeader, isCoordinatorTitle, classifyRoleCandidates, ROLE_UNRECOGNIZED_MAX } from './lib/session.mjs'
 import { resolveTaskText, storeTaskText, compactTaskRows } from './lib/tasks.mjs'
-import { LOG_MAX_BYTES_DEFAULT, clampInterval, resolveUnreadWatchdog, normalizeSha } from './lib/settings.mjs'
+import { LOG_MAX_BYTES_DEFAULT, clampInterval, resolveUnreadWatchdog, resolveRotationWatchdog, normalizeSha } from './lib/settings.mjs'
+import { classifyRotationCandidate, describeRotationNotice, pruneCooldownLedger } from './lib/rotation-watchdog.mjs'
 import { classifyOverdue, describeOverdue } from './lib/unread-watchdog.mjs'
 import { findOutboundSession, readLogTail } from './lib/origin-scan.mjs'
 import { createReceiptFlow } from './lib/receipt-flow.mjs'
@@ -457,6 +458,14 @@ const SAVED_CONFIG_KEYS = [
  */
 const UNREAD_WATCHDOG_FIRST_RUN_MS = 5000
 
+/**
+ * First rotation pass, after the hub comes up (T-mx1lsm37). Kept separate from the unread
+ * watchdog's constant so tuning one cannot silently move the other. Deliberately short: a watchdog
+ * that stays invisible for its first full interval is indistinguishable from one that is not wired
+ * at all, which is the exact failure this task exists to remove.
+ */
+const ROTATION_WATCHDOG_FIRST_RUN_MS = 3000
+
 const savedConfigPath = () => join(homedir(), '.dsh', 'mesh-waker', 'config.json')
 
 /** Settings changed from the UI outlive a restart via this file, not the profile patch. */
@@ -592,6 +601,9 @@ function normalizeBase(config) {
     // Resolved together in settings.mjs: 0 keeps meaning "disabled" here, which is why
     // these two go through clampDuration rather than clampInterval (T-mwxcog4).
     ...resolveUnreadWatchdog(c),
+    // T-mx1lsm37: how often to look for sessions that have outgrown their log, at what size, and
+    // how long one session stays quiet after being reported. 0 = the watchdog never runs.
+    ...resolveRotationWatchdog(c),
     // --- task receipts (0.5.1) -------------------------------------------------------
     // A task injected with meta.taskId gets exactly one receipt when its turn ends (or
     // when it never starts). queue notifies the requester (or receiptTo, via the receipt
@@ -919,6 +931,12 @@ export function apply(ctx, config) {
     // The last role-based rebound, so an operator sees which conversation moved where without
     // reading the log: { conversation, role, from, to, at } or null.
     lastRoleHandoff: null,
+    // T-mx1lsm37: sessions that have outgrown their log and were reported to their coordinator.
+    // `rotationOverdue` is the live view (one row per session currently over the threshold);
+    // `rotationWatchdog` says whether the pass is even wired, so "nothing overdue" is
+    // distinguishable from "the watchdog never ran" — the failure this whole task is about.
+    rotationOverdue: [],
+    rotationWatchdog: { enabled: false, checkedAt: null, fired: 0, suppressed: 0, lastError: null },
     lastOutcome: null,
     // Pull mode (contract section 4): when the last poll finished, how long the current
     // cadence is, and when the next one fires (the status route reports the countdown).
@@ -1168,6 +1186,35 @@ export function apply(ctx, config) {
     : join(tmpdir(), 'mesh-waker-unbound-auto-create.json')
   const AUTO_CREATE_WINDOW_MS = 60 * 60 * 1000
 
+  // T-mx1lsm37: the rotation watchdog's cooldown ledger. Persisted for the same reason the
+  // auto-create counter is: a restart must not hand out a fresh allowance, or a crash loop would
+  // turn "one reminder per session per day" into a reminder every boot.
+  const ROTATION_LEDGER_PATH = c.tokenFile
+    ? join(dirname(c.tokenFile), 'rotation-watchdog.json')
+    : join(tmpdir(), 'mesh-waker-rotation-watchdog.json')
+
+  /** `{ [sessionId]: { at, role?, logMB? } }` — who was told about which session, and when. */
+  function loadRotationCooldowns() {
+    try {
+      const raw = JSON.parse(readFileSync(ROTATION_LEDGER_PATH, 'utf8'))
+      const rows = raw && typeof raw === 'object' && raw.notified && typeof raw.notified === 'object' ? raw.notified : raw
+      return rows && typeof rows === 'object' && !Array.isArray(rows) ? rows : {}
+    } catch {
+      return {}
+    }
+  }
+
+  function saveRotationCooldowns(ledger) {
+    try {
+      mkdirSync(dirname(ROTATION_LEDGER_PATH), { recursive: true })
+      writeFileSync(ROTATION_LEDGER_PATH, `${JSON.stringify({ notified: ledger }, null, 2)}\n`, { mode: 0o600 })
+    } catch (error) {
+      // A cooldown that cannot be persisted degrades to "may notify again after a restart", which
+      // is noise rather than data loss — but it is still worth a line.
+      fileLog(`saving rotation-watchdog ledger failed: ${error.message}`)
+    }
+  }
+
   function loadAutoCreateStats() {
     try {
       const raw = JSON.parse(readFileSync(AUTO_CREATE_PATH, 'utf8'))
@@ -1380,7 +1427,10 @@ export function apply(ctx, config) {
         } catch {
           continue
         }
-        found.push({ id, workspace, log, mtime: stat.mtimeMs })
+        // T-mx1lsm37: birthtime is the only cheap hint of how long a session file has existed,
+        // which is what the rotation notice reports. Advisory: on filesystems without it the value
+        // is 0 and the notice simply omits the age.
+        found.push({ id, workspace, log, mtime: stat.mtimeMs, birthtimeMs: Number(stat.birthtimeMs) || 0 })
       }
     }
     found.sort((left, right) => right.mtime - left.mtime)
@@ -4213,6 +4263,14 @@ export function apply(ctx, config) {
       hubLater(() => void checkUnreadOverdue(), UNREAD_WATCHDOG_FIRST_RUN_MS)
       hubEvery(() => void checkUnreadOverdue(), c.unreadWatchdogMs)
     }
+    // T-mx1lsm37: rotation is the other thing nothing permanent was watching. Same shape as the
+    // unread pass; 0 means off rather than "a very long interval", and the check returns before it
+    // touches the disk, so an operator who disables it also stops the stat calls.
+    if (c.rotationWatchdogMs > 0) {
+      state.rotationWatchdog = { ...state.rotationWatchdog, enabled: true }
+      hubLater(() => void checkRotationOverdue(), ROTATION_WATCHDOG_FIRST_RUN_MS)
+      hubEvery(() => void checkRotationOverdue(), c.rotationWatchdogMs)
+    }
     if (effectiveMode !== 'push') schedulePull(1200)
     // Cross-machine tasks (T-388): opt-in, independent cadence from the message pull.
     if (c.tasksPollEnabled) hubTasks?.start()
@@ -4254,7 +4312,163 @@ export function apply(ctx, config) {
     }
   }
 
+  /**
+   * Rotation watchdog (T-mx1lsm37).
+   *
+   * Nothing permanent was watching session size, so rotation only ever happened when the owner
+   * asked for it. This is the always-on coarse signal: for every session the workspace registry
+   * names (coordinator or worker), look at its log size and, when it is over the threshold, tell
+   * that workspace's coordinator ONCE per cooldown window.
+   *
+   * Deliberate limits:
+   *   - it does not rotate anything (owner 2026-11-29: fix the signal, keep it manual)
+   *   - it does not decompress logs or count turns — `session-rotation.mjs` owns the precise
+   *     metrics, and a second implementation would be a duplicate capability
+   *   - it reads only `statSync().size`, the registry and the archive markers
+   *
+   * Every outcome is logged, including the boring ones: a watchdog that logs only when it fires is
+   * indistinguishable from one that never runs.
+   */
+  async function checkRotationOverdue() {
+    if (!(c.rotationWatchdogMs > 0)) return
+    const startedAt = Date.now()
+    const firedRows = []
+    let fired = 0
+    let suppressed = 0
+    try {
+      refreshWorkspacesFromDisk()
+      // Session id -> its log file on this machine. Built once per pass; discoverSessions() already
+      // tolerates a missing root and sorts by mtime.
+      const byId = new Map()
+      for (const session of discoverSessions()) byId.set(session.id, session)
+      const archived = archivedSessionIds()
+      const isArchived = (sessionId) => archived.has(sessionId) && !archivedTombstones.has(sessionId)
+
+      // Registered sessions, in registry order: the coordinator first, then workers by role.
+      const registered = []
+      for (const [slug, entry] of Object.entries(workspaces.workspaces ?? {})) {
+        if (entry?.coordinator) registered.push({ slug, sessionId: String(entry.coordinator), role: 'coordinator' })
+        for (const [role, worker] of Object.entries(entry?.workers ?? {})) {
+          if (worker?.sessionId) registered.push({ slug, sessionId: String(worker.sessionId), role: `worker:${role}` })
+        }
+      }
+      const currentIds = new Set(registered.map((row) => row.sessionId))
+
+      // Rotate the ledger forward: expired entries and entries for sessions that are no longer the
+      // registered one both disappear, so a rotated workspace gets a fresh window instead of
+      // inheriting the old session's silence.
+      const cooldowns = pruneCooldownLedger(loadRotationCooldowns(), currentIds, {
+        now: startedAt,
+        cooldownMs: c.rotationWatchdogCooldownMs,
+      })
+
+      const thresholdMB = c.rotationWatchdogMB
+      // Coordinators that cannot be reached: one WARN per workspace per pass, not per session.
+      const unreachable = new Set()
+
+      for (const row of registered) {
+        const session = byId.get(row.sessionId) ?? null
+        const archivedNow = isArchived(row.sessionId)
+        let logBytes = 0
+        let hasLog = false
+        if (session) {
+          try {
+            logBytes = statSync(session.log).size
+            hasLog = true
+          } catch {
+            hasLog = false
+          }
+        }
+        const verdict = classifyRotationCandidate({
+          registered: true,
+          archived: archivedNow,
+          hasLog,
+          logBytes,
+          thresholdMB,
+          cooldownMs: c.rotationWatchdogCooldownMs,
+          lastNotifiedAt: cooldowns[row.sessionId]?.at ?? 0,
+          now: startedAt,
+        })
+        const sizeText = verdict.logMB === null ? '-' : String(verdict.logMB)
+        fileLog(`rotation-watchdog session=${row.sessionId} size=${sizeText} outcome=${verdict.outcome}`)
+        if (verdict.outcome !== 'fire') {
+          if (verdict.outcome === 'cooldown') suppressed += 1
+          continue
+        }
+
+        // Delivery target: that workspace's coordinator, and nobody else. A missing coordinator is
+        // recorded and skipped — quietly delivering to some other session would be worse than a
+        // missed reminder, because the wrong session would act on it.
+        const entry = workspaces.workspaces[row.slug] ?? {}
+        const coordinatorId = entry.coordinator ? String(entry.coordinator) : null
+        if (!coordinatorId) {
+          unreachable.add(row.slug)
+          fileLog(`rotation-watchdog session=${row.sessionId} outcome=coordinator-missing workspace=${row.slug} (no coordinator registered; skipped)`)
+          suppressed += 1
+          continue
+        }
+        if (coordinatorId !== row.sessionId && !byId.has(coordinatorId)) {
+          if (!unreachable.has(row.slug)) {
+            unreachable.add(row.slug)
+            fileLog(
+              `rotation-watchdog workspace=${row.slug} coordinator=${coordinatorId} is not a session on this machine; reminders for this workspace are skipped (never redirected)`,
+            )
+          }
+          suppressed += 1
+          continue
+        }
+
+        const title = sessionIndex[row.sessionId]?.title ?? null
+        const birth = session?.birthtimeMs && session.birthtimeMs > 0 ? session.birthtimeMs : null
+        const ageDays = birth && birth <= startedAt ? (startedAt - birth) / 86_400_000 : null
+        const text = describeRotationNotice({
+          title,
+          sessionId: row.sessionId,
+          role: row.role,
+          logMB: verdict.logMB,
+          thresholdMB,
+          ageDays,
+          now: startedAt,
+          lastNotifiedAt: cooldowns[row.sessionId]?.at ?? 0,
+        })
+        try {
+          await promptWithResume(coordinatorId, text, 'queue')
+          cooldowns[row.sessionId] = { at: startedAt, role: row.role, logMB: verdict.logMB }
+          fired += 1
+          firedRows.push({ sessionId: row.sessionId, role: row.role, logMB: verdict.logMB, lastNotifiedAt: startedAt })
+          fileLog(
+            `rotation-watchdog session=${row.sessionId} size=${sizeText} outcome=fired coordinator=${coordinatorId} workspace=${row.slug}`,
+          )
+        } catch (error) {
+          // Not marked as notified: the reminder did not land, so the next pass should try again
+          // rather than stay silent for a day.
+          suppressed += 1
+          fileLog(`rotation-watchdog session=${row.sessionId} outcome=delivery-failed coordinator=${coordinatorId} error=${error.message}`)
+        }
+      }
+
+      saveRotationCooldowns(cooldowns)
+      state.rotationOverdue = firedRows
+      state.rotationWatchdog = {
+        enabled: true,
+        checkedAt: startedAt,
+        fired: (state.rotationWatchdog?.fired ?? 0) + fired,
+        suppressed: (state.rotationWatchdog?.suppressed ?? 0) + suppressed,
+        lastError: null,
+      }
+    } catch (error) {
+      fileLog(`rotation watchdog failed: ${error.message}`)
+      state.rotationWatchdog = {
+        ...state.rotationWatchdog,
+        enabled: true,
+        checkedAt: startedAt,
+        lastError: String(error?.message ?? error),
+      }
+    }
+  }
+
   function disposeHubWork() {
+
     hubTasks?.stop()
     for (const timer of hubTimers) {
       clearTimeout(timer)

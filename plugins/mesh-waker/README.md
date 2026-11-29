@@ -128,6 +128,9 @@ dsh plugin --profile web add dsh-mesh-waker
 | `unboundDeliveryMode` | `auto-create` | 未绑定 conversation 的处置：`auto-create`（在收件箱工作区建一个会话并绑定，同对话复用）或 `park`（标已读、进 `unbound.jsonl` 等人工绑定） |
 | `unboundAutoCreateMaxPerHour` | `6` | 每小时最多自动建几个会话；超限退回 park 并 WARN。计数持久化在 `unbound-auto-create.json`，重启不清零 |
 | `restartGraceMs` | `300000` | 重启后判定「确实没活过」的宽限期：期间不判 `lost`，期满仍无生命迹象才发回执 |
+| `rotationWatchdogMs` | `21600000` | 轮换看门狗的检查间隔（clamp 0–86400000ms；0 = 关闭；T-mx1lsm37）：定期看已登记会话的日志大小，超过阈值就提醒该工作区的协调者 |
+| `rotationWatchdogMB` | `8` | 会话日志达到多少 MB 算「该轮换了」（clamp 1–10000）。waker 只看得到大小，精确指标归 `session-rotation.mjs` |
+| `rotationWatchdogCooldownMs` | `86400000` | 同一会话在多少毫秒内只提醒一次（持久化，重启不重置） |
 
 ### 限速与节流
 

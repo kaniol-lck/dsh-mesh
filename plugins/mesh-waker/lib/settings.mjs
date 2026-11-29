@@ -50,6 +50,22 @@ export function resolveUnreadWatchdog(config = {}) {
 }
 
 /**
+ * The rotation watchdog (T-mx1lsm37).
+ *
+ * `watchdogMs` 0 disables the timer entirely (and the check returns before touching the disk), so
+ * "off" is a real state rather than a very long interval. `maxMB` is the size at which a session is
+ * worth rotating; it goes through clampDuration for the same reason the unread pair does — the
+ * integer clamp helpers treat 0 as "unset", and here 0 must be able to mean "never fire".
+ */
+export function resolveRotationWatchdog(config = {}) {
+  return {
+    rotationWatchdogMs: clampDuration(config?.rotationWatchdogMs, 21_600_000, 0, 86_400_000),
+    rotationWatchdogMB: clampDuration(config?.rotationWatchdogMB, 8, 1, 10_000),
+    rotationWatchdogCooldownMs: clampDuration(config?.rotationWatchdogCooldownMs, 86_400_000, 0, 30 * 86_400_000),
+  }
+}
+
+/**
  * Next pull delay (contract section 4, items 4 and 5). Pure so tests can pin the
  * transitions: mail moved -> busy cadence, three empty polls -> idle cadence, otherwise
  * the normal cadence; consecutive failures back off 5s * 2^(n-1), capped at 5 minutes.

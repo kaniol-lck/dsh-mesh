@@ -2,7 +2,17 @@
 
 本项目从 0.1.0 开始记录。格式参考 [Keep a Changelog](https://keepachangelog.com/)，版本号遵循 SemVer。
 
-> 最新发布：`0.8.0`（npm `latest`）。
+> 最新发布：`0.9.0`（npm `latest`）。
+
+## [未发布]
+
+### Added
+
+- **轮换看门狗：会话日志超阈值就提醒该工作区的协调者**（T-mx1lsm37，owner 2026-11-29：「能不能让 waker 介入，在该轮换未轮换时投一轮消息提醒，而不是靠自觉」）：之所以一直靠自觉，是因为**没有任何常驻组件在盯**——`l2-scan` 只在任务结算时跑、`session-rotation.mjs` 默认连当前主会话都看不见（`scanLogs:false`）、软信号只是不唤醒任何人的 WARN。waker 是本机唯一常驻组件，所以提醒放在这里。每 `rotationWatchdogMs`（默认 6h）扫一遍注册表里登记的会话（`coordinator` 与 `workers[role]`），日志 ≥ `rotationWatchdogMB`（默认 8MB）就给该工作区的 `coordinator` 投一条提醒。**不自动轮换**（owner 同日明确「只修信号，仍人工执行」）。刻意不越界：不解压日志、不算 turn/压缩次数（那是 `session-rotation.mjs` 的精确指标，重复实现会让同一能力出现两份），只看 `statSync().size`；正文自报依据与局限（`依据=日志大小，不看 turn/压缩次数`）。
+- **防打扰且跨重启生效**（T-mx1lsm37）：同一会话 `rotationWatchdogCooldownMs`（默认 24h）内只提醒一次，冷却**持久化**在 `rotation-watchdog.json`，重启不重置；冷却表双向清理——过期的、以及 sessionId 已不是当前登记会话的（**已轮换就开新窗口**，不能让新会话继承旧会话一天的静默）；投递失败**不**记为已提醒，下一轮重试而不是静默一天。协调者解析不到 → `fileLog` 记账并跳过，**绝不改投别人**（投错人比漏提醒更坏，错的人可能照着执行）。
+- **`/mesh/status` 新增 `rotationOverdue` 与 `rotationWatchdog`**（T-mx1lsm37）：前者是当前超阈值的活跃行，后者 `{enabled, checkedAt, fired, suppressed, lastError}`——`enabled` 让「没有超阈值」与「看门狗根本没跑」可区分，这正是本单要消灭的那种沉默。
+- **`discoverSessions()` 增加 `birthtimeMs`**（T-mx1lsm37）：这是「会话文件存在多久」唯一的廉价线索，用于提醒里的「已 N 天未轮换」；文件系统不报时省略该句而不是编一个数字。
+- 新增配置键 `rotationWatchdogMs` / `rotationWatchdogMB` / `rotationWatchdogCooldownMs`（`rotationWatchdogMs: 0` 关闭整个巡检，且检查在读盘前就返回），已写进 `cordis.patch.example.yml` 与 README 配置表；`check-config-docs` 现 115 键全覆盖。
 
 ## [0.9.0] - 2026-11-28
 
