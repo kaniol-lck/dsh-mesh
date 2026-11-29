@@ -2,7 +2,26 @@
 
 本项目从 0.1.0 开始记录。格式参考 [Keep a Changelog](https://keepachangelog.com/)，版本号遵循 SemVer。
 
-> 最新发布：`0.3.0`。
+> 最新发布：`0.4.0`。
+
+## [0.4.0] - 2026-11-29
+
+### Added
+
+- `mesh` 技能 §18「角色投影」：`POST /mesh/roles` 推「角色 → 当前会话」、`GET /mesh/roles?workspace=<slug>` 读回；
+  写清三态 `live` / `idle` / `unresolved` 的区别（**闲置不是死亡**，判错会让按角色投递对常驻会话全部失效）、
+  `deliverRole` 让入站对话跟着角色接力、解析不到就 park 而不回落收件箱，以及 `sourceUpdatedAt` 必须当
+  不透明字符串存（数值化会让投影永远判过期）。验收看 `/mesh/status` 的 `roleProjection` / `roleHandoffs` /
+  `lastRoleHandoff`。
+- `mesh` 技能 §19「轮换看门狗」：会话日志超过阈值时 waker 会提醒该工作区的协调者；`/mesh/status` 的
+  `rotationOverdue`（当前超阈值的行）与 `rotationWatchdog`（`enabled`/`checkedAt`/`fired`/`suppressed`/`lastError`）
+  怎么读——**空数组不等于看门狗在跑**。收到提醒后的动作是「评估安全点 → 征求 owner 批准 → 执行轮换脚本」，
+  批准是唯一的人工环节。附配置键 `rotationWatchdogMs` / `rotationWatchdogMB` / `rotationWatchdogCooldownMs` /
+  `rotationWatchdogAdvice`。
+
+## [未发布]
+
+暂无变更。
 
 ## [0.3.0] - 2026-11-28
 
