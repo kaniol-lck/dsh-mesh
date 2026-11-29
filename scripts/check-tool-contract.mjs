@@ -45,6 +45,7 @@ const RULES = [
   { id: 'edit-must-differ', re: /old_string and new_string must differ/, need: ['old_string and new_string must differ'] },
   { id: 'edit-multiple-match', re: /old_string matched \d+ times/, need: ['old_string matched N times'] },
   { id: 'write-without-read', re: /without reading it first/, need: ['without reading it first'] },
+  { id: 'write-missing-content', re: /missing required property "content"/, need: ['missing required property "content"'] },
   { id: 'write-parent-path', re: /parent path segment is not a directory/, need: ['parent path segment is not a directory'] },
   { id: 'file-changed', re: /file changed since it was read/, need: ['file changed since it was read'] },
   { id: 'read-not-found', re: /cannot read .*not found|: binary file/, need: ['cannot read'] },

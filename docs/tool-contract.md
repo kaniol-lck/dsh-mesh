@@ -43,6 +43,7 @@
 | `old_string was not found` / `old_string matched N times` | 重新 `read` 逐字复制；仍不唯一就扩大上下文或 `replace_all: true` |
 | `old_string and new_string must differ` | 内容已一致，不要再调 |
 | `without reading it first` | 先 `read` 再 `write` |
+| `invalid arguments: missing required property "content"` | `write` 必带 `file_path` + `content`；连续调用时每个 `write` 都要重写 `content`，别只改 `file_path` |
 | `cannot resolve ... parent path segment is not a directory` | 检查父目录；别写到文件路径下 |
 | `file changed since it was read` | 重新 `read` 再改 |
 | `cannot read ... not found` / `binary file` | 先确认路径（`glob`/`ls`）；二进制别用文本工具 |
