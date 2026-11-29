@@ -478,7 +478,8 @@ test('rotation: the notice states its own evidence and its own limit', async () 
     assert.match(text, /依据=日志大小/)
     assert.match(text, /看不到 turn \/ 压缩次数/)
     assert.match(text, /本仓的会话指标工具/)
-    assert.match(text, /本轮不自动轮换/)
+    assert.match(text, /下一步：评估安全点 → 征求 owner 批准 → 由本会话执行轮换脚本/)
+    assert.doesNotMatch(text, /不自动轮换|仍人工执行/)
     assert.match(text, new RegExp(BIG_WORKER))
     assert.match(text, /worker:waker/)
   } finally {
@@ -568,7 +569,8 @@ test('rotation: the notice names no repo-internal path or command', async () => 
   // And it still says the two things that make it trustworthy: what it measured, and that it did
   // not rotate anything.
   assert.match(text, /依据=日志大小/)
-  assert.match(text, /本轮不自动轮换/)
+  assert.match(text, /批准是唯一的人工环节/)
+  assert.doesNotMatch(text, /不自动轮换|仍人工执行/)
 })
 
 test('rotation: the shipped module carries no .worklog path literal', async () => {
@@ -579,4 +581,89 @@ test('rotation: the shipped module carries no .worklog path literal', async () =
   // Comments may name the design boundary (why the precise metrics live elsewhere); what must not
   // appear is a path a reader could try to execute.
   assert.equal(/node\s+\.worklog/i.test(source), false)
+})
+
+// ── policy wording and the optional advice line (T-mx1nsuk7) ───────────────
+// owner corrected the policy on 2026-11-29: execution is automatic, the session evaluates, and the
+// only human step is approving. The reminder used to say "不自动轮换 / 仍人工执行", which is the
+// opposite — a recipient would have kept waiting for a human to run it. A wrong instruction is
+// worse than a missing one, so the old wording is asserted ABSENT, not merely replaced.
+test('rotation: the notice states the current policy and never the superseded one', async () => {
+  const { describeRotationNotice } = await import('../plugins/mesh-waker/lib/rotation-watchdog.mjs')
+  const text = describeRotationNotice({ sessionId: 'session-x', role: 'worker:waker', logMB: 9.3, thresholdMB: 8 })
+
+  assert.match(text, /下一步：评估安全点 → 征求 owner 批准 → 由本会话执行轮换脚本/)
+  assert.match(text, /批准是唯一的人工环节/)
+  // The superseded policy, in the phrasings the old text used.
+  assert.doesNotMatch(text, /不自动轮换/)
+  assert.doesNotMatch(text, /仍人工执行/)
+  assert.doesNotMatch(text, /只修信号/)
+  // And still no repo path (the previous task's rule), since this edit touched the same string.
+  assert.doesNotMatch(text, /\.worklog/i)
+})
+
+test('rotation: the advice line is absent by default and appended verbatim when set', async () => {
+  const { describeRotationNotice } = await import('../plugins/mesh-waker/lib/rotation-watchdog.mjs')
+  const base = { sessionId: 'session-x', role: 'worker:waker', logMB: 9.3, thresholdMB: 8 }
+
+  // Default: nothing about HOW to rotate. waker must not assume a tool exists on this machine.
+  const plain = describeRotationNotice(base)
+  assert.equal(plain.includes('rotation-copilot'), false)
+  assert.equal(plain.trim().endsWith('（批准是唯一的人工环节）。'), true, `unexpected tail: ${plain.slice(-60)}`)
+
+  // Whitespace-only counts as empty: an accidentally blank config must not add a blank line.
+  assert.equal(describeRotationNotice({ ...base, advice: '   ' }).trim().endsWith('（批准是唯一的人工环节）。'), true)
+  assert.equal(describeRotationNotice({ ...base, advice: null }).includes('\n'), false)
+
+  // Non-empty: appended on its own line, byte-for-byte as given (no rewriting, no prefixing).
+  const advice = 'node some/local/tool.mjs --apply   # 本机专用'
+  const withAdvice = describeRotationNotice({ ...base, advice })
+  assert.equal(withAdvice.endsWith(`\n${advice}`), true, 'the advice must be appended verbatim on its own line')
+  assert.equal(withAdvice.split('\n').length, 2)
+  assert.match(withAdvice, /本机专用/)
+})
+
+test('rotation: the configured advice reaches the delivered notice', async () => {
+  const h = await startHarness({
+    sessions: [
+      { id: COORDINATOR },
+      { id: BIG_WORKER, mb: 2 },
+    ],
+    registry: registryWith({ coordinator: COORDINATOR, workers: { waker: BIG_WORKER } }),
+    config: {
+      rotationWatchdogMs: 250,
+      rotationWatchdogMB: 1,
+      rotationWatchdogAdvice: 'node ./run-rotation.mjs --apply',
+    },
+  })
+  try {
+    const notice = await waitFor(() => h.state.prompts.find((prompt) => prompt.sessionId === COORDINATOR))
+    assert.ok(notice, 'the reminder must be delivered')
+    const text = notice.text ?? JSON.stringify(notice)
+    assert.match(text, /node \.\/run-rotation\.mjs --apply/)
+    assert.match(text, /批准是唯一的人工环节/)
+  } finally {
+    h.close()
+  }
+})
+
+test('rotation: with no advice configured the delivered notice carries no command', async () => {
+  const h = await startHarness({
+    sessions: [
+      { id: COORDINATOR },
+      { id: BIG_WORKER, mb: 2 },
+    ],
+    registry: registryWith({ coordinator: COORDINATOR, workers: { waker: BIG_WORKER } }),
+    config: { rotationWatchdogMs: 250, rotationWatchdogMB: 1 },
+  })
+  try {
+    const notice = await waitFor(() => h.state.prompts.find((prompt) => prompt.sessionId === COORDINATOR))
+    assert.ok(notice)
+    const text = notice.text ?? JSON.stringify(notice)
+    // The default deployment supplies no command, and waker invents none.
+    assert.doesNotMatch(text, /node \S+\.m?js/i)
+    assert.equal(text.includes('\n'), false, 'no trailing advice line when the config is empty')
+  } finally {
+    h.close()
+  }
 })

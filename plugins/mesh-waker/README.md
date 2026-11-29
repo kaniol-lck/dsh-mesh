@@ -131,6 +131,7 @@ dsh plugin --profile web add dsh-mesh-waker
 | `rotationWatchdogMs` | `21600000` | 轮换看门狗的检查间隔（clamp 0–86400000ms；0 = 关闭；T-mx1lsm37）：定期看已登记会话的日志大小，超过阈值就提醒该工作区的协调者 |
 | `rotationWatchdogMB` | `8` | 会话日志达到多少 MB 算「该轮换了」（clamp 1–10000）。waker 只看得到大小，精确指标归 `session-rotation.mjs` |
 | `rotationWatchdogCooldownMs` | `86400000` | 同一会话在多少毫秒内只提醒一次（持久化，重启不重置） |
+| `rotationWatchdogAdvice` | `''` | 追加到轮换提醒末尾的一行提示，供部署方填**本机**的轮换命令；默认空 = 不追加。waker 不含任何仓库路径（那会漂），也不假设工具存在（T-mx1nsuk7）|
 
 ### 限速与节流
 

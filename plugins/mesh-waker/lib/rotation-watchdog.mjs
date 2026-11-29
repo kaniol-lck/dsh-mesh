@@ -75,16 +75,27 @@ export function describeRotationNotice({
   ageDays = null,
   now = Date.now(),
   lastNotifiedAt = 0,
+  advice = '',
 } = {}) {
   const label = title ? `「${title}」` : '（无标题）'
   const rolePart = role ? `, ${role}` : ''
   const agePart = Number.isFinite(ageDays) && ageDays >= 0 ? `，已 ${Math.max(0, Math.round(ageDays))} 天未轮换` : ''
   const repeat = Number(lastNotifiedAt) > 0 ? `（上次提醒 ${describeAge(now - Number(lastNotifiedAt))} 前）` : ''
+  // The advice line is appended verbatim when the deployment supplies one. It exists because the
+  // rotation CLI differs per machine and workspace: waker must not assume a tool exists, and it
+  // must not carry a path that could drift. Empty (the default) means "say nothing about how".
+  const adviceLine = String(advice ?? '').trim() ? `\n${advice}` : ''
   return (
     `[轮换提醒] ${label}（${sessionId}${rolePart}）日志 ${logMB}MB ≥ 阈值 ${thresholdMB}MB${agePart}${repeat}。` +
     '依据=日志大小（waker 只看得到日志体积，看不到 turn / 压缩次数）。' +
     '精确指标请用本仓的会话指标工具。' +
-    '本轮不自动轮换：owner 2026-11-29 决定只修信号、仍人工执行。'
+    // Policy as of owner's 2026-11-29 correction: execution is automatic, the session evaluates,
+    // and the only human step is approving. The earlier text said the opposite (that rotating was
+    // manual and the signal had only just been fixed), so a recipient following it would have kept
+    // waiting for a human to run the rotation. The stale wording is deliberately not reproduced
+    // here: a grep for it should only ever find this kind of explanation, never a live string.
+    '下一步：评估安全点 → 征求 owner 批准 → 由本会话执行轮换脚本（批准是唯一的人工环节）。' +
+    adviceLine
   )
 }
 

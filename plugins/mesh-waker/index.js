@@ -4430,6 +4430,8 @@ export function apply(ctx, config) {
           ageDays,
           now: startedAt,
           lastNotifiedAt: cooldowns[row.sessionId]?.at ?? 0,
+          // Deployment-supplied execution hint; empty by default so waker never invents one.
+          advice: c.rotationWatchdogAdvice,
         })
         try {
           await promptWithResume(coordinatorId, text, 'queue')

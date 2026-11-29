@@ -55,3 +55,7 @@
         rotationWatchdogMs: 21600000
         rotationWatchdogMB: 8
         rotationWatchdogCooldownMs: 86400000
+        # Optional one-line hint appended to the reminder, for the rotation command that is
+        # right for THIS machine. Empty by default: waker must not assume a tool exists, and it
+        # carries no repo path of its own (those drift). Fill it in cordis.patch.yml if wanted.
+        rotationWatchdogAdvice: ''

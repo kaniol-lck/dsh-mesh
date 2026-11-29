@@ -58,10 +58,17 @@ export function resolveUnreadWatchdog(config = {}) {
  * integer clamp helpers treat 0 as "unset", and here 0 must be able to mean "never fire".
  */
 export function resolveRotationWatchdog(config = {}) {
+  // The advice line is a STRING, not a duration, and it is kept verbatim: a deployment fills in
+  // whatever command is right for that machine, and waker must not rewrite it. Empty (the default)
+  // means the notice says nothing about how to rotate — waker cannot assume a tool exists and must
+  // not carry a path that could drift (T-mx1nsuk7).
+  const rawAdvice = config?.rotationWatchdogAdvice
+  const advice = rawAdvice === undefined || rawAdvice === null ? '' : String(rawAdvice)
   return {
     rotationWatchdogMs: clampDuration(config?.rotationWatchdogMs, 21_600_000, 0, 86_400_000),
     rotationWatchdogMB: clampDuration(config?.rotationWatchdogMB, 8, 1, 10_000),
     rotationWatchdogCooldownMs: clampDuration(config?.rotationWatchdogCooldownMs, 86_400_000, 0, 30 * 86_400_000),
+    rotationWatchdogAdvice: advice,
   }
 }
 

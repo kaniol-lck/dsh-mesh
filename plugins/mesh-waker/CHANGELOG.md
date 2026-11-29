@@ -14,6 +14,11 @@
 - **`discoverSessions()` 增加 `birthtimeMs`**（T-mx1lsm37）：这是「会话文件存在多久」唯一的廉价线索，用于提醒里的「已 N 天未轮换」；文件系统不报时省略该句而不是编一个数字。
 - 新增配置键 `rotationWatchdogMs` / `rotationWatchdogMB` / `rotationWatchdogCooldownMs`（`rotationWatchdogMs: 0` 关闭整个巡检，且检查在读盘前就返回），已写进 `cordis.patch.example.yml` 与 README 配置表；`check-config-docs` 现 115 键全覆盖。
 
+### Changed
+
+- **轮换提醒的政策表述更正：执行自动、会话评估、人工只批准**（T-mx1nsuk7，owner 2026-11-29 更正原话「执行还是应该自动执行的，有轮换脚本，会话进行评估，人工做的是批准」）：提醒结尾原写「本轮不自动轮换：owner 2026-11-29 决定只修信号、仍人工执行」，这与现行政策**相反**——收件人读到的是已被推翻的旧决定，会继续按「等人来跑」处理。现改为「下一步：评估安全点 → 征求 owner 批准 → 由本会话执行轮换脚本（批准是唯一的人工环节）」。单测不仅断言新句在，还断言旧措辞**不在**（措辞写错比缺一句更坏，因为它是主动的错误指引），并且沿用上一单的规则：模块源码里不得出现旧措辞字面量与会漂的仓库路径。
+- 新增配置键 `rotationWatchdogAdvice`（默认 `''`，T-mx1nsuk7）：非空时作为一行**原样**追加到提醒末尾，供部署方填**本机**的轮换执行命令；默认空 = 不追加。存在的原因是轮换 CLI 因机因工作区而异（这台机器有一个评估+执行的薄壳，别的机器不一定有），waker 不该假设工具存在、也不该携带会漂的路径。已写进 `cordis.patch.example.yml` 与 README 配置表，`check-config-docs` 现 116 键全覆盖。
+
 ### Fixed
 
 - **修掉轮换提醒里那条跑不通的命令**（T-mx1mvxy6，协调 2026-11-29 验收发现）：`a0bb40d` 的提醒正文以「精确指标跑 `node .worklog/bin/session-rotation.mjs --json`」结尾，而**该路径不存在**（真实位置在 `.worklog/ops/tools/`），收件人照做第一步就 `MODULE_NOT_FOUND`——一条不可执行的「可执行建议」比不给建议更糟，会让人以为工具坏了。**更该修的是为什么会写错**：waker 硬编了仓库内部路径，违反 2026-11-28 刚定的「waker 与 `.worklog` 解耦」（角色投影走 `workspaces.json` 而不读账本正是同一原则），而且 `.worklog/ops/tools/` 属 ops、随时会搬。现改为中性表述「精确指标请用本仓的会话指标工具」——收件人本来就知道自己仓里的工具在哪，不需要 waker 教。**没有**改成 `.worklog/ops/tools/session-rotation.mjs`（那只是把一个会漂的路径换成另一个会漂的路径），也不新增配置键（协调已认可首选方案）。新增两条防回归断言：提醒正文与模块源码都不得出现 `.worklog/`、`session-rotation` 或任何形如 `node xxx.mjs` 的可执行建议。
