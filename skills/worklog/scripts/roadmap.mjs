@@ -1101,7 +1101,7 @@ function hasFailingCheck(checkResults) {
   return false
 }
 
-async function checkRoadmap(roadmapPath, htmlPath, entries, generatedAt, hash, version, gates, sourceLabel, features, checkResults, failOnCheck) {
+async function checkRoadmap(roadmapPath, htmlPath, entries, generatedAt, hash, version, gates, sourceLabel, features, checkResults, failOnCheck, skipHtmlCheck = false) {
   if (version && version.packageVersion && version.value !== version.packageVersion) {
     console.error(`ERROR: version drift: ${version.key}=${version.value} vs package.json=${version.packageVersion}`)
     console.error('align the version constant and package.json before checking the ROADMAP block')
@@ -1114,7 +1114,7 @@ async function checkRoadmap(roadmapPath, htmlPath, entries, generatedAt, hash, v
   const expected = stripGenerated(buildSegment(entries, generatedAt, hash, version, gates, sourceLabel, features, checkResults))
   if (actual === expected) {
     console.log(`OK: ROADMAP auto section matches todo (${entries.length} items)`)
-    await warnIfHtmlStale(htmlPath, hash)
+    if (!skipHtmlCheck) await warnIfHtmlStale(htmlPath, hash)
     warnIfDemotedInProgress(entries)
     warnIfGateMisses(entries, gates)
     if (failOnCheck && hasFailingCheck(checkResults)) {
@@ -1231,7 +1231,7 @@ async function main() {
   }
 
   if (options.mode === 'check') {
-    await checkRoadmap(roadmapPath, htmlPath, entries, generatedAt, hash, version, gates, sourceLabel, features, checkResults, options.failOnCheck)
+    await checkRoadmap(roadmapPath, htmlPath, entries, generatedAt, hash, version, gates, sourceLabel, features, checkResults, options.failOnCheck, options.noHtml)
     return
   }
 
