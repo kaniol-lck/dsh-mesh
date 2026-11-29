@@ -5,7 +5,8 @@
     python scripts/release.py --promote       # move the published version to latest
     python scripts/release.py --preflight     # check only, publish nothing
     python scripts/release.py --check-versions  # dev-mode version/changelog consistency
-    python scripts/release.py --assert-released # strict: unreleased section gone + released heading present
+    python scripts/release.py --assert-released # strict: [未发布] empty + released heading present
+    python scripts/release.py --selftest        # self-check the [未发布] judgement (no repo writes)
 
 Rules this script enforces (learned the hard way):
   * node --check on both halves of the plugin;
@@ -14,7 +15,10 @@ Rules this script enforces (learned the hard way):
   * no .npmrc may live inside the repository — npm is pointed at a temp userconfig;
   * version consistency: HUB_VERSION == hub/package.json, hub/CHANGELOG.md has a
     `## [<version>] - YYYY-MM-DD` section for it, and the waker CHANGELOG has an
-    entry for the plugin version being released;
+    entry for the plugin version being released. An `## [未发布]` section with **no
+    real entries** (empty, or only 「暂无变更。」) is the post-release steady state and
+    does not block: treating the heading itself as unreleased work made every
+    post-release `--preflight` red;
   * publishing goes to the `next` dist-tag first; `latest` is promoted by hand after the
     local link install has booted once and the plugin was seen working for a turn.
 """
@@ -69,33 +73,58 @@ def read_json(path: Path):
 
 
 RELEASED_HEADING = re.compile(r"^## \[(\d+\.\d+\.\d+)\]")
+UNRELEASED_HEADING = "## [未发布]"
+EMPTY_MARKER = "暂无变更"
+BULLET = re.compile(r"^[-*]\s+\S")
+
+
+def unreleased_body(lines: list[str]):
+    """Body lines of `## [未发布]`, or None when the section is absent."""
+    for index, line in enumerate(lines):
+        if line.strip() != UNRELEASED_HEADING:
+            continue
+        body = []
+        for line in lines[index + 1 :]:
+            if line.startswith("## "):
+                break
+            body.append(line)
+        return body
+    return None
+
+
+def count_unreleased_entries(lines: list[str]) -> int:
+    """How many real bullets the `[未发布]` section holds.
+
+    An empty section — or one whose only text is 「暂无变更。」 — counts as zero, because
+    that is the post-release steady state the runbook asks for (§六.5): a released version
+    keeps an empty placeholder section above it. Treating "the heading exists" as "there is
+    unreleased work" made every post-release preflight red and blocked hub deploys.
+
+    Kept byte-for-byte consistent with `scripts/check-release-coverage.mjs`
+    (`unreleasedEntryCount`): only `- `/`* ` bullets count, and the empty marker wins over
+    any other line in the section.
+    """
+    body = unreleased_body(lines)
+    if body is None:
+        return 0
+    if any(EMPTY_MARKER in line for line in body):
+        return 0
+    return sum(1 for line in body if BULLET.match(line.strip()))
 
 
 def changelog_state(path: Path):
-    """Return (latest_released, has_unreleased_section, unreleased_has_content) or None when missing."""
+    """Return (latest_released, has_unreleased_section, unreleased_entry_count) or None."""
     if not path.exists():
         return None
-    text = path.read_text(encoding="utf-8")
+    lines = path.read_text(encoding="utf-8").splitlines()
     latest = None
-    has_unreleased = "## [未发布]" in text
-    content = False
-    lines = text.splitlines()
-    for index, line in enumerate(lines):
+    for line in lines:
         match = RELEASED_HEADING.match(line)
-        if match and latest is None:
+        if match:
             latest = match.group(1)
             break
-    if has_unreleased:
-        start = next(i for i, line in enumerate(lines) if line.strip() == "## [未发布]")
-        for line in lines[start + 1 :]:
-            if line.startswith("## "):
-                break
-            stripped = line.strip()
-            if not stripped or "暂无变更" in stripped:
-                continue
-            content = True
-            break
-    return latest, has_unreleased, content
+    has_unreleased = any(line.strip() == UNRELEASED_HEADING for line in lines)
+    return latest, has_unreleased, count_unreleased_entries(lines)
 
 
 def semver_compare(left: str, right: str) -> int:
@@ -109,7 +138,10 @@ def semver_compare(left: str, right: str) -> int:
 
 def check_axis(label: str, path: Path, version, release_mode: bool) -> int:
     """Dev mode is lenient (unreleased-ahead is fine); release mode demands a released heading."""
-    rel = path.relative_to(ROOT).as_posix()
+    try:
+        rel = path.relative_to(ROOT).as_posix()
+    except ValueError:  # selftest uses temp files outside ROOT
+        rel = str(path)
     if version is None:
         print(f"   FAIL {label}: package metadata has no version")
         return 1
@@ -117,16 +149,21 @@ def check_axis(label: str, path: Path, version, release_mode: bool) -> int:
     if state is None:
         print(f"   FAIL MISSING: {rel} (required before a release)")
         return 1
-    latest, has_unreleased, unreleased_content = state
+    latest, has_unreleased, unreleased_entries = state
     suffix = "（release check）" if release_mode else ""
 
     if release_mode:
-        if has_unreleased:
-            detail = "仍有内容" if unreleased_content else "仍存在"
-            print(f"   FAIL {label}: [未发布] {detail}{suffix} - rename it to ## [{version}] - YYYY-MM-DD before releasing")
+        # An empty [未发布] is the post-release steady state (runbook §六.5), not unreleased
+        # work: only real bullets block a release. Same rule as check-release-coverage.mjs.
+        if unreleased_entries:
+            print(
+                f"   FAIL {label}: [未发布] 仍有 {unreleased_entries} 条内容{suffix}"
+                f" - rename it to ## [{version}] - YYYY-MM-DD before releasing"
+            )
             return 1
         if latest == version:
-            print(f"   PASS {label}: released heading ## [{version}] present{suffix}")
+            note = "，[未发布] 为空" if has_unreleased else ""
+            print(f"   PASS {label}: released heading ## [{version}] present{note}{suffix}")
             return 0
         print(f"   FAIL {label}: no released heading ## [{version}] (latest is {latest}){suffix}")
         return 1
@@ -142,8 +179,11 @@ def check_axis(label: str, path: Path, version, release_mode: bool) -> int:
         print(f"   FAIL {label}: version regression {version} < latest released {latest}")
         return 1
     if comparison == 0:
-        if unreleased_content:
-            print(f"   WARN {label}: {version} is released but [未发布] already has content - time to cut a version?")
+        if unreleased_entries:
+            print(
+                f"   WARN {label}: {version} is released but [未发布] already has "
+                f"{unreleased_entries} item(s) - time to cut a version?"
+            )
         else:
             print(f"   PASS {label}: {version} matches the latest released heading")
         return 0
@@ -159,8 +199,9 @@ def version_checks(release_mode: bool = False) -> int:
     """Guard the release sources of truth: versions and changelog state.
 
     Development mode accepts a package version that is ahead of the last released
-    heading as long as [未发布] exists; release mode is strict and demands that the
-    version has its own released heading and that [未发布] is gone.
+    heading as long as [未发布] exists; release mode demands that the version has its
+    own released heading and that [未发布] holds **no real entries** — an empty section
+    (or 「暂无变更。」) is the post-release steady state, not unreleased work.
     """
     failures = 0
     print("\n== version consistency" + (" (release)" if release_mode else ""))
@@ -182,6 +223,51 @@ def version_checks(release_mode: bool = False) -> int:
     waker_version = waker_pkg.get("version") if isinstance(waker_pkg, dict) else None
     failures += check_axis("waker", PLUGIN_CHANGELOG, waker_version, release_mode)
     return failures
+
+def selftest() -> int:
+    """Exercise the [未发布] judgement on temp files. Writes nothing inside the repo."""
+    cases = [
+        (
+            "empty section",
+            "# C\n\n## [未发布]\n\n## [1.0.0] - 2026-01-01\n\n### Added\n\n- x\n",
+            0,
+        ),
+        (
+            "only 暂无变更。",
+            "# C\n\n## [未发布]\n\n暂无变更。\n\n## [1.0.0] - 2026-01-01\n\n### Added\n\n- x\n",
+            0,
+        ),
+        (
+            "whitespace only",
+            "# C\n\n## [未发布]\n\n   \n\n## [1.0.0] - 2026-01-01\n\n### Added\n\n- x\n",
+            0,
+        ),
+        (
+            "one real bullet",
+            "# C\n\n## [未发布]\n\n- 真的还没发。\n\n## [1.0.0] - 2026-01-01\n",
+            1,
+        ),
+        (
+            "a paragraph is not an entry (matches the .mjs gate)",
+            "# C\n\n## [未发布]\n\n这是一段说明，不是条目。\n\n## [1.0.0] - 2026-01-01\n",
+            0,
+        ),
+        (
+            "no [未发布] at all",
+            "# C\n\n## [1.0.0] - 2026-01-01\n\n### Added\n\n- x\n",
+            0,
+        ),
+    ]
+    failures = 0
+    print("\n== release selftest ([未发布] judgement)")
+    for label, text, expected in cases:
+        got = count_unreleased_entries(text.splitlines())
+        ok = got == expected
+        failures += 0 if ok else 1
+        print(f"   {'PASS' if ok else 'FAIL'} {label}: entries={got} expected={expected}")
+    print("\n== selftest:", "PASS" if failures == 0 else f"FAIL ({failures})")
+    return 0 if failures == 0 else 1
+
 
 def preflight() -> int:
     failures = version_checks(release_mode=True)
@@ -261,10 +347,13 @@ def main(argv=None) -> int:
     parser.add_argument("--promote", action="store_true", help="point latest at the current version")
     parser.add_argument("--preflight", action="store_true", help="run the gate only")
     parser.add_argument("--check-versions", action="store_true", help="version/changelog consistency only (development mode: unreleased-ahead is fine)")
-    parser.add_argument("--release", action="store_true", help="with --check-versions: strict release mode (unreleased section gone, released heading present)")
+    parser.add_argument("--release", action="store_true", help="with --check-versions: strict release mode ([未发布] must hold no real entries; released heading required)")
     parser.add_argument("--assert-released", action="store_true", help="alias for --check-versions --release")
+    parser.add_argument("--selftest", action="store_true", help="self-check the [未发布] judgement on in-memory fixtures, then exit (no writes)")
     args = parser.parse_args(argv)
 
+    if args.selftest:
+        return selftest()
     if args.promote:
         return promote()
     if args.assert_released:
