@@ -1,3 +1,4 @@
+#!/usr/bin/env node
 /**
  * dsh-mesh — LAN agent mesh hub.
  *
