@@ -2,7 +2,14 @@
 
 本项目从 0.1.0 开始记录。格式参考 [Keep a Changelog](https://keepachangelog.com/)，版本号遵循 SemVer。
 
-> 最新发布：`0.10.0`（npm `latest`）。
+> 最新发布：`0.10.1`（尚未发布）。
+
+## [0.10.1] - 2026-11-30
+
+### Fixed
+
+- **轮换提醒不该指挥另一个工作区做它没有的事**（T-502，util4freesub 协调会话实测反馈）：该工作区收到 `[轮换提醒]`（`fired:1`，`logMB 8.3 ≥ 8`）后报告「轮换脚本不存在」——**它没有判断错**，那个仓里全递归搜 `rotate-session*` 零命中（探测已发布、执行器未发布，后者由 T-501 处理）。根因是措辞：正文写「精确指标请用**本仓的**会话指标工具」「由本会话执行**轮换脚本**」，对非 dsh-mesh 工作区而言「本仓」里根本没有这东西，于是**一个发布缺口被措辞放大成了一次误导**。此前只做到「不主动给路径」（知道路径会漂），没做到「工具不存在时把话说清楚」——**这两件事是不同的保证**。现改为条件式两分支：有执行器 → 「精确指标请用本工作区自带的轮换工具。下一步：评估安全点 → 征求 owner 批准 → 执行轮换脚本（批准是唯一的人工环节）」；无执行器（或未知）→ 「本机未见轮换脚本，精确指标无从获取。下一步：评估安全点 → 报告 owner「本工作区无轮换脚本」，**不要假装已轮换**」。`describeRotationNotice` 新增可选入参 `tool: { available, command? }`，配置的 `rotationWatchdogAdvice` 仍然优先于探测到的命令（部署方要包一层审批/额外参数时保留控制权）。「依据=日志大小 / 只看得到日志体积」的局限声明两分支都保留。
+- **把「配置缺失」与「工具缺失」从沉默变成状态字段**（T-502）：`/mesh/status.rotationWatchdog` 新增 `adviceConfigured`（`rotationWatchdogAdvice` 是否非空）与 `toolAvailable`（本机能否定位轮换执行器，探测顺序 `<工作区 cwd>/.worklog/bin/rotate-session.mjs` → `.worklog/bin/rotate.mjs` → 已装 skills 里的 `rotate-session.mjs`）。**只增字段，不改已有字段语义**。动因：这两类「缺失」此前都表现为「提醒里没有命令」，没人分得清是没配、没装、还是 bug——与 §19「『没有超阈值』与『看门狗根本没跑』必须能区分」同一条原则。
 
 ## [0.10.0] - 2026-11-29
 
@@ -34,6 +41,7 @@
 - **`/mesh/status` 新增 `roleProjection` 与 `roleHandoffs`**（T-mwzvjvwz）：`roleProjection` 为当前工作区的 `{workspace, sourceUpdatedAt, pushedAt, roles, unresolved}`（没有投影时全 0，**字段恒在**，让「没有投影」与「字段缺失」可区分）；`roleHandoffs` 是累计接力次数，便于验收时确认它真的发生过；`lastRoleHandoff` 记最后一次改绑的 `{conversation, role, from, to, at}`。
 - **修复两个在实现中被测试抓到的真缺陷**（T-mwzvjvwz）：① `normalizeWorkspaceEntry` 是白名单，`roleSessions`/`roleProjection` 不加进去就会出现「写进去、下一次读取时静默丢掉」——投影类数据最坏的失败形态，因为它看起来像已生效；② `pushedAt` 必须由落盘方按「本机何时听到」打时间戳，照抄请求会把每行留成 0，而调用方的 `since` 是「角色何时换手」的另一件事，混用会让重发的旧投影看起来像新轮换。
 - **配置表补齐三行**（T-mwzvjvwz）：`unboundDeliveryMode`、`unboundAutoCreateMaxPerHour`（T-mwzfxyb7 引入但未入表）与 `restartGraceMs`（更早遗漏）。`check-config-docs` 现为 112 键全覆盖、`NOT-IN-TABLE 0`。
+
 
 ## [未发布]
 
