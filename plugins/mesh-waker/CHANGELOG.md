@@ -6,7 +6,9 @@
 
 ## [未发布]
 
-暂无变更。
+### Fixed
+
+- **设置页的版本横幅说错了生效条件**（T-503）：横幅原文写「重启 DSH 后生效」，但 `@deepseek-ai/dsh-hmr` 的 README 明确说 profile 重组（HMR 的 profile watch 与 Plugin Manager 都会触发）会替换「加载文件已变化」的插件，**覆盖 `node_modules` 下的包与 `link:` 包的目标目录**，因此原地变更的包「takes effect without a restart at the next such recomposition」。waker 正是以 `link:` 装入 profile 的，真实要求是**触发一次重组**（改一次 profile patch，或在插件页做一次操作），重启只是运行时无法替换模块时的兜底（如 packed worker）。文案改为条件式表述；`README.md` 安装段同步更新。
 
 ## [0.10.1] - 2026-11-30
 

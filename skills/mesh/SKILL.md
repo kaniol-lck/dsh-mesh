@@ -289,7 +289,7 @@ dsh 启动约 12 秒后，插件自动扫一次未读并唤醒（跳过 `no_repl
    ```
    mcp__mesh__mesh_send({ to: "*", subject: "插件更新 0.3.0 (f89073fb)",
                body: "变更：… 取包：<HUB-SHARE>/_handoff/mesh-waker-handoff.tar.gz
-                     （sha256 6e2bdb3b…） 步骤：解包→覆盖 index.js/client.js/package.json→重启 dsh→自检
+                     （sha256 6e2bdb3b…） 步骤：解包→覆盖 index.js/client.js/package.json→触发一次 profile 重组（改一次 cordis.patch.yml 或在插件页操作；默认无需重启）→自检
                      回执：更新完回一条 no_reply:true 的消息" })
    ```
 

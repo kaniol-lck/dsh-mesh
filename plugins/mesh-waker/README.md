@@ -27,7 +27,7 @@ dsh plugin --profile web add dsh-mesh-waker
 | 形态 | 谁用 | 安装方式 | 改动如何生效 |
 |---|---|---|---|
 | 发布态 | 外部用户 | `dsh plugin add dsh-mesh-waker` | 重新 `npm install` / 升级版本 |
-| 开发态 | 维护本仓库的人 | DSH profile 的 `node_modules/@local/dsh-mesh-waker` **link** 到本机 checkout | 同步文件 + 重启 DSH |
+| 开发态 | 维护本仓库的人 | DSH profile 的 `node_modules/@local/dsh-mesh-waker` **link** 到本机 checkout | 同步文件 → 触发一次 profile 重组（一般无需重启，见下） |
 
 **为什么开发态要 link**：npm 安装的是 registry 上的版本，改本地 checkout 不会影响已安装副本；link 让 profile 直接加载 checkout 里的文件，才能边改边验。
 
@@ -35,11 +35,13 @@ dsh plugin --profile web add dsh-mesh-waker
 
 1. **同步文件**：把 `plugins/mesh-waker/` 下的 `index.js`、`client.js`、`locale/*`、`icon.svg`、`README/CHANGELOG` 复制到 `<link-target>`（Windows 示例：`Copy-Item "<checkout>\plugins\mesh-waker\index.js" "<link-target>\index.js" -Force`）；
 2. **保护 link 目标的 `package.json`**：`name` 必须是 `@local/dsh-mesh-waker`，`dsh.bundle.patch` 必须是 `./cordis.patch.yml`。**不要用仓库的 `package.json` 覆盖它**——覆盖后宿主会按 npm 形态解析，插件加载失败、客户端也可能崩；
-3. **重启 DSH 并确认**：`curl http://127.0.0.1:8795/mesh/status`，`pluginVersions.process` 应等于新版本；若 `stale=true`，说明文件已换但进程还跑旧代码。
+3. **触发一次 profile 重组并确认**：改一次 `cordis.patch.yml`（存盘即可），或在插件页做一次操作；随后 `curl http://127.0.0.1:8795/mesh/status`，`pluginVersions.process` 应等于新版本。
+
+> **关于「要不要重启」**：`@deepseek-ai/dsh-hmr` 的 README 写明，profile 重组会替换「加载文件已在磁盘上变化」的插件，**覆盖 `node_modules` 下安装的包与 `link:` 包的目标目录**，因此原地变更的包「takes effect without a restart at the next such recomposition」。所以默认**不需要重启**；只有当运行时无法替换模块（例如不暴露 Node loader 内部接口的 packed worker）时才需重启。浏览器侧的 `client.js` 按需从磁盘读取，改完刷新一次页面即可。
 
 **常见故障**：
 
-- `process` 版本没变 → 没重启 DSH，或状态里 `stale=true` 说明进程仍是旧的；
+- `process` 版本没变 → 没触发重组（只同步了文件），或状态里 `stale=true` 说明进程仍是旧的；
 - 插件完全不加载、8795 无响应 → 先查 profile 的 cordis patch 里是否有 `disabled: true` 的 waker 条目，再查 `<link-target>/package.json` 的 `exports` 是否包含 `./package.json` 与 `./cordis.patch.yml`（缺了会 `ERR_PACKAGE_PATH_NOT_EXPORTED`）；
 - 开发态与发布态混淆 → 对照上表：`@local/dsh-mesh-waker` 是 link 的开发态，`dsh-mesh-waker` 是 npm 发布态，两者可共存但加载的是不同副本。
 

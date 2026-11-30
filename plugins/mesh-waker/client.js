@@ -70,19 +70,27 @@ const MESH_WAKER_ID = (() => {
 // Version drift notice for the settings page: the disk copy was updated but the running
 // process still serves the old code. Empty string means "render nothing", so a healthy
 // install stays quiet instead of showing a permanent banner.
+//
+// 2026-11-30（T-503）：原来这里写「重启 DSH 后生效」——与 dsh-hmr 的实际行为不符。
+// 该包 README「Use this package」明确写道：profile 重组（HMR 的 profile watch 与 Plugin
+// Manager 都会触发）会替换「加载文件在磁盘上已变化」的插件，**覆盖 node_modules 下安装的
+// 包与 link: 包的目标目录**，因此原地变更的包「takes effect without a restart at the next
+// such recomposition」。waker 正是以 link: 方式装进 profile 的，所以真实要求是「触发一次
+// 重组」（改一次 profile patch，或在插件页做一次操作），而不是重启宿主。
+// 重启仍是兜底：packed worker 之类不暴露 Node loader 内部接口的运行时无法替换模块。
 function staleVersionNotice(status) {
   const versions = status && status.pluginVersions
   if (!versions || versions.stale !== true) return ''
   const disk = versions.disk || '?'
   const process = versions.process || '?'
   // A version bump is the loud case; a same-version code change is the quiet one that used
-  // to stay invisible (T-284). Say which one so the user knows why a restart is needed.
+  // to stay invisible (T-284). Say which one so the user knows why a reload is needed.
   if (versions.codeStale === true && versions.versionStale !== true) {
-    // T-339: name the changed files so "restart to apply" is actionable.
+    // T-339: name the changed files so "reload to apply" is actionable.
     const changed = Array.isArray(versions.codeDiff) && versions.codeDiff.length ? '（' + versions.codeDiff.slice(0, 3).join('、') + (versions.codeDiff.length > 3 ? ' 等' : '') + '）' : ''
-    return `检测到磁盘代码已更新${changed}（版本仍为 ${process}）—— 重启 DSH 后生效`
+    return `检测到磁盘代码已更新${changed}（进程仍跑 ${process}）—— 触发一次 profile 重组即生效（改一次配置或在插件页点一下），无需重启；运行时无法替换模块时才需重启`
   }
-  return `检测到磁盘版本 ${disk}，进程版本 ${process} —— 重启 DSH 后生效`
+  return `检测到磁盘版本 ${disk}，进程版本 ${process} —— 触发一次 profile 重组即生效，无需重启；运行时无法替换模块时才需重启`
 }
 
 /** Human label for a task-registry status (pending -> started -> settled, plus terminal). */
