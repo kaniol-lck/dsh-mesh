@@ -5,7 +5,7 @@ import os from 'node:os'
 import path from 'node:path'
 import test from 'node:test'
 import { fileURLToPath } from 'node:url'
-import { collectCoverage, commitsTouching, compareSemver, fileDeferral, latestTag, unreleasedEntryCount } from '../scripts/check-release-coverage.mjs'
+import { collectCoverage, commitsTouching, compareSemver, fileDeferral, isBookkeepingCommit, latestTag, unreleasedEntryCount } from '../scripts/check-release-coverage.mjs'
 
 const SCRIPT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..', 'scripts', 'check-release-coverage.mjs')
 
@@ -53,6 +53,23 @@ test('coverage: commits touching the directory after the tag are counted', () =>
   const dir = fixture()
   assert.equal(commitsTouching(dir, 'plugins/mesh-waker', 'waker-0.1.0'), 1)
   assert.equal(commitsTouching(dir, 'hub', 'waker-0.1.0'), 0)
+})
+
+test('coverage: a post-release banner edit is bookkeeping, not unreleased work', () => {
+  const dir = fixture()
+  // 现状：tag 之后有一个真提交（fixture 造）+ 一个只改「最新发布」横幅的收尾提交。
+  const changelogPath = path.join(dir, 'plugins/mesh-waker', 'CHANGELOG.md')
+  const before = '# Changelog\n\n> 最新发布：`0.1.0`（尚未发布）。\n\n## [未发布]\n\n暂无变更。\n\n## [0.1.0] - 2026-01-01\n\n### Added\n\n- x\n'
+  writeFileSync(changelogPath, before, 'utf8')
+  git(dir, ['add', '.'])
+  git(dir, ['commit', '-qm', 'release bookkeeping'])
+  writeFileSync(changelogPath, before.replace('（尚未发布）', ''), 'utf8')
+  git(dir, ['add', '.'])
+  git(dir, ['commit', '-qm', 'mark published'])
+  // 两个提交都触及模块目录，但只有一个在做真改动。
+  assert.equal(commitsTouching(dir, 'plugins/mesh-waker', 'waker-0.1.0'), 2)
+  const bannerOnly = git(dir, ['rev-parse', 'HEAD'])
+  assert.equal(isBookkeepingCommit(dir, bannerOnly, 'plugins/mesh-waker'), true)
 })
 
 test('coverage: 「暂无变更」 counts as zero, real bullets count', () => {

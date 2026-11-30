@@ -139,8 +139,28 @@ export function latestTag(root, moduleName) {
 /** 有多少提交在 `base` 之后触及 `dir`（base 为 null 时从仓库起点算）。 */
 export function commitsTouching(root, dir, base) {
   const range = base ? `${base}..HEAD` : 'HEAD'
-  const count = git(root, ['rev-list', '--count', range, '--', dir])
-  return Number.parseInt(count, 10) || 0
+  const shas = git(root, ['rev-list', range, '--', dir]).split(/\r?\n/).filter(Boolean)
+  // Release bookkeeping lands *after* the tag by construction: the version is published
+  // first, then the `> 最新发布：…（尚未发布）` banner is edited to drop the marker. Counting
+  // it reports the release that just happened as unreleased — the same false red as
+  // treating an empty [未发布] section as work (46a83ff). Anything else still counts.
+  let counted = 0
+  for (const sha of shas) if (!isBookkeepingCommit(root, sha, dir)) counted += 1
+  return counted
+}
+
+/** 该提交是否只改了模块 CHANGELOG 顶部的「最新发布」横幅（发版收尾提交）。 */
+export function isBookkeepingCommit(root, sha, dir) {
+  const diff = git(root, ['show', sha, '--format=', '--unified=0', '--', dir])
+  if (!diff.trim()) return false
+  let changed = 0
+  for (const line of diff.split(/\r?\n/)) {
+    if (line.startsWith('+++') || line.startsWith('---')) continue
+    if (!line.startsWith('+') && !line.startsWith('-')) continue
+    changed += 1
+    if (!/^[+-]> 最新发布：/.test(line)) return false
+  }
+  return changed > 0
 }
 
 /** CHANGELOG 的 `[未发布]` 段里有几条 bullet（`暂无变更` 视为 0）。 */
