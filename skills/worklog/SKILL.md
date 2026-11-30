@@ -153,8 +153,8 @@ node scripts/roadmap.mjs --worklog-dir examples --out examples/ROADMAP.md \
 3. **新建会话**（显式 `workspacePath`，防静默落到默认工作区）；
 4. **校验**：create 响应回显的 cwd 必须等于工作区根；
 5. **认领**：协调走 `POST /mesh/coordinator/claim` → approve（永久项不被降级）；worker 走 `POST /mesh/workspaces/workers`；
-6. **归档老会话**（archive，不是 delete；失败重试并用 `GET /mesh/sessions` 复核 `archived:true`）；
-7. **轮换反馈**：把老会话的未结任务/未签收回执/进行中待办写 `rotation-feedback-<日期>.md` 并 steer 投给新会话；找不到派发脚本就记 note 跳过（**不阻断轮换**）。
+6. **归档老会话**（archive，不是 delete；失败重试并用 `GET /mesh/sessions` 复核 `archived:true`）。**但执行者通常就是被轮换的会话自己**——DSH 对仍在回合内的会话返回 `HTTP 400`，重试没有意义。脚本用 `DSH_SESSION_ID` 识别这种情形并**移交**：跳过归档、把完整命令写进第 7 步的交接正文，由新会话在自己的回合里执行并复核。这时退出码仍是 0，但收尾以「新会话确认 `archived:true`」为准；
+7. **轮换反馈**：把老会话的未结任务/未签收回执/进行中待办写 `rotation-feedback-<日期>.md`，再通过 `POST /mesh/inject` 把「你是新协调 / 交接件在哪 / 归档命令（若已移交）」投给新会话。`/mesh/inject` 是 waker 自带的，不依赖工作区里有没有派发脚本；只有在旧版 waker 缺该端点时才退回 `mesh-dispatch.mjs`。**两条路都失败就退 1**——交接没送到等于轮换没完成。
 
 **`## 轮换复盘` 是必做项**：有坑逐条列「坑 + 落点」；没坑也必须写「无坑」并附你跑过的核对命令/输出。空标题会被预检判红——骨架生成器故意不填它。
 

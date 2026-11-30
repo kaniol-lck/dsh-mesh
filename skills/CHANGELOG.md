@@ -10,10 +10,16 @@
 
 ## [0.4.2] - 2026-11-30
 
+### Fixed
+
+- `worklog` 技能：`rotate-session.mjs` 不再把「归档自己」判成失败。轮换按政策由**被轮换的会话自己**执行，而 DSH 对仍在回合内的会话返回 HTTP 400，重试三次也没用（2026-11-30 NAS xiajiang 实测：一次成功轮换被报成「未完成」并退 1）。现在通过 `DSH_SESSION_ID` 判断「老会话就是本会话」，把归档**移交**给新会话：交接正文里带上完整命令，由新会话在自己的回合里执行并复核 `archived:true`。
+- `worklog` 技能：`rotate-session.mjs` 的交接件投递改走 `POST /mesh/inject`（waker 自带，任何装了插件的机器都有）。此前依赖工作区里的 `scripts/mesh-dispatch.mjs`，而建好的工作区可能既没有 `scripts/` 也没有 `.worklog/bin/`——四个候选全不存在时只记一条 note 就「成功」退出，新会话永远不知道有交接件（同一次 NAS 轮换的真实结果）。`mesh-dispatch` 现降为 `/mesh/inject` 缺失（旧版 waker）时的退路；两条路都失败时**退 1**，因为交接没送到等于轮换没完成。
+
 ### Added
 
 - `worklog` 技能：新增 `check-team.mjs`（登记表对账器，七项 T1–T7）。0.4.1 已经把写入侧 `lib/team-registry.mjs` 发出去，却把核对侧留在私有 `.worklog/bin/` —— 只发 writer 不发 verifier，等于让用户相信一份没人校验的登记表。现在 `--repo` / `--workspace` 定位目标工作区，`--help` 零副作用，默认只读；退出码 0（可含 WARN）/1（有 FAIL）/2（表读不到）。
 - `worklog` 技能：新增 `add-todo.mjs`（写待办前归一化并校验）。解析器只认「`；`段首」的字段，把 `验收：` 写在句号后会被静默并入正文、只报一句「missing 验收：」；实测同一会话半天犯了 4 次。该脚本把句号/逗号紧跟字段名归一成段首，再按同构规则校验必填字段，不合法不落盘。
+- `worklog` 技能：新增 `lib/rotation-handoff.mjs`，把「谁在轮换」「交接正文包含什么」抽成纯函数并有测试覆盖（`test/rotation-handoff.test.mjs`）。
 
 ### Changed
 

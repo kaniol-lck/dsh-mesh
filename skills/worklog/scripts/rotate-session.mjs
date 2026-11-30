@@ -44,6 +44,7 @@ import { homedir } from 'node:os'
 import { execFileSync } from 'node:child_process'
 import { buildRotationFeedback } from './lib/rotation-feedback.mjs'
 import { updateTeamRegistry as updateTeamRegistryFile } from './lib/team-registry.mjs'
+import { isSelfRotation, buildRotationHandoffText } from './lib/rotation-handoff.mjs'
 
 const HERE = dirname(fileURLToPath(import.meta.url))
 /**
@@ -59,6 +60,9 @@ const MESH_HOME = join(homedir(), '.dsh', 'mesh-waker')
 const WORKSPACES = join(MESH_HOME, 'workspaces.json')
 const INDEX = join(MESH_HOME, 'sessions-index.json')
 const BASE = process.env.MESH_WAKER_URL || 'http://127.0.0.1:8795'
+// 本进程所在的 DSH 会话。轮换按政策由**被轮换的那个会话自己**执行，所以「老会话 == 我」
+// 是常态，不是异常：归档自己必然 HTTP 400（仍在回合内）。见第 6 步。
+const MY_SESSION = String(process.env.DSH_SESSION_ID ?? '').trim() || null
 
 /**
  * 交接件骨架（`--draft-handoff`）：把**能机械查到的**先填好——最近提交、在本会话上的在飞任务、
@@ -739,6 +743,10 @@ if (!has('--selftest')) await (async () => {
 
   let created = null
   let archiveBlocked = false
+  // 老会话就是本会话时，归档必须交给新会话做（第 6 步），这个标记让第 7 步把命令带上。
+  let selfArchiveDeferred = false
+  // 交接件没投到新会话 = 轮换没完成（新会话不知道要接手什么）。
+  let handoffUndelivered = false
   try {
     const r = await post('/mesh/sessions/create', { title: newTitle, workspacePath })
     if (!r.ok) throw new Error(`create HTTP ${r.status}: ${r.text.slice(0, 200)}`)
@@ -829,16 +837,28 @@ if (!has('--selftest')) await (async () => {
       console.log(`6) 归档：跳过（--keep-old），老会话保留 ${oldSession}`)
     }
     if (oldSession && !keepOld) {
-      const arch = await archiveSession(oldSession)
-      if (!arch.ok) {
-        // 归档没成 = 轮换没成：新旧两个会话会同时活在侧栏里（同名谁也分不清），
-        // 所以这必须算失败、退 1，不能像以前那样打一行「注意」然后说「完成」。
-        archiveBlocked = true
-        notes.push(`老会话归档失败（已试 ${arch.attempts} 次，最后 HTTP ${arch.status}）—— 等其回合结束后手工归档：curl.exe -s -X POST ${BASE}/mesh/sessions/archive -H 'content-type: application/json' -d '{"session":"${oldSession}","archived":true}'`)
+      // 轮换由**被轮换的会话自己**执行（owner 2026-11-29 政策），所以「归档自己」是常态：
+      // DSH 对「仍在回合内」的会话返回 400，重试也没用（2026-11-30 NAS xiajiang 实测：3 次全 400，
+      // 旧逻辑据此判「轮换未完成」退 1，把一次成功的轮换报成了失败）。
+      // 正确语义：这一步**移交**给新会话——它在新回合里归档老会话，并把结果报回来。
+      const selfRotation = isSelfRotation(MY_SESSION, oldSession)
+      if (selfRotation) {
+        selfArchiveDeferred = true
+        const cmd = `curl -s -X POST ${BASE}/mesh/sessions/archive -H 'content-type: application/json' -d '{"session":"${oldSession}","archived":true}'`
+        console.log(`6) 归档：移交给新会话（${oldSession} 就是本会话，无法在自己的回合里归档自己）`)
+        notes.push(`新会话必须归档老会话：${cmd}`)
       } else {
-        const seen = await verifyArchived(oldSession)
-        if (seen === true) console.log(`6) 老会话已归档并复核 archived:true: ${oldSession} ✓`)
-        else { archiveBlocked = true; notes.push(`归档接口返回 ok，但 GET /mesh/sessions 复核${seen === null ? '找不到该会话' : ' archived 仍非 true'}——不要当已归档`) }
+        const arch = await archiveSession(oldSession)
+        if (!arch.ok) {
+          // 归档没成 = 轮换没成：新旧两个会话会同时活在侧栏里（同名谁也分不清），
+          // 所以这必须算失败、退 1，不能像以前那样打一行「注意」然后说「完成」。
+          archiveBlocked = true
+          notes.push(`老会话归档失败（已试 ${arch.attempts} 次，最后 HTTP ${arch.status}）—— 等其回合结束后手工归档：curl.exe -s -X POST ${BASE}/mesh/sessions/archive -H 'content-type: application/json' -d '{"session":"${oldSession}","archived":true}'`)
+        } else {
+          const seen = await verifyArchived(oldSession)
+          if (seen === true) console.log(`6) 老会话已归档并复核 archived:true: ${oldSession} ✓`)
+          else { archiveBlocked = true; notes.push(`归档接口返回 ok，但 GET /mesh/sessions 复核${seen === null ? '找不到该会话' : ' archived 仍非 true'}——不要当已归档`) }
+        }
       }
     }
 
@@ -853,9 +873,27 @@ if (!has('--selftest')) await (async () => {
         try { await post('/mesh/coordinator/heartbeat', { session: created, slug }) } catch { /* 非致命 */ }
       }
       const dispatcher = findDispatcher()
-      if (!dispatcher) {
-        notes.push(`找不到 mesh-dispatch.mjs（已试 .worklog/bin、技能包 bin、~/.dsh/skills/mesh/scripts）→ 跳过投递，新会话需手工读 ${feedback.relPath}`)
-      } else {
+      // 投递优先走 waker 自带的 /mesh/inject：任何装了插件的机器都有，不依赖工作区里是否有
+      // scripts/ 或 .worklog/bin/。2026-11-30 NAS xiajiang 实测：四个候选全不存在 → 旧逻辑只记
+      // note 然后「成功」退出，新会话永远不知道有交接件，轮换停在半截。
+      const archiveLine = ''
+      const text = buildRotationHandoffText({
+        slug,
+        mode,
+        roleArg,
+        oldSession,
+        feedbackRelPath: feedback.relPath,
+        feedbackTotal: feedback.total,
+        selfArchiveDeferred,
+        base: BASE,
+      })
+      let delivered = false
+      const injected = await post('/mesh/inject', { session: created, mode: 'queue', subject: `轮换交接（${slug}）`, text })
+      if (injected.ok) {
+        delivered = true
+        console.log(`   已投给新会话（inject）: ${String(injected.json?.taskId ?? 'ok')}`)
+      } else if (injected.status === 404 && dispatcher) {
+        // 旧版 waker 没有 /mesh/inject：退回 dispatch 脚本（工作区恰好有时）。
         try {
           const out = execFileSync(process.execPath, [
             dispatcher,
@@ -866,10 +904,18 @@ if (!has('--selftest')) await (async () => {
             '--file', feedback.path,
           ], { cwd: REPO, encoding: 'utf8', timeout: 60000 })
           const last = String(out).trim().split('\n').filter(Boolean).pop() ?? 'ok'
-          console.log(`   已投给新会话（steer）: ${last.slice(0, 160)}`)
+          delivered = true
+          console.log(`   已投给新会话（dispatch 退路）: ${last.slice(0, 160)}`)
         } catch (e) {
-          notes.push(`轮换反馈投递失败（${String(e.message).slice(0, 120)}）—— 新会话需手工读 ${feedback.relPath}`)
+          notes.push(`轮换反馈投递失败（${String(e.message).slice(0, 120)}）`)
         }
+      } else {
+        notes.push(`投递失败（/mesh/inject HTTP ${injected.status}${dispatcher ? '' : '；也没有 mesh-dispatch.mjs'}）`)
+      }
+      if (!delivered) {
+        // 交接件没送到 = 轮换没完成：新会话不知道要接手什么，不能只记 note 就说成功。
+        handoffUndelivered = true
+        notes.push(`新会话需手工读 ${feedback.relPath}`)
       }
     }
 
@@ -923,6 +969,17 @@ if (!has('--selftest')) await (async () => {
   }
 
   for (const n of notes) console.log(`注意：${n}`)
+  if (handoffUndelivered) {
+    console.error(`
+  轮换**未完成**：注册表已指向新会话，但交接件没有投递到它手上 —— 新会话不知道要接手什么。
+  手工投递或让新会话自己去读，再认为轮换结束。`)
+    process.exitCode = 1
+  }
+  if (selfArchiveDeferred && !archiveBlocked) {
+    console.log(`
+  归档**已移交**给新会话：老会话 ${oldSession} 在自己的回合里无法归档自己（HTTP 400）。
+  新会话收到的那条交接里带了归档命令；它执行完并复核 archived:true 之后，轮换才算收口。`)
+  }
   if (archiveBlocked) {
     console.error(`
   轮换**未完成**：注册表已指向新会话，但老会话仍未归档 —— 侧栏会出现两个同名会话。
