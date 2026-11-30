@@ -2,11 +2,22 @@
 
 本项目从 0.1.0 开始记录。格式参考 [Keep a Changelog](https://keepachangelog.com/)，版本号遵循 SemVer。
 
-> 最新发布：`0.4.1`。
+> 最新发布：`0.4.2`。
 
 ## [未发布]
 
 暂无变更。
+
+## [0.4.2] - 2026-11-30
+
+### Added
+
+- `worklog` 技能：新增 `check-team.mjs`（登记表对账器，七项 T1–T7）。0.4.1 已经把写入侧 `lib/team-registry.mjs` 发出去，却把核对侧留在私有 `.worklog/bin/` —— 只发 writer 不发 verifier，等于让用户相信一份没人校验的登记表。现在 `--repo` / `--workspace` 定位目标工作区，`--help` 零副作用，默认只读；退出码 0（可含 WARN）/1（有 FAIL）/2（表读不到）。
+- `worklog` 技能：新增 `add-todo.mjs`（写待办前归一化并校验）。解析器只认「`；`段首」的字段，把 `验收：` 写在句号后会被静默并入正文、只报一句「missing 验收：」；实测同一会话半天犯了 4 次。该脚本把句号/逗号紧跟字段名归一成段首，再按同构规则校验必填字段，不合法不落盘。
+
+### Changed
+
+- `lib/team-registry.mjs` 的注释改为指向已发布的 `scripts/check-team.mjs`，不再把私有路径当作配套。
 
 ## [0.4.1] - 2026-11-30
 

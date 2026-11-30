@@ -165,3 +165,30 @@ node scripts/roadmap.mjs --worklog-dir examples --out examples/ROADMAP.md \
 **失败处置**：第 3 步之后任何一步失败 → 归档刚建的新会话、注册表保持原样，老会话继续用。归档没成功**不算轮换完成**（退 1），因为侧栏会出现两个同名会话。
 
 **政策**：执行是自动的、评估由协调会话做、**人工只批准**（owner 2026-11-29）。不要等别人来跑脚本——收到提醒的会话自己评估安全点并征求批准。
+
+## 10. 登记表对账（`check-team.mjs`）
+
+**什么时候用**：登记表（`.worklog/team.json`）里写了「谁负责什么、向谁汇报、现在用哪个会话」，而这些会被悄悄打破——轮换换了会话、角色被删、汇报链指向不存在的人。**轮换写入侧**是 `lib/team-registry.mjs`（`rotate-session` 调它），**读取核对侧**就是这个脚本；只有写没有核，登记表几周后就是过时文档。
+
+```bash
+node ~/.dsh/skills/worklog/scripts/check-team.mjs            # 人读摘要
+node .../check-team.mjs --json                                # 机器可读
+node .../check-team.mjs --md                                  # 生成 Markdown 表
+node .../check-team.mjs --repo <dir> | --workspace <slug>     # 指定目标工作区
+```
+
+七项检查：T1 必填字段、T2 id 唯一且与 `roles.json` 的 owners 一致、T3 汇报链指向存在的人、T4 每人恰好一个 active 会话、T5 active 会话与 `workspaces.json` 一致、T6 active 会话未归档（waker 不可达时降级 WARN，不误判）、T7 非 active 会话必须带 `archived` 或 `until`。
+
+**退出码**：0 全过（可含 WARN）、1 有 FAIL、2 登记表/注册表读不到。`--help` 零副作用；默认只读，不写任何文件。
+
+## 11. 写待办（`add-todo.mjs`）
+
+**为什么有它**：解析器只认「`；`段首」的字段，把 `验收：` 写在句号后面会**静默并入上一段正文**，`roadmap --check` 只报一句「missing 验收：」。实测同一会话半天犯了 4 次，每次多一个「写入 → 判红 → 定位 → 改 → 重跑」的来回。
+
+```bash
+node ~/.dsh/skills/worklog/scripts/add-todo.mjs --role docs --entry-file entry.txt
+node .../add-todo.mjs --role docs --text '- [P2] …；验收：…；归属：docs；状态：已完成；进展：2026-11-30'
+node .../add-todo.mjs --role docs --entry-file entry.txt --dry-run
+```
+
+它做两件事：把句号/逗号紧跟字段名的情况**归一成 `；` 段首**；再用与解析器同构的规则校验（必填 `验收`/`归属`/`状态`、`进行中` 必须带合法 `进展`），不合法就拒绝、**不落盘**。`--repo` / `--workspace` 可指定目标工作区。

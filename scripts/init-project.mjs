@@ -244,6 +244,7 @@ function artifacts(options) {
     '.worklog/bin/defects.mjs': forwarder('defects', WORKLOG_SKILL_DIRS, 'Set WORKLOG_SCRIPTS to the skill scripts directory to override.'),
     '.worklog/bin/rotate.mjs': forwarder('rotate', WORKLOG_SKILL_DIRS, 'Session rotation executor (rotate-session.mjs in the worklog skill). Set WORKLOG_SCRIPTS to override.'),
     '.worklog/bin/dispatch.mjs': forwarder('dispatch', DISPATCH_DIRS, `Optional local helper. Waker URL: ${options.dispatchUrl} (MESH_WAKER_URL).`),
+    '.worklog/bin/add-todo.mjs': forwarder('add-todo', WORKLOG_SKILL_DIRS, 'Append a validated todo line (normalises a field written after a period). Set WORKLOG_SCRIPTS to override.'),
   }
 }
 
@@ -318,7 +319,7 @@ function driftCheck(options) {
 function scaffoldJson(options, generated) {
   const templateText = readFileSync(TEMPLATE, 'utf8')
   const files = {}
-  for (const rel of ['AGENTS.md', 'ROADMAP.md', '.worklog/bin/roadmap.mjs', '.worklog/bin/defects.mjs', '.worklog/bin/rotate.mjs', '.worklog/bin/dispatch.mjs']) {
+  for (const rel of ['AGENTS.md', 'ROADMAP.md', '.worklog/bin/roadmap.mjs', '.worklog/bin/defects.mjs', '.worklog/bin/rotate.mjs', '.worklog/bin/dispatch.mjs', '.worklog/bin/add-todo.mjs']) {
     files[rel] = sha256(generated[rel])
   }
   return JSON.stringify(
@@ -361,6 +362,7 @@ function main() {
     [path.join(worklog, 'bin', 'defects.mjs'), () => generated['.worklog/bin/defects.mjs']],
     [path.join(worklog, 'bin', 'rotate.mjs'), () => generated['.worklog/bin/rotate.mjs']],
     [path.join(worklog, 'bin', 'dispatch.mjs'), () => generated['.worklog/bin/dispatch.mjs']],
+    [path.join(worklog, 'bin', 'add-todo.mjs'), () => generated['.worklog/bin/add-todo.mjs']],
     [path.join(worklog, 'scaffold.json'), () => scaffoldJson(options, generated)],
   ]
   for (const role of roles) plannedFiles.push([path.join(worklog, 'todo', `${role}.md`), () => todoFile(role)])

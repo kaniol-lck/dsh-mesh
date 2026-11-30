@@ -7,8 +7,8 @@
  * 这样测试可以给 `updateTeamRegistry` 一个临时路径，走**和生产完全相同的代码**，不碰真表。
  *
  * 为什么需要这个模块：分工以会话表为准，而会话 id 每次轮换都会变。若靠人手改，
- * 登记表三天就会指向退役会话（本项目反复吃「账本与事实脱节」的亏）。`check-team.mjs`
- * 只读对账，不写；写入点收敛在这里，保证「一份真相、一个写者」。
+ * 登记表三天就会指向退役会话（本项目反复吃「账本与事实脱节」的亏）。核对侧是同包的
+ * `scripts/check-team.mjs` —— 它只读对账，不写；写入点收敛在这里，保证「一份真相、一个写者」。
  */
 import { existsSync, readFileSync, writeFileSync } from 'node:fs'
 
@@ -49,7 +49,7 @@ export function applyTeamRotation(team, { memberId, oldSession, newSession, newT
   }
 
   // 新会话 → 唯一 active。先把所有其它 active 降级，保证「恰好一个」恒成立
-  // （check-team 的 T4；少这一步，历史上手动维护的重复 active 会一直残留）。
+  // （check-team.mjs 的 T4；少这一步，历史上手动维护的重复 active 会一直残留）。
   for (const s of member.sessions) {
     if (s.sessionId !== newSession) s.active = false
   }
