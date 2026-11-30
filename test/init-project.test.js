@@ -40,6 +40,7 @@ test('scaffolds a fresh git repository', () => {
     '.worklog/todo/docs.md',
     '.worklog/bin/roadmap.mjs',
     '.worklog/bin/defects.mjs',
+    '.worklog/bin/rotate.mjs',
     '.worklog/bin/dispatch.mjs',
   ]) {
     assert.ok(existsSync(path.join(dir, rel)), `missing ${rel}`)

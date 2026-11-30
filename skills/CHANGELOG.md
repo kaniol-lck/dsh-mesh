@@ -8,6 +8,7 @@
 
 ### Added
 
+- `worklog` 技能：新增 `rotate-session.mjs`（会话轮换执行器，七步：安全点预检 → 交接件六节 → 新建并校验会话 → 认领 → 归档 → 轮换反馈），此前它只存在于本仓 `.worklog/bin/`（被 gitignore 挡在库外），于是别的项目收到 `[轮换提醒]` 却**没有执行器可跑**。脚本不再假设自己住在 `<repo>/.worklog/bin/`：`--workspace` 从 `workspaces.json[slug].cwd` 取仓库根，缺省从 cwd 向上找 `.worklog/`；`team.json` / 交接件目录缺失时降级为 note，不阻断轮换。`SKILL.md` 新增 §9 讲轮换、交接件与 `--role` worker 模式。
 - `worklog` 技能：`roadmap.mjs` 新增 `--no-html`，宿主要有自己的看板生成器时可以关掉 `roadmap.html`，避免两份 HTML 各自漂移。
 
 ## [0.4.0] - 2026-11-29
