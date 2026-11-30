@@ -936,7 +936,20 @@ export function apply(ctx, config) {
     // `rotationWatchdog` says whether the pass is even wired, so "nothing overdue" is
     // distinguishable from "the watchdog never ran" — the failure this whole task is about.
     rotationOverdue: [],
-    rotationWatchdog: { enabled: false, checkedAt: null, fired: 0, suppressed: 0, lastError: null },
+    // T-502: adviceConfigured and toolAvailable exist because BOTH kinds of "missing" used to be
+    // silent — the reminder carried no command and nobody could tell whether that was missing
+    // configuration, a missing tool, or a bug. They answer two different questions:
+    //   adviceConfigured  did the deployment set rotationWatchdogAdvice?
+    //   toolAvailable     could waker find a rotation executor for this workspace at all?
+    rotationWatchdog: {
+      enabled: false,
+      checkedAt: null,
+      fired: 0,
+      suppressed: 0,
+      lastError: null,
+      adviceConfigured: false,
+      toolAvailable: false,
+    },
     lastOutcome: null,
     // Pull mode (contract section 4): when the last poll finished, how long the current
     // cadence is, and when the next one fires (the status route reports the countdown).
@@ -4408,6 +4421,9 @@ export function apply(ctx, config) {
       })
 
       const thresholdMB = c.rotationWatchdogMB
+      // One probe per pass, reused for every notice and for /mesh/status: the detector touches the
+      // filesystem, and probing once per session would do it N times for the same answer.
+      const toolForThisMachine = detectRotationTool(c.workspacePath || c.sessionCwd)
       // Coordinators that cannot be reached: one WARN per workspace per pass, not per session.
       const unreachable = new Set()
 
@@ -4477,6 +4493,9 @@ export function apply(ctx, config) {
           lastNotifiedAt: cooldowns[row.sessionId]?.at ?? 0,
           // Deployment-supplied execution hint; empty by default so waker never invents one.
           advice: c.rotationWatchdogAdvice,
+          // T-502: whether a rotation can actually be run for THAT workspace. Without this the
+          // notice told workspaces to run a script that may not exist there.
+          tool: detectRotationTool(workspaces.workspaces?.[row.slug]?.cwd ?? c.workspacePath ?? c.sessionCwd),
         })
         try {
           await promptWithResume(coordinatorId, text, 'queue')
@@ -4502,6 +4521,9 @@ export function apply(ctx, config) {
         fired: (state.rotationWatchdog?.fired ?? 0) + fired,
         suppressed: (state.rotationWatchdog?.suppressed ?? 0) + suppressed,
         lastError: null,
+        // T-502: both kinds of "the reminder carried no command" are now visible instead of silent.
+        adviceConfigured: Boolean(String(c.rotationWatchdogAdvice ?? '').trim()),
+        toolAvailable: Boolean(toolForThisMachine.available),
       }
     } catch (error) {
       fileLog(`rotation watchdog failed: ${error.message}`)
@@ -4512,6 +4534,53 @@ export function apply(ctx, config) {
         lastError: String(error?.message ?? error),
       }
     }
+  }
+
+  /**
+   * Can this machine actually run a rotation for `workspacePath` (T-502)?
+   *
+   * The reminder used to assume the recipient's workspace carries the rotation tool. In util4freesub
+   * it does not — the probe was published but the executor is private — so a coordinator was told to
+   * run a script that was not there. Rather than guess from wording, look, and report:
+   *
+   *   <workspace cwd>/.worklog/bin/rotate-session.mjs
+   *   <workspace cwd>/.worklog/bin/rotate.mjs
+   *   <homedir>/.dsh/skills/* /rotate-session.mjs   (installed skill form)
+   *
+   * Returns `{ available, command, path }`. `command` is what to run, phrased relative to the
+   * workspace so it stays usable after a move. Deliberately does NOT try to execute anything.
+   */
+  function detectRotationTool(workspacePath) {
+    const cwd = String(workspacePath ?? '').trim() || c.cwd || null
+    const candidates = []
+    if (cwd) {
+      candidates.push({ path: join(cwd, '.worklog', 'bin', 'rotate-session.mjs'), command: 'node .worklog/bin/rotate-session.mjs' })
+      candidates.push({ path: join(cwd, '.worklog', 'bin', 'rotate.mjs'), command: 'node .worklog/bin/rotate.mjs' })
+    }
+    // Installed skills: the published form, one level under ~/.dsh/skills/<name>/scripts or /bin.
+    try {
+      const skillsRoot = join(homedir(), '.dsh', 'skills')
+      for (const entry of readdirSync(skillsRoot, { withFileTypes: true })) {
+        if (!entry.isDirectory()) continue
+        for (const sub of ['scripts', 'bin', '']) {
+          const dir = sub ? join(skillsRoot, entry.name, sub) : join(skillsRoot, entry.name)
+          const candidate = join(dir, 'rotate-session.mjs')
+          if (existsSync(candidate)) {
+            candidates.push({ path: candidate, command: `node "${candidate}"` })
+          }
+        }
+      }
+    } catch {
+      /* no skills directory: only the workspace candidates matter */
+    }
+    for (const candidate of candidates) {
+      try {
+        if (existsSync(candidate.path)) return { available: true, command: candidate.command, path: candidate.path }
+      } catch {
+        /* unreadable path: keep looking */
+      }
+    }
+    return { available: false, command: '', path: null }
   }
 
   function disposeHubWork() {

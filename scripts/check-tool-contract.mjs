@@ -60,6 +60,8 @@ const RULES = [
   { id: 'fetch-failed', re: /fetch failed|web fetch failed/, need: ['fetch failed'] },
   { id: 'read-offset-out-of-range', re: /offset \d+ is out of range/, need: ['offset N is out of range'] },
   { id: 'job-id-stale', re: /unknown job|wait aborted/, need: ['unknown job'] },
+  { id: 'search-exit-2', re: /search failed \(exit 2\)/, need: ['search failed (exit 2)'] },
+  { id: 'unknown-tool-name', re: /unknown tool "/, need: ['unknown tool'] },
 ]
 
 const argv = process.argv.slice(2)

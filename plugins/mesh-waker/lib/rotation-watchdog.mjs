@@ -65,6 +65,16 @@ export function classifyRotationCandidate({
 /**
  * The notice text. It states its own evidence and its own limit, because the reader will otherwise
  * assume waker measured everything — it only measured file size.
+ *
+ * `tool` is what makes the instruction honest (T-502). Earlier wording said "use THIS REPO's metrics
+ * tool" and "have this session run the rotation script", which assumed the recipient's workspace
+ * carries one. It often does not: the probe is published but the executor is not, so a coordinator
+ * in another workspace was told to run something that does not exist there — the wording turned a
+ * packaging gap into a wrong instruction. So the caller passes what it actually found, and the
+ * notice has two shapes:
+ *   tool.available  -> name the command (advice wins, the detected command is the fallback)
+ *   otherwise       -> say plainly that no script is present and tell the reader to report it.
+ * Absent `tool` is treated as unavailable: when in doubt, do not claim the rotation can be run.
  */
 export function describeRotationNotice({
   title = null,
@@ -76,27 +86,33 @@ export function describeRotationNotice({
   now = Date.now(),
   lastNotifiedAt = 0,
   advice = '',
+  tool = null,
 } = {}) {
   const label = title ? `「${title}」` : '（无标题）'
   const rolePart = role ? `, ${role}` : ''
   const agePart = Number.isFinite(ageDays) && ageDays >= 0 ? `，已 ${Math.max(0, Math.round(ageDays))} 天未轮换` : ''
   const repeat = Number(lastNotifiedAt) > 0 ? `（上次提醒 ${describeAge(now - Number(lastNotifiedAt))} 前）` : ''
-  // The advice line is appended verbatim when the deployment supplies one. It exists because the
-  // rotation CLI differs per machine and workspace: waker must not assume a tool exists, and it
-  // must not carry a path that could drift. Empty (the default) means "say nothing about how".
-  const adviceLine = String(advice ?? '').trim() ? `\n${advice}` : ''
-  return (
-    `[轮换提醒] ${label}（${sessionId}${rolePart}）日志 ${logMB}MB ≥ 阈值 ${thresholdMB}MB${agePart}${repeat}。` +
+
+  const available = tool?.available === true
+  const detectedCommand = available && typeof tool?.command === 'string' && tool.command.trim() ? tool.command.trim() : ''
+  // Explicit configuration always wins; the detected command is only a fallback, so a deployment
+  // that wants a wrapper (approval gate, extra flags) keeps control.
+  const configured = String(advice ?? '').trim() ? String(advice) : ''
+  const command = configured || detectedCommand
+  const adviceLine = command ? `\n${command}` : ''
+
+  const evidence =
     '依据=日志大小（waker 只看得到日志体积，看不到 turn / 压缩次数）。' +
-    '精确指标请用本仓的会话指标工具。' +
-    // Policy as of owner's 2026-11-29 correction: execution is automatic, the session evaluates,
-    // and the only human step is approving. The earlier text said the opposite (that rotating was
-    // manual and the signal had only just been fixed), so a recipient following it would have kept
-    // waiting for a human to run the rotation. The stale wording is deliberately not reproduced
-    // here: a grep for it should only ever find this kind of explanation, never a live string.
-    '下一步：评估安全点 → 征求 owner 批准 → 由本会话执行轮换脚本（批准是唯一的人工环节）。' +
-    adviceLine
-  )
+    (available ? '精确指标请用本工作区自带的轮换工具。' : '本机未见轮换脚本，精确指标无从获取。')
+
+  // Two shapes, never a single unconditional instruction. "Evaluate -> ask -> run the script" is
+  // only true when a script exists; otherwise the honest next step is to report it, because the
+  // reader must not conclude that nothing needed doing.
+  const nextStep = available
+    ? '下一步：评估安全点 → 征求 owner 批准 → 执行轮换脚本（批准是唯一的人工环节）。'
+    : '下一步：评估安全点 → 报告 owner「本工作区无轮换脚本」，不要假装已轮换。'
+
+  return `[轮换提醒] ${label}（${sessionId}${rolePart}）日志 ${logMB}MB ≥ 阈值 ${thresholdMB}MB${agePart}${repeat}。${evidence}${nextStep}${adviceLine}`
 }
 
 function round1(value) {

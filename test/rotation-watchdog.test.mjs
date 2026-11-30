@@ -477,8 +477,11 @@ test('rotation: the notice states its own evidence and its own limit', async () 
     const text = notice.text ?? JSON.stringify(notice)
     assert.match(text, /依据=日志大小/)
     assert.match(text, /看不到 turn \/ 压缩次数/)
-    assert.match(text, /本仓的会话指标工具/)
-    assert.match(text, /下一步：评估安全点 → 征求 owner 批准 → 由本会话执行轮换脚本/)
+    // T-502: no executor in this fixture, so the notice must say so rather than point at a tool.
+    assert.match(text, /本机未见轮换脚本/)
+    // No executor here: the conditional branch applies (the executable wording belongs to the
+  // available branch and is covered in rotation-notice-tool.test.mjs).
+  assert.match(text, /下一步：评估安全点 → 报告 owner「本工作区无轮换脚本」/)
     assert.doesNotMatch(text, /不自动轮换|仍人工执行/)
     assert.match(text, new RegExp(BIG_WORKER))
     assert.match(text, /worker:waker/)
@@ -569,7 +572,7 @@ test('rotation: the notice names no repo-internal path or command', async () => 
   // And it still says the two things that make it trustworthy: what it measured, and that it did
   // not rotate anything.
   assert.match(text, /依据=日志大小/)
-  assert.match(text, /批准是唯一的人工环节/)
+  assert.match(text, /不要假装已轮换/)
   assert.doesNotMatch(text, /不自动轮换|仍人工执行/)
 })
 
@@ -592,8 +595,10 @@ test('rotation: the notice states the current policy and never the superseded on
   const { describeRotationNotice } = await import('../plugins/mesh-waker/lib/rotation-watchdog.mjs')
   const text = describeRotationNotice({ sessionId: 'session-x', role: 'worker:waker', logMB: 9.3, thresholdMB: 8 })
 
-  assert.match(text, /下一步：评估安全点 → 征求 owner 批准 → 由本会话执行轮换脚本/)
-  assert.match(text, /批准是唯一的人工环节/)
+  // No executor passed, so this is the conditional branch (T-502). The executable wording is
+  // covered in rotation-notice-tool.test.mjs where a tool is supplied.
+  assert.match(text, /下一步：评估安全点 → 报告 owner「本工作区无轮换脚本」/)
+  assert.match(text, /不要假装已轮换/)
   // The superseded policy, in the phrasings the old text used.
   assert.doesNotMatch(text, /不自动轮换/)
   assert.doesNotMatch(text, /仍人工执行/)
@@ -609,10 +614,10 @@ test('rotation: the advice line is absent by default and appended verbatim when 
   // Default: nothing about HOW to rotate. waker must not assume a tool exists on this machine.
   const plain = describeRotationNotice(base)
   assert.equal(plain.includes('rotation-copilot'), false)
-  assert.equal(plain.trim().endsWith('（批准是唯一的人工环节）。'), true, `unexpected tail: ${plain.slice(-60)}`)
+  assert.equal(plain.trim().endsWith('不要假装已轮换。'), true, `unexpected tail: ${plain.slice(-60)}`)
 
   // Whitespace-only counts as empty: an accidentally blank config must not add a blank line.
-  assert.equal(describeRotationNotice({ ...base, advice: '   ' }).trim().endsWith('（批准是唯一的人工环节）。'), true)
+  assert.equal(describeRotationNotice({ ...base, advice: '   ' }).trim().endsWith('不要假装已轮换。'), true)
   assert.equal(describeRotationNotice({ ...base, advice: null }).includes('\n'), false)
 
   // Non-empty: appended on its own line, byte-for-byte as given (no rewriting, no prefixing).
@@ -641,7 +646,7 @@ test('rotation: the configured advice reaches the delivered notice', async () =>
     assert.ok(notice, 'the reminder must be delivered')
     const text = notice.text ?? JSON.stringify(notice)
     assert.match(text, /node \.\/run-rotation\.mjs --apply/)
-    assert.match(text, /批准是唯一的人工环节/)
+    assert.match(text, /报告 owner「本工作区无轮换脚本」/)
   } finally {
     h.close()
   }

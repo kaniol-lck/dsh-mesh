@@ -19,13 +19,15 @@ whenToUse: 多个 agent 会话并行做一个项目；需要可审计的任务�
   todo/<role>.md     ← 最小可派活单位：一条一行，可被脚本解析
   WORKLOG.md         ← 叙事与决策：为什么这么做、事故、发布记录
   gates.json         ← 可选：阶段性验收定义
-  roadmap.html       ← 生成物：本地看板
+  checks.json        ← 生成物：门禁检查缓存（供看板读取）
+  roadmap.html       ← 生成物：本地看板（`--no-html` 可关闭）
 <out>                ← 生成物：ROADMAP.md 的自动段（放在仓库根或上级目录）
 ```
 
 - `todo/<role>.md`：每个角色/会话一个文件，避免同文件并发写；
 - `WORKLOG.md`：只写「发生了什么、为什么」；任务状态不放这里；
-- `ROADMAP.md`：由脚本生成，**不要手改**自动段。
+- `ROADMAP.md`：由脚本生成，**不要手改**自动段；
+- `roadmap.html`：默认生成的本地看板。宿主若自带看板生成器（例如本仓的 `board.html`），用 `--no-html` 关掉它，避免两份 HTML 各自漂移。
 
 ## 3. 条目格式
 
@@ -133,3 +135,33 @@ node scripts/roadmap.mjs --worklog-dir examples --out examples/ROADMAP.md \
 ```
 
 生成结果见 `examples/ROADMAP.md`。
+
+## 9. 轮换会话（`rotate-session.mjs`）
+
+**什么时候用**：会话太长（上下文腐化）、角色要换人、或收到 `[轮换提醒]`（waker 的轮换看门狗只会**提醒**，执行靠这脚本）。轮换 = 把老会话的上下文落盘成交接件 → 新建会话 → 认领 → 归档老会话，并保证老会话的尾巴（未结任务/未签收回执/进行中待办）交到新会话。
+
+**怎么定位工作区**（脚本不假设自己住在 `<repo>/.worklog/bin/`）：
+
+- `--workspace <slug>` → 用 `~/.dsh/mesh-waker/workspaces.json[slug].cwd` 当仓库根；
+- 不给 `--workspace` → 从**当前目录向上**找第一个含 `.worklog/` 的目录；
+- 各工作区的 `.worklog/bin/rotate.mjs`（或 `rotate-session.mjs`）只是转发壳，实现永远在本技能包里。
+
+**七步**（前两步是预检，不过就退 1、什么都不改）：
+
+1. **安全点**：本工作区无在飞任务、工作区干净、无未推送提交、门禁绿（`--role` 时只看该 worker 的未结任务，别的会话有单不卡你）；
+2. **交接件**：`.worklog/handoff/<slug|role>-<YYYY-MM-DD>.md`，六节必须齐——`当前状态 / 在飞 / 未完成 / 决策 / 下一步建议 / 轮换复盘`；
+3. **新建会话**（显式 `workspacePath`，防静默落到默认工作区）；
+4. **校验**：create 响应回显的 cwd 必须等于工作区根；
+5. **认领**：协调走 `POST /mesh/coordinator/claim` → approve（永久项不被降级）；worker 走 `POST /mesh/workspaces/workers`；
+6. **归档老会话**（archive，不是 delete；失败重试并用 `GET /mesh/sessions` 复核 `archived:true`）；
+7. **轮换反馈**：把老会话的未结任务/未签收回执/进行中待办写 `rotation-feedback-<日期>.md` 并 steer 投给新会话；找不到派发脚本就记 note 跳过（**不阻断轮换**）。
+
+**`## 轮换复盘` 是必做项**：有坑逐条列「坑 + 落点」；没坑也必须写「无坑」并附你跑过的核对命令/输出。空标题会被预检判红——骨架生成器故意不填它。
+
+**`--role <role>`（worker 轮换）**：老会话取 `workers[role].sessionId`，交接件用 `<role>-<日期>.md`，注册表走 worker 端点。和协调轮换同样的七步，只是安全点只盯本会话。
+
+**开关**：不带 `--apply` 一律 dry-run（只打印计划）；`--draft-handoff` 先出骨架（与 `--apply` 一起才写盘，`下一步建议`/`轮换复盘` 仍要人工补）；`--keep-old` 建新但不归档老会话；`--skip-gates` 只跳门禁；`--no-wait` / `--retry-delay <ms>` 控归档重试；`--selftest` 在临时目录建一个一次性会话验证「create → 校验 cwd → archive」，**不碰注册表**。
+
+**失败处置**：第 3 步之后任何一步失败 → 归档刚建的新会话、注册表保持原样，老会话继续用。归档没成功**不算轮换完成**（退 1），因为侧栏会出现两个同名会话。
+
+**政策**：执行是自动的、评估由协调会话做、**人工只批准**（owner 2026-11-29）。不要等别人来跑脚本——收到提醒的会话自己评估安全点并征求批准。

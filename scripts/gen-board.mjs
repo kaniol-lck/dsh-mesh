@@ -2,11 +2,18 @@
 /**
  * gen-board.mjs — read-only task board for this workspace's ledgers.
  *
- * Reads:   .worklog/todo/*.md, .worklog/dispatch/queue.md, .worklog/ops/triage/*.json
+ * Reads:   .worklog/todo/*.md, .worklog/dispatch/queue.md, .worklog/ops/triage/*.json,
+ *          .worklog/gates.json, .worklog/checks.json, .worklog/features.json
  * Fetches: GET /mesh/status, /mesh/sessions?limit=200, /mesh/workspaces (loopback waker)
  * Writes:  nothing unless --out <file> is given (single self-contained HTML file).
  *
- * The page has three tabs — 路线图 / 会话列表 / 派单列表 — plus the top counters.
+ * The page has three tabs — 路线图 / 会话列表 / 派单列表 — plus:
+ *   · 关口（阶段性验收）区，与 roadmap.html 的 gates 表同源（gates.json）
+ *   · 路线图条目可展开，显示 说明 / 验收 / 进展 / 源文件（roadmap.html 的卡片详情）
+ *   · 筛选：优先级、归属、状态、功能 + 全文搜索（roadmap.html 的 chip 筛选 + 搜索）
+ *   · 折叠：已完成默认折叠；功能分组可整组折叠（roadmap.html 的 details 能力）
+ *   · 重复条目与「进行中但降级」警示（与 roadmap.mjs 同判据）
+ *
  * Sessions are claimed by DSH session identity: coordinators[] -> 协调, workers[role] ->
  * that role, everything else -> 未登记. Archived, stopped (live=false) and unregistered
  * sessions are hidden by default; a toggle reveals them and their task history.
@@ -31,10 +38,18 @@ const WORKLOG = process.env.MESH_WORKLOG_DIR ?? path.join(ROOT, '.worklog')
 const TODO_DIR = path.join(WORKLOG, 'todo')
 const QUEUE_FILE = path.join(WORKLOG, 'dispatch', 'queue.md')
 const TRIAGE_DIR = path.join(WORKLOG, 'ops', 'triage')
+const GATES_FILE = path.join(WORKLOG, 'gates.json')
+const CHECKS_FILE = path.join(WORKLOG, 'checks.json')
+const FEATURES_FILE = path.join(WORKLOG, 'features.json')
 const DEFAULT_WAKER = process.env.MESH_WAKER_URL ?? 'http://127.0.0.1:8795'
 const DEFAULT_MESH_HOME = process.env.MESH_HOME ?? path.join(os.homedir(), '.dsh', 'mesh-waker')
 const DEFAULT_QUEUE_THRESHOLD = 10
 const DEFAULT_WAIT_THRESHOLD_MIN = 30
+
+const PRIORITIES = ['P0', 'P1', 'P2']
+const STATUSES = ['未开始', '进行中', '已完成']
+const UNCLASSIFIED = '未分类'
+const LIVE_PROGRESS_MAX_DAYS = 14
 
 const USAGE = `gen-board.mjs — read-only task board generated from the workspace ledgers
 
@@ -48,12 +63,16 @@ Usage:
   node scripts/gen-board.mjs --wait-threshold <min>  red row when oldest wait > min (default 30)
 
 Inputs (relative to this repo): .worklog/todo/*.md, .worklog/dispatch/queue.md,
-.worklog/ops/triage/*.json. With a reachable waker it also reads /mesh/status,
-/mesh/sessions?limit=200 and /mesh/workspaces; if the waker is down the board is
-still generated (sessions tab shows 离线) and marked offline.
+.worklog/ops/triage/*.json, .worklog/gates.json, .worklog/checks.json, .worklog/features.json.
+With a reachable waker it also reads /mesh/status, /mesh/sessions?limit=200 and
+/mesh/workspaces; if the waker is down the board is still generated (sessions tab shows
+离线) and marked offline.
 
-Tabs: 路线图 (grouped by 功能), 会话列表 (claimed by DSH session; archived/stopped/
-unregistered hidden by default), 派单列表 (all queue rows with status/role filters).
+Tabs: 路线图 (grouped by 功能, with priority/owner/status/feature filters, full-text
+search, per-entry details and collapsible groups), 会话列表 (claimed by DSH session;
+archived/stopped/unregistered hidden by default), 派单列表 (all queue rows with
+status/role filters). 关口 comes from gates.json and is checked against todo entries
+exactly like roadmap.mjs.
 The queue columns come from <mesh-home>/ws/*/tasks.jsonl: one line per state change,
 so counts use the LAST line per taskId (pending+started = queued, oldest wait =
 now-createdAt, ETA = median settled durationMs x queue length).
@@ -88,38 +107,156 @@ function parseArgs(argv) {
   return options
 }
 
+function readJson(file) {
+  try {
+    return JSON.parse(readFileSync(file, 'utf8'))
+  } catch {
+    return null
+  }
+}
+
+/** Feature vocabulary + title rules, so `功能` resolution matches roadmap.mjs. */
+function loadFeatures() {
+  const raw = readJson(FEATURES_FILE)
+  const vocabulary = Array.isArray(raw?.features) ? raw.features.map(String) : []
+  const rules = []
+  const source = raw?.rules ?? raw?.patterns ?? null
+  if (source && typeof source === 'object') {
+    for (const [name, pattern] of Object.entries(source)) {
+      try {
+        rules.push([name, new RegExp(String(pattern))])
+      } catch {
+        /* an invalid rule must not break the board */
+      }
+    }
+  }
+  return { vocabulary, rules }
+}
+
+function resolveFeature(raw, title, description, features) {
+  if (raw) {
+    if (features.vocabulary.length && !features.vocabulary.includes(raw)) return UNCLASSIFIED
+    return raw
+  }
+  for (const [name, pattern] of features.rules) if (pattern.test(title)) return name
+  for (const [name, pattern] of features.rules) if (pattern.test(description)) return name
+  return UNCLASSIFIED
+}
+
+/** Strip a parenthetical/annotation suffix so titles read cleanly, as roadmap.mjs does. */
+function stripAnnotation(title) {
+  return String(title ?? '').replace(/\s*[（(][^（()）]{0,40}[)）]\s*$/, '').trim() || String(title ?? '')
+}
+
 function readTodoEntries() {
   if (!existsSync(TODO_DIR)) return []
+  const features = loadFeatures()
   const entries = []
   for (const name of readdirSync(TODO_DIR).filter((file) => file.endsWith('.md')).sort()) {
     const ownerFile = name.replace(/\.md$/, '')
     const lines = readFileSync(path.join(TODO_DIR, name), 'utf8').split(/\r?\n/)
     lines.forEach((line, index) => {
-      const match = /^-\s*\[(P\d)\]\s*(.+)$/.exec(line.trim())
+      const match = /^-\s*\[(P[0-2])\]\s*(.+)$/.exec(line.trim())
       if (!match) return
-      const [, priority, body] = match
-      const [titlePart, ...restParts] = body.split('——')
-      const rest = restParts.join('——')
-      const field = (label) => {
-        const found = new RegExp(`${label}：([^；]*)`).exec(rest)
-        return found ? found[1].trim() : ''
+      const [, priority, rest] = match
+      // Split on the full-width semicolon and treat only segment-initial keys as fields,
+      // mirroring parseEntry() in skills/worklog/scripts/roadmap.mjs.
+      const segments = rest.split('；')
+      const fields = { acceptance: null, status: null, owner: null, progress: null, feature: null }
+      const descriptionParts = [segments[0]]
+      for (const segment of segments.slice(1)) {
+        const field = /^(验收|状态|归属|进展|功能)：(.+)$/.exec(segment)
+        if (!field) {
+          descriptionParts.push(segment)
+          continue
+        }
+        const [, key, value] = field
+        if (key === '验收') fields.acceptance = value.trim()
+        else if (key === '状态') fields.status = value.trim()
+        else if (key === '进展') fields.progress = value.trim()
+        else if (key === '功能') fields.feature = value.trim()
+        else fields.owner = value.trim()
       }
-      const status = field('状态') || '待办'
+      // "…；验收：…。功能：X；归属：…" puts 功能 after a period, so it lands inside 验收.
+      if (!fields.feature && fields.acceptance) {
+        const inline = /功能：([^；。\n]+)/.exec(fields.acceptance)
+        if (inline) {
+          fields.feature = inline[1].trim()
+          fields.acceptance = fields.acceptance.slice(0, inline.index).replace(/[。；]$/, '').trim()
+        }
+      }
+      const head = descriptionParts.join('；')
+      const splitAt = head.indexOf('——')
+      if (splitAt < 0) return
+      const title = head.slice(0, splitAt).trim()
+      let description = head.slice(splitAt + 2).trim()
+      if (!fields.feature) {
+        const inline = /功能：([^；。\n]+)/.exec(description)
+        if (inline) {
+          fields.feature = inline[1].trim()
+          description = description.slice(0, inline.index).replace(/[。；]$/, '').trim()
+        }
+      }
+      if (!title) return
+      const status = fields.status
+      const owner = fields.owner || ownerFile
       entries.push({
         id: `todo:${name}:${index + 1}`,
         priority,
-        title: titlePart.trim(),
+        title,
+        displayTitle: stripAnnotation(title),
+        description,
         status,
-        role: field('归属') || ownerFile,
-        feature: field('功能') || '未分类',
-        acceptance: field('验收'),
-        progress: field('进展'),
+        role: owner,
+        owner,
+        explicitOwner: fields.owner !== null,
+        feature: resolveFeature(fields.feature, title, description, features),
+        acceptance: fields.acceptance || '',
+        progress: fields.progress || '',
         file: `.worklog/todo/${name}`,
         line: index + 1,
+        source: `.worklog/todo/${name}:${index + 1}`,
       })
     })
   }
   return entries
+}
+
+/** `进行中` only counts when it carries an owner and a progress date ≤14 days old. */
+function liveProgress(entry, today = new Date()) {
+  if (entry.status !== '进行中') return { ok: false, reason: null }
+  if (!entry.explicitOwner) return { ok: false, reason: '缺归属' }
+  if (!entry.progress) return { ok: false, reason: '缺进展' }
+  const match = /^(\d{4})-(\d{2})-(\d{2})$/.exec(entry.progress)
+  if (!match) return { ok: false, reason: '进展日期无效' }
+  const year = Number(match[1])
+  const month = Number(match[2])
+  const day = Number(match[3])
+  const stamp = Date.UTC(year, month - 1, day)
+  const probe = new Date(stamp)
+  if (probe.getUTCFullYear() !== year || probe.getUTCMonth() !== month - 1 || probe.getUTCDate() !== day) {
+    return { ok: false, reason: '进展日期无效' }
+  }
+  const todayStamp = Date.UTC(today.getFullYear(), today.getMonth(), today.getDate())
+  const ageDays = Math.floor((todayStamp - stamp) / 86_400_000)
+  if (ageDays > LIVE_PROGRESS_MAX_DAYS) return { ok: false, reason: `进展已过期 ${ageDays} 天` }
+  return { ok: true }
+}
+
+function markDuplicates(entries) {
+  const byTitle = new Map()
+  for (const entry of entries) {
+    const key = String(entry.displayTitle).replace(/\s+/g, '').toLowerCase()
+    if (!byTitle.has(key)) byTitle.set(key, [])
+    byTitle.get(key).push(entry)
+  }
+  for (const group of byTitle.values()) {
+    if (group.length < 2) continue
+    for (const entry of group) {
+      const other = group.find((candidate) => candidate !== entry)
+      if (other) entry.duplicateOf = other.source
+    }
+  }
 }
 
 function readQueueRows() {
@@ -141,132 +278,6 @@ function readQueueRows() {
     })
   })
   return rows
-}
-
-function readTriage() {
-  if (!existsSync(TRIAGE_DIR)) return {}
-  const triage = {}
-  for (const name of readdirSync(TRIAGE_DIR).filter((file) => file.endsWith('.json'))) {
-    try {
-      const payload = JSON.parse(readFileSync(path.join(TRIAGE_DIR, name), 'utf8'))
-      if (payload?.taskId) triage[payload.taskId] = payload
-    } catch {
-      /* one broken stamp must not hide the rest */
-    }
-  }
-  return triage
-}
-
-/**
- * Queue depth from <mesh-home>/ws/<workspace>/tasks.jsonl.
- *
- * The file is an append-only log of STATE CHANGES (one taskId can appear as
- * pending -> started -> settled), so every count below uses the LAST line per
- * taskId; counting lines would overstate the queue (e.g. 22 lines ~= 11 tasks).
- * ETA = median durationMs of the last 20 settled tasks for that target x queue length.
- */
-function readQueueState(meshHome) {
-  const empty = {
-    available: false,
-    tasks: 0,
-    pending: 0,
-    started: 0,
-    queued: 0,
-    oldestWaitMin: null,
-    sessions: {},
-    unknownTargets: {},
-  }
-  if (!meshHome || !existsSync(meshHome)) return empty
-  const wsRoot = path.join(meshHome, 'ws')
-  if (!existsSync(wsRoot)) return empty
-  const lastByTask = new Map()
-  for (const workspace of readdirSync(wsRoot)) {
-    const file = path.join(wsRoot, workspace, 'tasks.jsonl')
-    if (!existsSync(file)) continue
-    for (const line of readFileSync(file, 'utf8').split(/\r?\n/)) {
-      if (!line.trim()) continue
-      try {
-        const entry = JSON.parse(line)
-        if (entry?.taskId) lastByTask.set(entry.taskId, entry)
-      } catch {
-        /* a torn line must not hide the rest */
-      }
-    }
-  }
-  const now = Date.now()
-  const byTarget = new Map()
-  const unknown = { pending: 0, started: 0, queued: 0, oldestWaitMin: null }
-  const settledDurations = new Map()
-  let pending = 0
-  let started = 0
-  let oldestWaitMin = null
-  for (const entry of lastByTask.values()) {
-    const target = entry.targetSessionId ?? entry.targetTitle ?? null
-    if (entry.status === 'pending' || entry.status === 'started') {
-      const waitMin = entry.createdAt ? (now - Number(entry.createdAt)) / 60000 : 0
-      if (!target) {
-        unknown[entry.status] += 1
-        unknown.queued += 1
-        unknown.oldestWaitMin = Math.max(unknown.oldestWaitMin ?? 0, waitMin)
-      } else {
-        if (!byTarget.has(target)) byTarget.set(target, { pending: 0, started: 0, queued: 0, oldestWaitMin: 0 })
-        const bucket = byTarget.get(target)
-        bucket[entry.status] += 1
-        bucket.queued += 1
-        bucket.oldestWaitMin = Math.max(bucket.oldestWaitMin, waitMin)
-      }
-      if (entry.status === 'pending') pending += 1
-      else started += 1
-      oldestWaitMin = Math.max(oldestWaitMin ?? 0, waitMin)
-    } else if (entry.status === 'settled' && target && Number.isFinite(Number(entry.durationMs))) {
-      if (!settledDurations.has(target)) settledDurations.set(target, [])
-      settledDurations.get(target).push(Number(entry.durationMs))
-    }
-  }
-  const median = (values) => {
-    const sorted = [...values].sort((left, right) => left - right)
-    if (!sorted.length) return null
-    const middle = Math.floor(sorted.length / 2)
-    return sorted.length % 2 ? sorted[middle] : Math.round((sorted[middle - 1] + sorted[middle]) / 2)
-  }
-  const sessions = {}
-  for (const [target, bucket] of byTarget) {
-    const durations = (settledDurations.get(target) ?? []).slice(-20)
-    const medianDuration = median(durations)
-    sessions[target] = {
-      ...bucket,
-      oldestWaitMin: Math.round(bucket.oldestWaitMin * 10) / 10,
-      etaMin: medianDuration === null ? null : Math.round((medianDuration * bucket.queued) / 60000),
-      sampleCount: durations.length,
-    }
-  }
-  return {
-    available: true,
-    tasks: lastByTask.size,
-    pending,
-    started,
-    queued: pending + started,
-    oldestWaitMin: oldestWaitMin === null ? null : Math.round(oldestWaitMin * 10) / 10,
-    sessions,
-    unknownTargets: unknown,
-  }
-}
-
-function attachQueue(waker, queueState) {
-  for (const session of waker.sessions) {
-    const bucket = queueState.sessions[session.id] ?? null
-    session.queue = bucket
-      ? { queued: bucket.queued, pending: bucket.pending, started: bucket.started, oldestWaitMin: bucket.oldestWaitMin, etaMin: bucket.etaMin }
-      : { queued: 0, pending: 0, started: 0, oldestWaitMin: null, etaMin: null }
-  }
-  waker.queue = {
-    available: queueState.available,
-    tasks: queueState.tasks,
-    queued: queueState.queued,
-    oldestWaitMin: queueState.oldestWaitMin,
-    unknownTargets: queueState.unknownTargets,
-  }
-  return waker
 }
 
 async function fetchJson(base, route) {
@@ -352,34 +363,126 @@ const EMPTY_WAKER = {
   workspaces: [],
 }
 
+function readTriage() {
+  if (!existsSync(TRIAGE_DIR)) return []
+  const rows = []
+  for (const name of readdirSync(TRIAGE_DIR).filter((file) => file.endsWith('.json')).sort()) {
+    const data = readJson(path.join(TRIAGE_DIR, name))
+    if (!data) continue
+    rows.push({ taskId: name.replace(/\.json$/, ''), ...data })
+  }
+  return rows
+}
+
+function gateRows(gates, entries) {
+  const gateList = Array.isArray(gates?.gates) ? gates.gates : []
+  return gateList.map((gate) => {
+    const requires = Array.isArray(gate.requires) ? gate.requires : []
+    const hits = requires.map((requirement) => {
+      const needle = String(requirement.match ?? '').toLowerCase()
+      if (!needle) return { match: requirement.match, found: true }
+      const found = entries.filter((entry) =>
+        `${entry.title} ${entry.description} ${entry.acceptance}`.toLowerCase().includes(needle))
+      return { match: requirement.match, found: found.length > 0, count: found.length }
+    })
+    const met = hits.filter((hit) => hit.found).length
+    return {
+      id: gate.id,
+      name: gate.name,
+      question: gate.question,
+      total: hits.length,
+      met,
+      satisfied: hits.length > 0 && met === hits.length,
+      missing: hits.filter((hit) => !hit.found).map((hit) => hit.match),
+    }
+  })
+}
+
+function readQueueState(meshHome) {
+  const state = new Map()
+  if (!meshHome) return state
+  const wsDir = path.join(meshHome, 'ws')
+  if (!existsSync(wsDir)) return state
+  for (const dir of readdirSync(wsDir)) {
+    const file = path.join(wsDir, dir, 'tasks.jsonl')
+    if (!existsSync(file)) continue
+    for (const line of readFileSync(file, 'utf8').split(/\r?\n/)) {
+      if (!line.trim()) continue
+      let row
+      try {
+        row = JSON.parse(line)
+      } catch {
+        continue
+      }
+      if (!row?.taskId) continue
+      state.set(row.taskId, row)
+    }
+  }
+  return state
+}
+
+function attachQueue(waker, queueState) {
+  const perRole = new Map()
+  for (const session of waker.sessions) {
+    if (session.role === '未登记') continue
+    if (!perRole.has(session.role)) perRole.set(session.role, [])
+    perRole.get(session.role).push(session)
+  }
+  for (const session of waker.sessions) {
+    const rows = []
+    for (const [taskId, row] of queueState) {
+      if (row.role !== session.role) continue
+      rows.push({ taskId, ...row })
+    }
+    const queued = rows.filter((row) => row.status === 'pending' || row.status === 'started')
+    const waits = queued.map((row) => Date.now() - Number(row.createdAt ?? Date.now())).filter((value) => value > 0)
+    const settled = rows.filter((row) => Number.isFinite(Number(row.durationMs))).map((row) => Number(row.durationMs))
+    const median = settled.length
+      ? [...settled].sort((left, right) => left - right)[Math.floor(settled.length / 2)]
+      : null
+    session.queue = {
+      queued: queued.length,
+      oldestWaitMin: waits.length ? Math.round(Math.max(...waits) / 60_000) : null,
+      etaMin: median === null ? null : Math.round((median * queued.length) / 60_000),
+    }
+  }
+}
+
 function summarize(todos, queue, triage, waker) {
-  const countBy = (status) => todos.filter((todo) => todo.status === status).length
+  const done = todos.filter((todo) => todo.status === '已完成').length
+  const doing = todos.filter((todo) => todo.status === '进行中').length
+  const hidden = waker.sessions.filter((session) => session.hidden).length
+  const queued = waker.sessions.map((session) => session.queue ?? {}).filter((queueState) => queueState.queued)
+  const oldest = queued.map((queueState) => queueState.oldestWaitMin).filter((value) => value !== null && value !== undefined)
   return {
     todoCount: todos.length,
-    doingCount: countBy('进行中'),
-    doneCount: countBy('已完成'),
-    blockedCount: countBy('阻塞'),
+    doingCount: doing,
+    doneCount: done,
     queueCount: queue.length,
-    onlineSessionCount: waker.sessions.filter((session) => session.live && !session.archived).length,
-    coordinatorCount: waker.coordinators.length,
-    hiddenSessionCount: waker.hiddenSessionCount,
-    queuePendingStarted: waker.queue?.queued ?? null,
-    queueOldestWaitMin: waker.queue?.oldestWaitMin ?? null,
-    queueAvailable: Boolean(waker.queue?.available),
-    triageCount: Object.keys(triage).length,
-    pendingTasks: waker.pendingTasks,
+    triageCount: triage.length,
+    onlineSessionCount: waker.sessions.filter((session) => session.live).length,
+    coordinatorCount: waker.sessions.filter((session) => session.role === '协调').length,
+    hiddenSessionCount: hidden,
+    queuePendingStarted: queued.reduce((sum, queueState) => sum + Number(queueState.queued || 0), 0),
+    queueOldestWaitMin: oldest.length ? Math.max(...oldest) : null,
     wakerOnline: waker.online,
   }
 }
 
 function escapeHtml(value) {
-  return String(value ?? '').replace(/[&<>"']/g, (char) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' })[char])
+  return String(value ?? '').replace(/[&<>"']/g, (char) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[char]))
 }
 
 function renderHtml(model) {
-  const { generatedAt, stats, todos, queue, triage, waker, thresholds } = model
-  const payload = JSON.stringify({ todos, queue, triage, waker, stats, thresholds }).replace(/</g, '\\u003c')
+  const { generatedAt, stats, todos, queue, triage, waker, thresholds, gates, checks } = model
+  const payload = JSON.stringify({ todos, queue, triage, waker, stats, thresholds, gates, checks }).replace(/</g, '\\u003c')
   const roles = [...new Set(todos.map((todo) => todo.role))].sort()
+  const features = [...new Set(todos.map((todo) => todo.feature))].sort((left, right) => left.localeCompare(right, 'zh'))
+  const gateRowsData = gateRows(gates, todos)
+  const openGates = gateRowsData.filter((row) => !row.satisfied)
+  const failingChecks = Object.entries(checks?.results ?? {})
+    .flatMap(([gate, items]) => (Array.isArray(items) ? items.map((item) => ({ gate, ...item })) : []))
+    .filter((item) => item && item.ok === false && !item.optional)
 
   return `<!doctype html>
 <html lang="zh-CN">
@@ -390,7 +493,7 @@ function renderHtml(model) {
 <style>
   :root { color-scheme: light; --bg:#f6f7f9; --card:#fff; --line:#e5e7eb; --text:#111827; --muted:#6b7280;
           --green:#15803d; --green-bg:#dcfce7; --blue:#1d4ed8; --blue-bg:#dbeafe; --gray:#4b5563; --gray-bg:#f3f4f6;
-          --amber:#b45309; --amber-bg:#fef3c7; }
+          --amber:#b45309; --amber-bg:#fef3c7; --red:#b91c1c; --red-bg:#fee2e2; }
   * { box-sizing: border-box; }
   body { margin:0; background:var(--bg); color:var(--text); font:14px/1.5 -apple-system, BlinkMacSystemFont, "Segoe UI", "Microsoft YaHei", sans-serif; }
   main { max-width:1180px; margin:0 auto; padding:20px 16px 48px; }
@@ -411,6 +514,7 @@ function renderHtml(model) {
   button { border:1px solid var(--line); background:var(--card); color:var(--text); border-radius:999px; padding:5px 12px; font-size:12px; cursor:pointer; }
   button.active { border-color:#93c5fd; background:#eff6ff; color:#1d4ed8; }
   .toggle { margin-left:auto; font-size:12px; color:var(--muted); }
+  input[type=search] { flex:1 1 220px; min-width:180px; border:1px solid var(--line); border-radius:999px; padding:6px 12px; font-size:12.5px; background:var(--card); color:var(--text); }
   table { width:100%; border-collapse:collapse; }
   th, td { text-align:left; padding:7px 8px; border-bottom:1px solid var(--line); vertical-align:top; font-size:12.5px; }
   th { color:var(--muted); font-weight:600; font-size:11.5px; white-space:nowrap; }
@@ -420,10 +524,27 @@ function renderHtml(model) {
   .chip.doing { color:var(--blue); background:var(--blue-bg); }
   .chip.todo { color:var(--gray); background:var(--gray-bg); }
   .chip.blocked { color:var(--amber); background:var(--amber-bg); }
+  .chip.fail { color:var(--red); background:var(--red-bg); }
   .muted { color:var(--muted); }
   .empty { color:var(--muted); font-size:12px; padding:8px 0; }
-  .feature { margin:14px 0 6px; font-size:13px; font-weight:600; }
+  .warn-mark { color:var(--amber); font-weight:700; cursor:help; }
+  .feature { margin:0; padding:9px 12px; font-size:13px; font-weight:600; cursor:pointer; display:flex; gap:8px; align-items:center; background:#fbfbfc; border:1px solid var(--line); border-radius:10px; }
   .feature span { color:var(--muted); font-weight:400; font-size:12px; }
+  .feature::before { content:'▸'; color:var(--muted); font-size:11px; }
+  .group.open > .feature::before { content:'▾'; }
+  .group { margin:14px 0 6px; }
+  .group > .body { display:none; }
+  .group.open > .body { display:block; }
+  details.entry { border-bottom:1px solid var(--line); }
+  details.entry > summary { display:flex; flex-wrap:wrap; gap:8px; align-items:baseline; padding:7px 8px; cursor:pointer; list-style:none; }
+  details.entry > summary::-webkit-details-marker { display:none; }
+  details.entry > summary:hover { background:#fafafa; }
+  details.entry .prio { font-weight:700; font-size:11.5px; color:var(--muted); }
+  details.entry .badge { margin-left:auto; }
+  details.entry .detail { padding:4px 8px 12px 26px; color:#374151; font-size:12.5px; }
+  details.entry .detail dt { color:var(--muted); font-size:11.5px; margin-top:6px; }
+  details.entry .detail dd { margin:2px 0 0; }
+  details.entry .detail code { font-size:11.5px; color:var(--muted); }
   .session-row { cursor:pointer; }
   .session-row:hover { background:#fafafa; }
   .session-row.hot td { background:#fef2f2; }
@@ -436,7 +557,7 @@ function renderHtml(model) {
 <body>
 <main>
   <h1>任务板 · dsh-mesh</h1>
-  <div class="sub">生成于 ${escapeHtml(generatedAt)} · 数据源：todo / queue / triage${waker.online ? '' : ' · waker 离线（仅账本）'}</div>
+  <div class="sub">生成于 ${escapeHtml(generatedAt)} · 数据源：todo / queue / triage / gates${waker.online ? '' : ' · waker 离线（仅账本）'}</div>
   <section class="grid">
     <div class="stat"><b>${stats.todoCount}</b><span>待办条目</span></div>
     <div class="stat"><b>${stats.doingCount}</b><span>进行中</span></div>
@@ -445,12 +566,14 @@ function renderHtml(model) {
     <div class="stat"><b>${stats.onlineSessionCount}</b><span>在线会话</span></div>
     <div class="stat"><b>${stats.coordinatorCount}</b><span>协调</span></div>
     <div class="stat"><b>${stats.hiddenSessionCount}</b><span>隐藏会话</span></div>
+    <div class="stat"><b>${gateRowsData.length - openGates.length}/${gateRowsData.length}</b><span>关口达成</span></div>
     <div class="stat"><b>${stats.queuePendingStarted ?? '—'}</b><span>排队 pending+started</span></div>
     <div class="stat"><b>${stats.queueOldestWaitMin === null || stats.queueOldestWaitMin === undefined ? '—' : stats.queueOldestWaitMin + 'm'}</b><span>最老等待</span></div>
   </section>
 
   <nav class="tabs">
     <button class="tab active" data-tab="roadmap">路线图</button>
+    <button class="tab" data-tab="gates">关口</button>
     <button class="tab" data-tab="sessions">会话列表</button>
     <button class="tab" data-tab="queue">派单列表</button>
   </nav>
@@ -458,9 +581,34 @@ function renderHtml(model) {
   <section class="panel active" id="panel-roadmap">
     <div class="card">
       <h2>路线图（${todos.length} 条，按功能分组）</h2>
-      <div class="filters" id="roleFilters"><button data-role="全部" class="active">全部</button>${roles.map((role) => `<button data-role="${escapeHtml(role)}">${escapeHtml(role)}</button>`).join('')}</div>
+      <div class="filters">
+        <input type="search" id="searchBox" placeholder="搜索标题 / 说明 / 验收 / 功能…（/ 聚焦）">
+        <button id="expandAll">全部展开</button>
+        <button id="collapseAll">全部折叠</button>
+      </div>
+      <div class="filters" id="priorityFilters"><button data-priority="全部" class="active">全部优先级</button>${PRIORITIES.map((priority) => `<button data-priority="${priority}">${priority}（${todos.filter((todo) => todo.priority === priority && todo.status !== '已完成').length}）</button>`).join('')}</div>
+      <div class="filters" id="statusFilters"><button data-status="全部" class="active">全部状态</button>${STATUSES.map((status) => `<button data-status="${status}">${status}（${todos.filter((todo) => todo.status === status).length}）</button>`).join('')}</div>
+      <div class="filters" id="roleFilters"><button data-role="全部" class="active">全部归属</button>${roles.map((role) => `<button data-role="${escapeHtml(role)}">${escapeHtml(role)}</button>`).join('')}</div>
+      <div class="filters" id="featureFilters"><button data-feature="全部" class="active">全部功能</button>${features.map((feature) => `<button data-feature="${escapeHtml(feature)}">${escapeHtml(feature)}</button>`).join('')}</div>
+      <div class="filters">
+        <button id="toggleDone">显示已完成（${todos.filter((todo) => todo.status === '已完成').length}）</button>
+        <span class="toggle" id="roadmapHint">默认折叠已完成；点分组标题可整组折叠</span>
+      </div>
       <div id="roadmapBody"></div>
       <div class="empty" id="roadmapEmpty" hidden>没有匹配的条目</div>
+    </div>
+  </section>
+
+  <section class="panel" id="panel-gates">
+    <div class="card">
+      <h2>关口（阶段性验收，${gateRowsData.length - openGates.length}/${gateRowsData.length} 达成）</h2>
+      <table>
+        <thead><tr><th>关口</th><th>问题</th><th>状态</th><th>还差什么</th></tr></thead>
+        <tbody>
+${gateRowsData.map((row) => `          <tr><td><b>${escapeHtml(row.id)}</b> ${escapeHtml(row.name)}</td><td>${escapeHtml(row.question)}</td><td>${row.satisfied ? '<span class="chip done">✅ 达成</span>' : `<span class="chip doing">⏳ ${row.met}/${row.total}</span>`}</td><td>${row.satisfied ? '—' : escapeHtml(row.missing.slice(0, 3).join('；')) + (row.missing.length > 3 ? ` 等 ${row.missing.length} 条` : '')}</td></tr>`).join('\n')}
+        </tbody>
+      </table>
+      ${failingChecks.length ? `<h2 style="margin-top:14px">未通过的检查（${failingChecks.length}）</h2><table><thead><tr><th>检查</th><th>项</th><th>说明</th></tr></thead><tbody>${failingChecks.map((item) => `<tr><td>${escapeHtml(item.gate)}</td><td>${escapeHtml(item.name ?? item.id ?? '—')}</td><td class="muted">${escapeHtml(item.detail ?? item.message ?? '')}</td></tr>`).join('')}</tbody></table>` : ''}
     </div>
   </section>
 
@@ -497,10 +645,10 @@ function renderHtml(model) {
 <script>
 const DATA = ${payload};
 const esc = (value) => String(value ?? '').replace(/[&<>"']/g, (c) => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
-const STATUS_ORDER = ['进行中', '待办', '未开始', '已完成'];
+const STATUS_ORDER = ['进行中', '未开始', '已完成'];
 const statusRank = (status) => {
   const index = STATUS_ORDER.findIndex((item) => String(status).includes(item));
-  return index === -1 ? 2 : index;
+  return index === -1 ? 1 : index;
 };
 const chipClass = (status) => {
   const value = String(status ?? '');
@@ -522,13 +670,55 @@ const relTime = (value) => {
 };
 const cwdTail = (cwd) => String(cwd ?? '').split(/[\\\\/]/).filter(Boolean).slice(-2).join('/') || '—';
 
+let activePriority = '全部';
+let activeStatus = '全部';
 let activeRole = '全部';
+let activeFeature = '全部';
 let activeQueueStatus = '全部';
 let activeQueueRole = '全部';
 let showAllSessions = false;
+let showDone = false;
+let searchText = '';
+
+function matchesFilters(todo) {
+  if (activePriority !== '全部' && todo.priority !== activePriority) return false;
+  if (activeRole !== '全部' && todo.role !== activeRole) return false;
+  if (activeFeature !== '全部' && todo.feature !== activeFeature) return false;
+  if (!showDone && todo.status === '已完成') return false;
+  if (activeStatus !== '全部' && todo.status !== activeStatus) return false;
+  if (searchText) {
+    const haystack = [todo.displayTitle, todo.description, todo.acceptance, todo.feature, todo.role, todo.progress]
+      .join(' ').toLowerCase();
+    if (!haystack.includes(searchText)) return false;
+  }
+  return true;
+}
+
+function renderEntry(todo) {
+  const live = todo.liveInProgress;
+  const mark = todo.duplicateOf
+    ? '<span class="warn-mark" title="与 ' + esc(todo.duplicateOf) + ' 疑似重复">⚠</span>'
+    : (todo.status === '进行中' && live && live.ok === false && live.reason
+        ? '<span class="warn-mark" title="进行中但' + esc(live.reason) + '，按待办处理">⚠</span>'
+        : '');
+  const detail = '<div class="detail"><dl>' +
+    '<dt>功能</dt><dd>' + esc(todo.feature) + '</dd>' +
+    (todo.description ? '<dt>说明</dt><dd>' + esc(todo.description) + '</dd>' : '') +
+    '<dt>验收</dt><dd>' + esc(todo.acceptance || '—') + '</dd>' +
+    '<dt>归属</dt><dd>' + esc(todo.role) + '</dd>' +
+    (todo.progress ? '<dt>进展</dt><dd>' + esc(todo.progress) + '</dd>' : '') +
+    '<dt>源文件</dt><dd><code>' + esc(todo.source) + '</code></dd>' +
+    '</dl></div>';
+  return '<details class="entry"><summary>' +
+    '<span class="prio">' + esc(todo.priority) + '</span>' +
+    '<span class="muted">' + esc(todo.role) + '</span>' +
+    '<span>' + esc(todo.displayTitle) + '</span>' +
+    '<span class="badge ' + chipClass(todo.status) + '">' + esc(todo.status || '—') + '</span>' +
+    mark + '</summary>' + detail + '</details>';
+}
 
 function renderRoadmap() {
-  const rows = DATA.todos.filter((todo) => activeRole === '全部' || todo.role === activeRole);
+  const rows = DATA.todos.filter(matchesFilters);
   const groups = new Map();
   for (const todo of rows) {
     const key = todo.feature || '未分类';
@@ -538,15 +728,15 @@ function renderRoadmap() {
   const html = [...groups.entries()].sort(([left], [right]) => left.localeCompare(right, 'zh')).map(([feature, items]) => {
     const sorted = [...items].sort((left, right) => statusRank(left.status) - statusRank(right.status));
     const done = sorted.filter((item) => item.status === '已完成').length;
-    return '<div class="feature">' + esc(feature) + ' <span>· ' + sorted.length + ' 条（已完成 ' + done + '）</span></div>' +
-      '<table><tbody>' + sorted.map((todo) =>
-        '<tr><td class="num">' + esc(todo.priority) + '</td><td>' + esc(todo.role) + '</td>' +
-        '<td><span class="' + chipClass(todo.status) + '">' + esc(todo.status) + '</span></td>' +
-        '<td>' + esc(todo.title) + '</td>' +
-        '<td class="accept muted">' + esc((todo.acceptance || '').slice(0, 110)) + '</td></tr>').join('') + '</tbody></table>';
+    return '<div class="group open"><div class="feature">' + esc(feature) +
+      ' <span>· ' + sorted.length + ' 条（已完成 ' + done + '）</span></div>' +
+      '<div class="body">' + sorted.map(renderEntry).join('') + '</div></div>';
   }).join('');
   document.getElementById('roadmapBody').innerHTML = html;
   document.getElementById('roadmapEmpty').hidden = rows.length > 0;
+  document.querySelectorAll('.group > .feature').forEach((header) => header.addEventListener('click', () => {
+    header.parentElement.classList.toggle('open');
+  }));
 }
 
 function queueHistoryFor(session) {
@@ -577,7 +767,7 @@ function renderSessions() {
             : '<li class="muted">无关联派单记录</li>') +
           '</ul></td></tr>';
         return '<tr class="session-row' + (hot ? ' hot' : '') + '" data-session="' + esc(session.id) + '">' +
-          '<td>' + esc(session.title) + ' <span class="muted">' + esc(session.id.replace(/^session-/, '').slice(0, 8)) + '</span></td>' +
+          '<td>' + esc(session.title) + ' <span class="muted">' + esc(String(session.id).replace(/^session-/, '').slice(0, 8)) + '</span></td>' +
           '<td>' + esc(session.role) + '</td>' +
           '<td>' + (session.live ? 'live' : 'idle') + (session.archived ? ' · archived' : '') + (session.registered ? '' : ' · 未登记') + '</td>' +
           '<td>' + relTime(session.lastActive) + '</td>' +
@@ -609,26 +799,57 @@ function renderQueue() {
   document.getElementById('queueEmpty').hidden = rows.length > 0;
 }
 
+function bindFilterGroup(selector, stateKey) {
+  document.querySelectorAll(selector + ' button').forEach((button) => button.addEventListener('click', () => {
+    const value = button.dataset[selector.includes('priority') ? 'priority' : selector.includes('status') ? 'status' : selector.includes('feature') ? 'feature' : 'role'];
+    if (stateKey === 'priority') activePriority = value;
+    else if (stateKey === 'status') activeStatus = value;
+    else if (stateKey === 'role') activeRole = value;
+    else if (stateKey === 'feature') activeFeature = value;
+    else if (stateKey === 'queueStatus') activeQueueStatus = value;
+    else if (stateKey === 'queueRole') activeQueueRole = value;
+    document.querySelectorAll(selector + ' button').forEach((item) => item.classList.toggle('active', item === button));
+    if (stateKey === 'queueStatus' || stateKey === 'queueRole') renderQueue();
+    else renderRoadmap();
+  }));
+}
+
 function bindTabs() {
   document.querySelectorAll('.tab').forEach((tab) => tab.addEventListener('click', () => {
     document.querySelectorAll('.tab').forEach((item) => item.classList.toggle('active', item === tab));
     document.querySelectorAll('.panel').forEach((panel) => panel.classList.toggle('active', panel.id === 'panel-' + tab.dataset.tab));
   }));
-  document.querySelectorAll('#roleFilters button').forEach((button) => button.addEventListener('click', () => {
-    activeRole = button.dataset.role;
-    document.querySelectorAll('#roleFilters button').forEach((item) => item.classList.toggle('active', item === button));
+  bindFilterGroup('#priorityFilters', 'priority');
+  bindFilterGroup('#statusFilters', 'status');
+  bindFilterGroup('#roleFilters', 'role');
+  bindFilterGroup('#featureFilters', 'feature');
+  bindFilterGroup('#queueStatusFilters', 'queueStatus');
+  bindFilterGroup('#queueRoleFilters', 'queueRole');
+  document.getElementById('toggleDone').addEventListener('click', (event) => {
+    showDone = !showDone;
+    event.target.classList.toggle('active', showDone);
+    event.target.textContent = showDone ? '隐藏已完成' : '显示已完成（' + DATA.todos.filter((todo) => todo.status === '已完成').length + '）';
     renderRoadmap();
-  }));
-  document.querySelectorAll('#queueStatusFilters button').forEach((button) => button.addEventListener('click', () => {
-    activeQueueStatus = button.dataset.status;
-    document.querySelectorAll('#queueStatusFilters button').forEach((item) => item.classList.toggle('active', item === button));
-    renderQueue();
-  }));
-  document.querySelectorAll('#queueRoleFilters button').forEach((button) => button.addEventListener('click', () => {
-    activeQueueRole = button.dataset.role;
-    document.querySelectorAll('#queueRoleFilters button').forEach((item) => item.classList.toggle('active', item === button));
-    renderQueue();
-  }));
+  });
+  document.getElementById('expandAll').addEventListener('click', () => {
+    document.querySelectorAll('.group').forEach((group) => group.classList.add('open'));
+    document.querySelectorAll('details.entry').forEach((entry) => { entry.open = true; });
+  });
+  document.getElementById('collapseAll').addEventListener('click', () => {
+    document.querySelectorAll('.group').forEach((group) => group.classList.remove('open'));
+    document.querySelectorAll('details.entry').forEach((entry) => { entry.open = false; });
+  });
+  const searchBox = document.getElementById('searchBox');
+  searchBox.addEventListener('input', () => {
+    searchText = searchBox.value.trim().toLowerCase();
+    renderRoadmap();
+  });
+  document.addEventListener('keydown', (event) => {
+    if (event.key === '/' && document.activeElement !== searchBox) {
+      event.preventDefault();
+      searchBox.focus();
+    }
+  });
   document.getElementById('showAllSessions').addEventListener('click', () => {
     showAllSessions = !showAllSessions;
     document.getElementById('showAllSessions').classList.toggle('active', showAllSessions);
@@ -654,19 +875,25 @@ function main() {
     return 0
   }
   const todos = readTodoEntries()
+  markDuplicates(todos)
+  const today = new Date()
+  for (const todo of todos) todo.liveInProgress = liveProgress(todo, today)
   const queue = readQueueRows()
   const triage = readTriage()
+  const gates = readJson(GATES_FILE)
+  const checks = readJson(CHECKS_FILE)
   return (async () => {
     const waker = options.offline ? EMPTY_WAKER : await readWaker(options.wakerUrl)
     attachQueue(waker, options.offline ? readQueueState(null) : readQueueState(options.meshHome))
     const stats = summarize(todos, queue, triage, waker)
     const thresholds = { queueThreshold: options.queueThreshold, waitThreshold: options.waitThreshold }
-    const summary = `todo=${stats.todoCount} doing=${stats.doingCount} done=${stats.doneCount} queue=${stats.queueCount} sessions=${waker.sessions.length} hiddenSessions=${stats.hiddenSessionCount} coordinators=${stats.coordinatorCount} pendingStarted=${stats.queuePendingStarted ?? '—'} oldestWaitMin=${stats.queueOldestWaitMin ?? '—'} waker=${stats.wakerOnline ? 'online' : 'offline'}`
+    const gateData = gateRows(gates, todos)
+    const summary = `todo=${stats.todoCount} doing=${stats.doingCount} done=${stats.doneCount} queue=${stats.queueCount} sessions=${waker.sessions.length} hiddenSessions=${stats.hiddenSessionCount} coordinators=${stats.coordinatorCount} gates=${gateData.filter((row) => row.satisfied).length}/${gateData.length} pendingStarted=${stats.queuePendingStarted ?? '—'} oldestWaitMin=${stats.queueOldestWaitMin ?? '—'} waker=${stats.wakerOnline ? 'online' : 'offline'}`
     if (!options.out) {
       console.log(summary)
       return 0
     }
-    const model = { generatedAt: new Date().toISOString(), stats, todos, queue, triage, waker, thresholds }
+    const model = { generatedAt: new Date().toISOString(), stats, todos, queue, triage, waker, thresholds, gates, checks }
     const out = path.resolve(options.out)
     mkdirSync(path.dirname(out), { recursive: true })
     writeFileSync(out, renderHtml(model), 'utf8')

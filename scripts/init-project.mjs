@@ -4,7 +4,7 @@
  *
  * Creates an idempotent skeleton in an existing git repository:
  *   .worklog/todo/<role>.md, WORKLOG.md, dispatch/queue.md, gates.json, ops/
- *   .worklog/bin/{roadmap,defects,dispatch}.mjs  (thin forwarders)
+ *   .worklog/bin/{roadmap,defects,rotate,dispatch}.mjs  (thin forwarders)
  *   AGENTS.md  (rendered from docs/agents-template.md)
  *   .gitignore gets ".worklog/" once
  *
@@ -93,7 +93,7 @@ function parseArgs(argv) {
 }
 
 function forwarder(kind, dirCandidates, extraNote) {
-  const scriptName = kind === 'dispatch' ? 'mesh-dispatch.mjs' : `${kind}.mjs`
+  const scriptName = kind === 'dispatch' ? 'mesh-dispatch.mjs' : kind === 'rotate' ? 'rotate-session.mjs' : `${kind}.mjs`
   const defaults =
     kind === 'roadmap'
       ? "const worklogDir = path.resolve(here, '..', '..', '.worklog')\nconst defaults = ['--worklog-dir', worklogDir, '--out', path.resolve(here, '..', '..', 'ROADMAP.md'), '--gates', path.join(worklogDir, 'gates.json')]"
@@ -242,6 +242,7 @@ function artifacts(options) {
     'ROADMAP.md': roadmapFile(options.name),
     '.worklog/bin/roadmap.mjs': forwarder('roadmap', WORKLOG_SKILL_DIRS, 'Set WORKLOG_SCRIPTS to the skill scripts directory to override.'),
     '.worklog/bin/defects.mjs': forwarder('defects', WORKLOG_SKILL_DIRS, 'Set WORKLOG_SCRIPTS to the skill scripts directory to override.'),
+    '.worklog/bin/rotate.mjs': forwarder('rotate', WORKLOG_SKILL_DIRS, 'Session rotation executor (rotate-session.mjs in the worklog skill). Set WORKLOG_SCRIPTS to override.'),
     '.worklog/bin/dispatch.mjs': forwarder('dispatch', DISPATCH_DIRS, `Optional local helper. Waker URL: ${options.dispatchUrl} (MESH_WAKER_URL).`),
   }
 }
@@ -317,7 +318,7 @@ function driftCheck(options) {
 function scaffoldJson(options, generated) {
   const templateText = readFileSync(TEMPLATE, 'utf8')
   const files = {}
-  for (const rel of ['AGENTS.md', 'ROADMAP.md', '.worklog/bin/roadmap.mjs', '.worklog/bin/defects.mjs', '.worklog/bin/dispatch.mjs']) {
+  for (const rel of ['AGENTS.md', 'ROADMAP.md', '.worklog/bin/roadmap.mjs', '.worklog/bin/defects.mjs', '.worklog/bin/rotate.mjs', '.worklog/bin/dispatch.mjs']) {
     files[rel] = sha256(generated[rel])
   }
   return JSON.stringify(
@@ -358,6 +359,7 @@ function main() {
     [path.join(root, 'ROADMAP.md'), () => generated['ROADMAP.md']],
     [path.join(worklog, 'bin', 'roadmap.mjs'), () => generated['.worklog/bin/roadmap.mjs']],
     [path.join(worklog, 'bin', 'defects.mjs'), () => generated['.worklog/bin/defects.mjs']],
+    [path.join(worklog, 'bin', 'rotate.mjs'), () => generated['.worklog/bin/rotate.mjs']],
     [path.join(worklog, 'bin', 'dispatch.mjs'), () => generated['.worklog/bin/dispatch.mjs']],
     [path.join(worklog, 'scaffold.json'), () => scaffoldJson(options, generated)],
   ]

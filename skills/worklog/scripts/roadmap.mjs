@@ -65,6 +65,8 @@ Options:
   --no-checks                skip {check} gate requirements
   --fail-on-check            exit 1 when a non-optional check fails
   --strict                   treat missing 功能： and 未分类 entries as errors (default: warning only)
+  --no-html                  do not write <worklog-dir>/roadmap.html (the board replaces it)
+  --html-only                rerender only the legacy HTML view
 
 Exit codes: 0 = OK, 1 = drift or parse error (or failed check with --fail-on-check), 2 = usage / missing markers.`
 
@@ -78,6 +80,7 @@ function parseArgs(argv) {
     mode: 'check',
     json: false,
     htmlOnly: false,
+    noHtml: false,
     worklogDir: './.worklog',
     out: null,
     gates: null,
@@ -103,6 +106,9 @@ function parseArgs(argv) {
       case '--check': options.mode = 'check'; break
       case '--json': options.json = true; break
       case '--html-only': options.htmlOnly = true; break
+      // The board (scripts/gen-board.mjs) replaces roadmap.html as the HTML view;
+      // --no-html keeps --write from emitting a second, narrower copy.
+      case '--no-html': options.noHtml = true; break
       case '--worklog-dir': options.worklogDir = takeValue(); break
       case '--out': options.out = takeValue(); break
       case '--gates': options.gates = takeValue(); break
@@ -1095,7 +1101,7 @@ function hasFailingCheck(checkResults) {
   return false
 }
 
-async function checkRoadmap(roadmapPath, htmlPath, entries, generatedAt, hash, version, gates, sourceLabel, features, checkResults, failOnCheck) {
+async function checkRoadmap(roadmapPath, htmlPath, entries, generatedAt, hash, version, gates, sourceLabel, features, checkResults, failOnCheck, skipHtmlCheck = false) {
   if (version && version.packageVersion && version.value !== version.packageVersion) {
     console.error(`ERROR: version drift: ${version.key}=${version.value} vs package.json=${version.packageVersion}`)
     console.error('align the version constant and package.json before checking the ROADMAP block')
@@ -1108,7 +1114,7 @@ async function checkRoadmap(roadmapPath, htmlPath, entries, generatedAt, hash, v
   const expected = stripGenerated(buildSegment(entries, generatedAt, hash, version, gates, sourceLabel, features, checkResults))
   if (actual === expected) {
     console.log(`OK: ROADMAP auto section matches todo (${entries.length} items)`)
-    await warnIfHtmlStale(htmlPath, hash)
+    if (!skipHtmlCheck) await warnIfHtmlStale(htmlPath, hash)
     warnIfDemotedInProgress(entries)
     warnIfGateMisses(entries, gates)
     if (failOnCheck && hasFailingCheck(checkResults)) {
@@ -1225,7 +1231,7 @@ async function main() {
   }
 
   if (options.mode === 'check') {
-    await checkRoadmap(roadmapPath, htmlPath, entries, generatedAt, hash, version, gates, sourceLabel, features, checkResults, options.failOnCheck)
+    await checkRoadmap(roadmapPath, htmlPath, entries, generatedAt, hash, version, gates, sourceLabel, features, checkResults, options.failOnCheck, options.noHtml)
     return
   }
 
@@ -1236,8 +1242,12 @@ async function main() {
     const counts = countEntries(entries)
     console.log(`wrote ROADMAP: ${counts.total} items (P0 ${counts.P0} / P1 ${counts.P1} / P2 ${counts.P2}, done ${counts.done}) -> ${roadmapPath}`)
     try {
-      await writeHtml(htmlPath, entries, generatedAt, hash, gates, sourceLabel)
-      console.log(`wrote HTML -> ${htmlPath}`)
+      if (options.noHtml) {
+        console.log('skipped HTML (--no-html): the board at <worklog>/board.html is the HTML view')
+      } else {
+        await writeHtml(htmlPath, entries, generatedAt, hash, gates, sourceLabel)
+        console.log(`wrote HTML -> ${htmlPath}`)
+      }
     } catch (error) {
       console.warn(`warning: HTML render failed (ROADMAP was written): ${error.message}`)
     }

@@ -2,7 +2,7 @@
 # 工具契约（高频失败的对策）
 
 > 技能讲**流程**，本页讲**契约**：每次写文件、跑命令、调工具都要守的硬规则。
-> 维护：2026-11-23 · 复查周期 120 天 · 由 `node scripts/check-tool-contract.mjs` 检查（章节、时效、失败台账覆盖）。
+> 维护：2026-11-30 · 复查周期 120 天 · 由 `node scripts/check-tool-contract.mjs` 检查（章节、时效、失败台账覆盖）。
 > 判据：失败台账的 top 签名必须在本页 §4 有对应行；出现新的高频失败 → 先补本页，再改习惯。
 
 ## 1. 写文件（edit / write）
@@ -47,14 +47,14 @@
 | `cannot resolve ... parent path segment is not a directory` | 检查父目录；别写到文件路径下 |
 | `file changed since it was read` | 重新 `read` 再改 |
 | `cannot read ... not found` / `binary file` | 先确认路径（`glob`/`ls`）；二进制别用文本工具 |
-| `unknown tool "ps"` | 用 `pwsh` |
-| `unknown tool "mesh_send"` | 用宿主名 `mcp__mesh__mesh_send` |
+| `unknown tool "ps"` / `unknown tool "mesh_send"` 等短名 | 用宿主实际暴露的名：命令 `pwsh`，mesh 工具带 `mcp__mesh__` 前缀；别凭记忆自造工具名 |
 | `refusing to send a message to yourself` | `to` 必须是另一个 agent；自测用临时 agent |
 | `invalid escalation: justification ...` | 同时给 `sandbox_permissions` |
 | `input must be an object`（cordis_inspect_query 等） | 传对象/JSON，不要传字符串 |
 | `mesh_ask ... timeout` | 缩短问题/选项，或改成直接提问 |
 | `tool call aborted` | 改后台作业，或缩短命令 |
 | `fetch failed` / `web fetch failed` | 换通路（curl / node / IWR），同一 URL 不原样重试第 3 次 |
+| `search failed (exit 2)`（rg: IO error / 系统找不到指定的文件） | 路径已删或落在 `app.asar` 虚拟目录：先用 `read`/`glob` 复核路径，asar 内文件改走 node 读 |
 | `offset N is out of range` | 文件比预期短：先 `read` 全文拿真实行数，再定 offset；不按记忆的旧行号继续加 |
 | `unknown job <id>` / `wait aborted` | job id 只在当前会话有效；隔夜或换会话后用 `job_list` 复查，失效就放弃重跑 |
 
