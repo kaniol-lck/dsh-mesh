@@ -4,6 +4,10 @@
 
 > 最新发布：`0.10.1`（尚未发布）。
 
+## [未发布]
+
+暂无变更。
+
 ## [0.10.1] - 2026-11-30
 
 ### Fixed
@@ -42,10 +46,6 @@
 - **修复两个在实现中被测试抓到的真缺陷**（T-mwzvjvwz）：① `normalizeWorkspaceEntry` 是白名单，`roleSessions`/`roleProjection` 不加进去就会出现「写进去、下一次读取时静默丢掉」——投影类数据最坏的失败形态，因为它看起来像已生效；② `pushedAt` 必须由落盘方按「本机何时听到」打时间戳，照抄请求会把每行留成 0，而调用方的 `since` 是「角色何时换手」的另一件事，混用会让重发的旧投影看起来像新轮换。
 - **配置表补齐三行**（T-mwzvjvwz）：`unboundDeliveryMode`、`unboundAutoCreateMaxPerHour`（T-mwzfxyb7 引入但未入表）与 `restartGraceMs`（更早遗漏）。`check-config-docs` 现为 112 键全覆盖、`NOT-IN-TABLE 0`。
 
-
-## [未发布]
-
-暂无变更。
 
 ## [0.9.0] - 2026-11-28
 

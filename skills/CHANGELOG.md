@@ -4,7 +4,11 @@
 
 > 最新发布：`0.4.1`。
 
-## [0.4.1] - 2026-11-29
+## [未发布]
+
+暂无变更。
+
+## [0.4.1] - 2026-11-30
 
 ### Added
 
@@ -25,10 +29,6 @@
   怎么读——**空数组不等于看门狗在跑**。收到提醒后的动作是「评估安全点 → 征求 owner 批准 → 执行轮换脚本」，
   批准是唯一的人工环节。附配置键 `rotationWatchdogMs` / `rotationWatchdogMB` / `rotationWatchdogCooldownMs` /
   `rotationWatchdogAdvice`。
-
-## [未发布]
-
-暂无变更。
 
 ## [0.3.0] - 2026-11-28
 
