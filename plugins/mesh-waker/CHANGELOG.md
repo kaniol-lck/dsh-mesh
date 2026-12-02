@@ -12,7 +12,7 @@
 - **`/mesh/inject` 与 `mesh_dispatch` 的分支顺序不一致，锁被 digest 绕过**：`mesh_dispatch` 是「锁优先 → digest → 注入」（7301-7306 有专门注释记录过这个修复），而 `/mesh/inject` 是「digest 优先 → 锁 → 注入」。后果是同一条路走工具与走 HTTP 的并发语义不同：被锁的任务先被公告进 digest、然后才去等锁，任务板上显示「已公告」而 worktree 仍属别人。现对齐为锁优先——并发保护不因投递时机优化而让步。
 - **`/mesh/inject` 的返回体没有 `digestQueued`**：`mesh_dispatch` 会回 `digestQueued: true` 告诉调用方「这条只上板、不会自动结算」，`/mesh/inject` 只回 `ok:true`，调用方无从区分「真投递」与「只公告」。现补同名同义字段，调用方一套判据。
 - **`/mesh/status.pendingTaskList` 的 `status` 恒为空、`createdAt` 缺失**：这两个字段只在 registry 行上，而该视图直接投影 `pendingTasks` 的生命周期对象。「这单卡在哪一步」因此只能翻 `tasks.jsonl`。现从 registry 补齐，并加上 `declaredOnly` / `seenAt` / `ackedAt` / `notifiedAt`，让「为什么没有回执」不必读日志就能回答。
-- **重启后告警无处可投，看门狗等于哑火**（本次修完后在 NAS 上当场暴露）：`claimSweep` 扫的是 `taskRows`，而插件重启后 `pendingTasks` 为空，通知里的投递地址只能从行上取。但 `requesterSessionId` **从未被持久化**（只存在于内存的生命周期对象），旧行又只有 `requester`——于是 advisory 建好了却只是 `receipt … unclaimed delivery skipped: no requester, receiptTo is empty`。即：一套专门用来追「公告了没人声明」的告警，最难触发的场景（跨重启）恰好发不出去。现 `recordTaskPending` 持久化 `requesterSessionId`，并在缺失时回退到「`requester` 本身就是 session id」的旧行，标题类 requester 不会被误当会话 id。
+- **重启后告警无处可投，看门狗等于哑火**（本次修完后在 NAS 上当场暴露）：`claimSweep` 扫的是 `taskRows`，而插件重启后 `pendingTasks` 为空，通知里的投递地址只能从行上取。但 `requesterSessionId` **从未被持久化**（只存在于内存的生命周期对象），旧行又只有 `requester`——于是 advisory 建好了却只是 `receipt … unclaimed delivery skipped: no requester, receiptTo is empty`。即：一套专门用来追「公告了没人声明」的告警，最难触发的场景（跨重启）恰好发不出去。现 `recordTaskPending` 持久化 `requesterSessionId`，并在缺失时回退到「`requester` 本身就是 session id」的旧行，标题类 requester 不会被误当会话 id。同时把 `claimWarnedAt` / `unfulfilledAt` / `stalledReason` 加进 `/mesh/tasks/<id>` 的投影——这三个字段是**一次性**的，置位后不再重复告警，缺了它们「为什么这条现在不响了」只能靠翻 `tasks.jsonl`。
 
 ### Changed
 

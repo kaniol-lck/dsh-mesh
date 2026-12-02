@@ -233,6 +233,12 @@ export function createTaskRegistry(deps) {
       // through /mesh/tasks and /mesh/status, so "read but never declared" could not be told
       // apart from "never touched".
       seenAt: row.seenAt ?? null,
+      // Watchdog bookkeeping, same reason as seenAt: without these a row that the sweep already
+      // reported looks identical to one it never examined, so "why is this silent?" can only be
+      // answered by grepping tasks.jsonl.
+      claimWarnedAt: row.claimWarnedAt ?? null,
+      unfulfilledAt: row.unfulfilledAt ?? null,
+      stalledReason: row.stalledReason ?? null,
       ...(row.declaredOnly === true ? { declaredOnly: true } : {}),
       // Receipt digest (T-467): which requester the merged notice goes to, and when it was sent.
       receiptStatus: row.receiptStatus ?? null,

@@ -73,5 +73,9 @@ stall 看门狗则根本不监视公告任务。两个看门狗都以为对方�
 `/mesh/status.pendingTaskList` 每项含：`taskId`、`sessionId`、`status`、`createdAt`、
 `declaredOnly`、`seenAt`、`ackedAt`、`notifiedAt`、`requester`、`injectedAt`、`receipt`、`baselineTurn`。
 
+`/mesh/tasks/<id>` 另有看门狗记账字段：`claimWarnedAt`（已发过 `unclaimed` advisory）、
+`unfulfilledAt`（已发过 `unfulfilled` advisory）、`stalledReason`。它们都是**一次性**的：置位后
+同一条任务不会再报第二次。要判断「为什么这条现在不响了」，先看这些字段，而不是以为扫描没跑。
+
 `status` / `createdAt` 取自 registry 行。这个视图曾经直接投影生命周期对象，导致 `status` 恒为空、
 `createdAt` 缺失，「卡在哪一步」只能翻 `tasks.jsonl`——**能在状态接口里回答的问题，不应该要求人去读日志**。
