@@ -20,17 +20,23 @@ export function createUnclaimedNotice({
   fileLog = () => {},
   config = {},
 }) {
-  return function sendUnclaimedNotice(taskId, task, { waitedMs = 0, started = false } = {}) {
+  return function sendUnclaimedNotice(
+    taskId,
+    task,
+    { waitedMs = 0, started = false, status = 'unclaimed', reasonKind = 'unclaimed', reasonText = null } = {},
+  ) {
     const row = rowFor(taskId) ?? null
     const mode = ['file', 'queue', 'wake'].includes(row?.receiptMode) ? row.receiptMode : 'queue'
     const receipt = buildReceipt({
       taskId,
       sessionId: task?.sessionId ?? row?.targetSessionId ?? null,
-      status: 'unclaimed',
-      reasonKind: 'unclaimed',
-      reasonDetail: `digest announced ${Math.round(waitedMs / 1000)}s ago, no mesh_complete yet${
-        started ? ' (the session did start a turn)' : ' (no turn observed yet)'
-      }`,
+      status,
+      reasonKind,
+      reasonDetail:
+        reasonText ??
+        `digest announced ${Math.round(waitedMs / 1000)}s ago, no mesh_complete yet${
+          started ? ' (the session did start a turn)' : ' (no turn observed yet)'
+        }`,
       injectedAt: Number(row?.notifiedAt) || task?.injectedAt || null,
       endedAt: Date.now(),
       receiptMode: mode,

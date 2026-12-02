@@ -178,6 +178,15 @@ export function createTaskLifecycle(deps) {
       // `claimState()` decides the rest from the row's own markers.
       if (!row.declaredOnly) continue
       if (row.status !== 'pending' && row.status !== 'started') continue
+      // A session works on one turn at a time. While it holds an open turn, "no declaration
+      // yet" is not evidence of neglect — the worker is busy inside the very turn that will
+      // declare. Reporting then produced graded noise: two tasks were actively running (the
+      // UI showed them as 跑着) and the owner still received "unclaimed" advisories for them
+      // (2026-12-03). Wait for the turn to end; the window keeps running, so a session that
+      // stays stuck still trips the 2x threshold below.
+      const openTurn = deps.livenessFor(row.targetSessionId)?.openTurn ?? null
+      const waitedForTurn = now - Number(row.notifiedAt)
+      if (openTurn !== null && waitedForTurn < windowMs * 2) continue
       const task = deps.pendingTasks.get(taskId) ?? null
       const claimStatus = claimState(row, {
         now,
@@ -198,6 +207,12 @@ export function createTaskLifecycle(deps) {
           deps.sendUnclaimedNotice?.(taskId, task ?? { sessionId: row.targetSessionId }, {
             waitedMs: waited,
             started: Boolean(row.startedAt || row.seenAt),
+            // The receipt must say the same thing as the log. It used to be built with a
+            // hardcoded `unclaimed`, so an acked task that was visibly running produced a
+            // notice reading "unclaimed" — the opposite of its own row.
+            status: 'unfulfilled',
+            reasonKind: 'unfulfilled',
+            reasonText: `digest acknowledged ${Math.round(waited / 1000)}s ago but never declared (\`mesh_complete\` missing); ack is "I saw it", not "it is done"`,
           })
         } catch (error) {
           deps.fileLog(`digest claim advisory failed task=${taskId}: ${error?.message ?? error}`)

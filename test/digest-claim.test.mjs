@@ -267,7 +267,41 @@ test('unclaimed notice: the advisory is still addressable after a restart', () =
   assert.equal(delivered[2].targetSessionId, '', 'a title is not silently treated as a session id')
 })
 
-test('claim sweep: a settled digest task raises no alarm', () => {  const { flow, logs, notices, taskRows } = makeLifecycle()
+test('claim sweep: a session holding an open turn is not reported as unclaimed', () => {
+  // 2026-12-03: two tasks were visibly running (the UI showed 跑着) and the owner still got
+  // "unclaimed" advisories for them. A session works one turn at a time, so while a turn is
+  // open "no declaration yet" is not neglect — the worker is inside the turn that will declare.
+  const { flow, logs, notices, taskRows, deps } = makeLifecycle()
+  taskRows.set('T-busy', staleRow({ taskId: 'T-busy', targetSessionId: WORKER, ackedAt: Date.now() - WINDOW }))
+  deps.liveness.set(WORKER, { openTurn: 7, openCalls: new Map(), openJobs: new Map(), openApprovals: new Map() })
+  flow.claimSweep()
+  assert.equal(notices.length, 0, 'a busy session must not be nagged')
+  assert.doesNotMatch(logs.join('\n'), /T-busy/)
+
+  // But a session that stays stuck past twice the window is still reported — the guard must
+  // not turn into a permanent silence.
+  taskRows.set(
+    'T-stuck',
+    staleRow({ taskId: 'T-stuck', targetSessionId: WORKER, notifiedAt: Date.now() - WINDOW * 3, ackedAt: Date.now() - WINDOW * 3 }),
+  )
+  flow.claimSweep()
+  assert.match(logs.join('\n'), /WARN digest task unfulfilled task=T-stuck/)
+})
+
+test('claim sweep: the unfulfilled receipt says unfulfilled, not unclaimed', () => {
+  // The receipt is built by the same factory as the "unclaimed" advisory. It used to hardcode
+  // status `unclaimed`, so an acked task that was running produced a notice contradicting its
+  // own row (ackedAt set, yet "unclaimed"). The log said unfulfilled; the receipt did not.
+  const { flow, notices, taskRows } = makeLifecycle()
+  taskRows.set('T-acked', staleRow({ taskId: 'T-acked', ackedAt: Date.now() - WINDOW }))
+  flow.claimSweep()
+  assert.equal(notices.length, 1)
+  assert.equal(notices[0].info.status, 'unfulfilled')
+  assert.equal(notices[0].info.reasonKind, 'unfulfilled')
+})
+
+test('claim sweep: a settled digest task raises no alarm', () => {
+  const { flow, logs, notices, taskRows } = makeLifecycle()
   taskRows.set('T-settled', staleRow({ taskId: 'T-settled', settledAt: Date.now() }))
   // A digest row is never `started` (a turn does not start it) — it stays pending and seen.
   taskRows.set('T-open', staleRow({ taskId: 'T-open', status: 'pending', seenAt: Date.now() - WINDOW }))

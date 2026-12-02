@@ -20,6 +20,8 @@
 - `declaredOnly`（digest 公告）任务的 `status` 不再出现 `started`：它只有 `pending` → （`mesh_complete`）→ 结算。任何据此判断「已被接单」的消费方应改读 `seenAt`（板子被读过）或 `ackedAt`（已签收）。这是有意的语义收紧：**签收与看到都不是交付**。
 - **设置页的版本横幅说错了生效条件**（T-503）：横幅原文写「重启 DSH 后生效」，但 `@deepseek-ai/dsh-hmr` 的 README 明确说 profile 重组（HMR 的 profile watch 与 Plugin Manager 都会触发）会替换「加载文件已变化」的插件，**覆盖 `node_modules` 下的包与 `link:` 包的目标目录**，因此原地变更的包「takes effect without a restart at the next such recomposition」。waker 正是以 `link:` 装入 profile 的，真实要求是**触发一次重组**（改一次 profile patch，或在插件页做一次操作），重启只是运行时无法替换模块时的兜底（如 packed worker）。文案改为条件式表述；`README.md` 安装段同步更新。
 
+- **正在跑的任务被报成「无人认领」**（2026-12-03 实测，owner 当场指出）：两条任务在界面上明明显示「跑着」，派单方却收到 `[RECEIPT] … unclaimed` 的 advisory。两处缺陷叠加：**①看门狗不看会话是否正忙**——`claimSweep` 只按 `notifiedAt` 计时，而一个会话同一时间只有一个回合；回合开着的时候「还没声明」不构成失职，worker 就在那个即将声明的回合里。现在会话持有打开回合且未到 2× 窗口时跳过，超过 2× 仍会报（避免变成永久沉默）。**②回执文案与日志相反**——`CLAIM_UNFULFILLED` 分支复用了 `sendUnclaimedNotice`，而该工厂把状态硬编码成 `unclaimed`；于是日志写「acknowledged but never declared」、回执却写「无人认领」，与同一行的 `ackedAt` 自相矛盾。现在工厂接受 `status`/`reasonKind`/`reasonText`，未声明分支输出 `unfulfilled`。
+
 ## [0.10.1] - 2026-11-30
 
 ### Fixed
