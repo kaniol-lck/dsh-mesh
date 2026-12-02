@@ -44,7 +44,19 @@ export function createUnclaimedNotice({
       fileLog(`unclaimed receipt write failed task=${taskId}: ${error?.message ?? error}`)
     }
     try {
-      const sent = deliverNotice(mode, receipt, `receipt ${taskId} unclaimed`, task?.requesterSessionId ?? row?.requesterSessionId ?? '')
+      // Address priority: the dispatcher's session id, then the recorded requester if it already
+      // IS a session id. Rows written before `requesterSessionId` was persisted only carry
+      // `requester`, and a sweep that runs after a restart has no in-memory task to consult —
+      // without the second fallback this notice cannot be delivered at all.
+      // Address priority: the dispatcher's session id, then the recorded requester if it already
+      // IS a session id. Rows written before `requesterSessionId` was persisted only carry
+      // `requester`, and a sweep that runs after a restart has no in-memory task to consult —
+      // without the second fallback this notice cannot be delivered at all.
+      const address =
+        task?.requesterSessionId ??
+        row?.requesterSessionId ??
+        (/^session-[A-Za-z0-9-]+$/.test(String(row?.requester ?? '')) ? String(row.requester) : '')
+      const sent = deliverNotice(mode, receipt, `receipt ${taskId} unclaimed`, address)
       // The receipt flow delivers asynchronously; a rejection must not escape the sweep.
       if (sent && typeof sent.catch === 'function') {
         sent.catch((error) => fileLog(`unclaimed receipt delivery failed task=${taskId}: ${error?.message ?? error}`))

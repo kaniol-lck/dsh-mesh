@@ -233,8 +233,41 @@ test('claim sweep: twice the window marks the row stalled and keeps it', () => {
   assert.equal(notices.length, 0, 'the stall replaces the advisory, it does not repeat it')
 })
 
-test('claim sweep: a settled digest task raises no alarm', () => {
-  const { flow, logs, notices, taskRows } = makeLifecycle()
+test('unclaimed notice: the advisory is still addressable after a restart', () => {
+  // A sweep after a restart has an empty pendingTasks map, so the only address left on the row
+  // is `requesterSessionId` — or, for rows written before that field existed, `requester` when
+  // it is itself a session id. Both used to be dropped: the notice was built but delivery was
+  // skipped with "no requester, receiptTo is empty", so the watchdog fired into the void.
+  const delivered = []
+  const send = createUnclaimedNotice({
+    buildReceipt,
+    writeReceiptFile: () => true,
+    dirForRow: () => 'dir',
+    receiptDirForTask: () => 'dir',
+    rowFor: (taskId) =>
+      ({
+        'T-restart-new': { taskId: 'T-restart-new', requesterSessionId: REQ, receiptMode: 'queue' },
+        'T-restart-old': { taskId: 'T-restart-old', requester: REQ, receiptMode: 'queue' },
+        'T-restart-none': { taskId: 'T-restart-none', requester: 'some title', receiptMode: 'queue' },
+      })[taskId] ?? null,
+    deliverNotice: (mode, receipt, label, targetSessionId) => {
+      delivered.push({ taskId: receipt.taskId, targetSessionId })
+      return null
+    },
+    fileLog: () => {},
+    config: {},
+  })
+  // No `task` argument at all: exactly what the sweep passes after a restart.
+  send('T-restart-new', undefined, { waitedMs: WINDOW })
+  send('T-restart-old', undefined, { waitedMs: WINDOW })
+  send('T-restart-none', undefined, { waitedMs: WINDOW })
+
+  assert.equal(delivered[0].targetSessionId, REQ, 'the persisted requester session id is used')
+  assert.equal(delivered[1].targetSessionId, REQ, 'an older row falls back to requester-as-session-id')
+  assert.equal(delivered[2].targetSessionId, '', 'a title is not silently treated as a session id')
+})
+
+test('claim sweep: a settled digest task raises no alarm', () => {  const { flow, logs, notices, taskRows } = makeLifecycle()
   taskRows.set('T-settled', staleRow({ taskId: 'T-settled', settledAt: Date.now() }))
   // A digest row is never `started` (a turn does not start it) — it stays pending and seen.
   taskRows.set('T-open', staleRow({ taskId: 'T-open', status: 'pending', seenAt: Date.now() - WINDOW }))

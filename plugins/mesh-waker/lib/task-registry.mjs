@@ -135,6 +135,11 @@ export function createTaskRegistry(deps) {
       batchId: extra.batchId ?? null,
       thread: extra.thread ?? null,
       requester: extra.requester ?? null,
+      // Persisted so a receipt still has an address after a restart. The in-memory lifecycle
+      // object carried this, but `pendingTasks` is empty after a restart — the row is the only
+      // record left, and without this field the claim advisory could not be delivered at all
+      // ("no requester, receiptTo is empty"), i.e. the watchdog fired into the void.
+      requesterSessionId: extra.requesterSessionId ?? null,
       targetSessionId: target.id,
       targetTitle: target.title ?? null,
       subject: resolveTaskSubject(meta?.subject, body),
