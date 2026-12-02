@@ -10,6 +10,7 @@
 | [comparison.md](comparison.md) | 与 MCP、A2A、编排框架、工作流引擎、聊天机器人、组网工具的对比与边界 |
 | [auth-and-console.md](auth-and-console.md) | token 生命周期、scopes、IP 白名单、注册码、控制台角色 |
 | [local-sessions.md](local-sessions.md) | 本机会话发现与定向注入的端点与参数（不经过中枢） |
+| [task-status.md](task-status.md) | 任务状态字段契约：`declaredOnly`、看到/签收/开始/结算的区别、两种沉默的报告 |
 | [security.md](security.md) | 通用安全指南：威胁模型、接入方式取舍、自签 CA 规则、凭据与审计 |
 | [release.md](release.md) | 发布流程：npm 双 tag、预检、promote、hub 镜像发布与回滚 |
 | [workspace-collaboration.md](workspace-collaboration.md) | 工作区协作机制：三层台账、一条命令起新项目、多项目共存 |

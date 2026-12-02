@@ -92,6 +92,14 @@
   同一概念在 `mesh_dispatch` 上叫 `mode`、在 `mesh_send` 上叫 `delivery`——三个入口的对照见 `skills/mesh/SKILL.md` §16，工具参数以 `docs/tools-reference.md` 为准；
 - 返回 `{"ok":true,"sessionId":"…","title":"…","mode":"queue"}`，并写入 waker 日志 `injected … into local session …`。
 
+**`digestQueued`（重要）**：当部署开了 `digestDelivery: 'on'` 且 `mode` 为 `queue` 时，任务**不会被注入**，
+而是只公告到任务板上，返回体带 `"digestQueued": true`。这类任务（`declaredOnly`）**只有 `mesh_complete`
+能结算**——`turn/end` 永远不会自动结算它。需要自动结算就用 `mode: 'steer'`，或关掉 `digestDelivery`。
+字段语义与「看到 ≠ 签收 ≠ 做完」的完整说明见 `docs/task-status.md`。
+
+- **锁优先于 digest**：目标工作区被别的会话持锁时，任务是进 `waiting-lock` 而不是进 digest，
+  与 `mesh_dispatch` 的顺序一致。并发保护不因投递时机优化而让步。
+
 ### `POST /mesh/sessions/archive`
 
 ```json

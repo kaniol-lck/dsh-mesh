@@ -9706,11 +9706,16 @@ export function apply(ctx, config) {
                 thread,
               })
             : text
-          if (c.digestDelivery === 'on' && mode === 'queue') {
+          if (injectWaitsForLock) {
+            // Lock first, digest second — same order as mesh_dispatch (T-mws... 7301-7306).
+            // Here the two were reversed: a locked task was announced into the digest and only
+            // then parked for the lock, so the board showed it as "announced" while the worktree
+            // was still owned by someone else, and the session briefly saw a task it could not
+            // act on. Concurrency protection outranks delivery timing.
+            lifecycle.deferForLock(taskId, { text: deliveredText, mode, workspace: injectLock.workspace })
+          } else if (c.digestDelivery === 'on' && mode === 'queue') {
             // T-459/T-462: board only; notify after the debounce (idle) or the next turn/end.
             scheduleIdleDigest(target.id)
-          } else if (injectWaitsForLock) {
-            lifecycle.deferForLock(taskId, { text: deliveredText, mode, workspace: injectLock.workspace })
           } else {
             await promptWithResume(target.id, deliveredText + roleCardText(target), mode)
           }
@@ -9739,6 +9744,11 @@ export function apply(ctx, config) {
               ? { waitingLock: { workspace: injectLock.workspace, ownerSessionId: injectLock.lock.ownerSessionId, expiresAt: injectLock.lock.expiresAt } }
               : {}),
             ...(taskId && pendingTasks.get(taskId)?.idWarning ? { warning: pendingTasks.get(taskId).idWarning } : {}),
+            // Same field name as mesh_dispatch, so a caller has ONE rule: digestQueued means
+            // "announced on the board, no prompt injected, only mesh_complete closes it".
+            // Without it /mesh/inject returned ok:true identical to a real injection, and the
+            // caller could not tell a task that would self-settle from one that would not.
+            ...(c.digestDelivery === 'on' && mode === 'queue' && !injectWaitsForLock ? { digestQueued: true } : {}),
             // T-mws1zens: cwd unknown/UNC is not an error, but it is never silent either.
             ...(injectCwdCheck.warning ? { cwdWarning: injectCwdCheck.warning } : {}),
           }),
@@ -9834,19 +9844,33 @@ export function apply(ctx, config) {
               // they go. The file path is a local path, never a credential.
               pendingTasks: pendingTasks.size,
               // Per-task detail: who dispatched it (requester) and where it was injected.
-              pendingTaskList: [...pendingTasks.entries()].map(([taskId, task]) => ({
-                taskId,
-                sessionId: task.sessionId,
-                requester: task.requester ?? null,
-                requesterSessionId: task.requesterSessionId ?? null,
-                injectedAt: task.injectedAt,
-                receipt: task.receiptMode,
-                // Settlement diagnostics: which turn was running when the task arrived, and
-                // whether it is queued behind another task from that same turn.
-                injectedAtTurn: task.injectedAtTurn ?? null,
-                sameTurnInjected: task.sameTurnInjected === true,
-                baselineTurn: task.baselineTurn ?? null,
-              })),
+              pendingTaskList: [...pendingTasks.entries()].map(([taskId, task]) => {
+                // Status and createdAt live on the registry row, not on the lifecycle object, so
+                // the status view used to emit `status: undefined` and no createdAt at all —
+                // "which step is this stuck on?" could only be answered by opening tasks.jsonl.
+                const row = taskRows.get(taskId) ?? null
+                return {
+                  taskId,
+                  sessionId: task.sessionId,
+                  status: row?.status ?? (task.settled ? 'settled' : 'pending'),
+                  createdAt: row?.createdAt ?? task.injectedAt ?? null,
+                  // Digest tasks: announced only, closed by mesh_complete, never by turn/end.
+                  // Saying so here is what makes "why no receipt" answerable without the logs.
+                  declaredOnly: task.declaredOnly === true,
+                  seenAt: row?.seenAt ?? null,
+                  ackedAt: row?.ackedAt ?? null,
+                  notifiedAt: row?.notifiedAt ?? null,
+                  requester: task.requester ?? null,
+                  requesterSessionId: task.requesterSessionId ?? null,
+                  injectedAt: task.injectedAt,
+                  receipt: task.receiptMode,
+                  // Settlement diagnostics: which turn was running when the task arrived, and
+                  // whether it is queued behind another task from that same turn.
+                  injectedAtTurn: task.injectedAtTurn ?? null,
+                  sameTurnInjected: task.sameTurnInjected === true,
+                  baselineTurn: task.baselineTurn ?? null,
+                }
+              }),
               pendingBatches: batches.size,
               // Cross-machine task pull (T-388): enabled/polled/error are self-describing so
               // an operator can tell "nothing to do" from "the loop never ran".

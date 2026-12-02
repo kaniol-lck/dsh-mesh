@@ -340,6 +340,19 @@ dsh 启动约 12 秒后，插件自动扫一次未读并唤醒（跳过 `no_repl
 - `mesh_send` 的优先级：消息 `delivery` > `interrupt: true`（等同 steer）> 接收方默认；接收方可关闭「允许发送方指定」，插队仍受本机频率上限约束。
 - 查参数随时跑 `node scripts/gen-tool-reference.mjs --check`（本地仓），或直接看参考页——不要凭记忆写。
 
+### `digestQueued`：`queue` 不一定等于「投出去了」
+
+部署开了 `digestDelivery: 'on'` 时，`mode: 'queue'` 的任务**不注入**，只公告到任务板，返回体带
+`"digestQueued": true`。这类任务**只有 `mesh_complete` 能结算**，`turn/end` 永远不会自动结算它。
+
+- 要**自动结算**：用 `mode: 'steer'`，或让部署关掉 `digestDelivery`；
+- 要看**送达没有**：读 `/mesh/tasks/<id>` 或 `/mesh/status.pendingTaskList` 的 `seenAt` / `ackedAt`，
+  不要看 `started`（公告任务不会 `started`）；
+- 「看到」「签收」「开始」「做完」是四件事，字段含义见 [`docs/task-status.md`](../../docs/task-status.md)。
+
+连派多单（同一会话连续派 N 条）是**正常用法**，digest 正是为它降噪。代价是必须依赖对方显式声明完成，
+因此超窗口未声明会给派单方发 advisory（`unclaimed` = 没人碰过；`unfulfilled` = 读了没交）。
+
 ## 17. 多会话分工（任意项目可用）
 
 把一个项目拆给多个会话并行做：一个协调会话负责拆活、派活、验收，其余会话执行。协调会话不必是「人」。

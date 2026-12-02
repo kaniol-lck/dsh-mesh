@@ -222,6 +222,12 @@ export function createTaskRegistry(deps) {
       notifyCount: Number(row.notifyCount) || 0,
       ackedAt: row.ackedAt ?? null,
       ackBy: row.ackBy ?? null,
+      // Seen != started (2026-12-02): a digest task is never `started` by a turn, because a turn
+      // opening does not mean the turn is doing that task. `seenAt` records only that the board
+      // was read in some turn. Without it here the sighting was written to the row but invisible
+      // through /mesh/tasks and /mesh/status, so "read but never declared" could not be told
+      // apart from "never touched".
+      seenAt: row.seenAt ?? null,
       ...(row.declaredOnly === true ? { declaredOnly: true } : {}),
       // Receipt digest (T-467): which requester the merged notice goes to, and when it was sent.
       receiptStatus: row.receiptStatus ?? null,

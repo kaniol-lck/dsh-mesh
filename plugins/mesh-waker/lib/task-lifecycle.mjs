@@ -6,7 +6,7 @@ import { dirname, join } from 'node:path'
 
 import { messageText } from './text.mjs'
 import { buildReceipt, classifyTurnEnd } from './receipt.mjs'
-import { CLAIM_OK, CLAIM_STALL, CLAIM_WARN, claimState } from './digest-claim.mjs'
+import { CLAIM_OK, CLAIM_STALL, CLAIM_UNFULFILLED, CLAIM_WARN, claimState } from './digest-claim.mjs'
 import { normalizeThread } from './session.mjs'
 
 
@@ -172,10 +172,12 @@ export function createTaskLifecycle(deps) {
     // to warn about, otherwise the same sweep would keep reporting it as stuck.
     resumeClaimedStalls(now)
     for (const [taskId, row] of deps.taskRows) {
-      // Only `pending` needs watching: `claimState` already returns CLAIM_OK once the row shows
-      // `startedAt`, so a started digest row adds nothing here. A stalled row that was in fact
-      // claimed is handled above by resumeClaimedStalls().
-      if (row.status !== 'pending' || !row.declaredOnly) continue
+      // Watch pending AND started: a digest task is only ever closed by a declaration, so
+      // `started` is not a terminal state and must not leave the watch (2026-12-02: four
+      // announced tasks were stamped `started` by one turn and then sat unreceipted for 44h).
+      // `claimState()` decides the rest from the row's own markers.
+      if (!row.declaredOnly) continue
+      if (row.status !== 'pending' && row.status !== 'started') continue
       const task = deps.pendingTasks.get(taskId) ?? null
       const claimStatus = claimState(row, {
         now,
@@ -185,6 +187,23 @@ export function createTaskLifecycle(deps) {
       })
       if (claimStatus === CLAIM_OK) continue
       const waited = now - Number(row.notifiedAt)
+      if (claimStatus === CLAIM_UNFULFILLED) {
+        // Read or acked, but never declared. This is the honest failure mode for a digest
+        // task: the worker signed for it and did not deliver. Distinct from "unclaimed".
+        deps.taskRegistry.updateTaskRow(taskId, { unfulfilledAt: now, stalledReason: 'acknowledged-not-declared' })
+        deps.fileLog(
+          `WARN digest task unfulfilled task=${taskId} session=${row.targetSessionId} waited=${waited}ms acked=${row.ackedAt ? 'yes' : 'no'} seen=${row.seenAt ? 'yes' : 'no'} — acknowledged but never declared`,
+        )
+        try {
+          deps.sendUnclaimedNotice?.(taskId, task ?? { sessionId: row.targetSessionId }, {
+            waitedMs: waited,
+            started: Boolean(row.startedAt || row.seenAt),
+          })
+        } catch (error) {
+          deps.fileLog(`digest claim advisory failed task=${taskId}: ${error?.message ?? error}`)
+        }
+        continue
+      }
       if (claimStatus === CLAIM_WARN) {
         deps.fileLog(
           `WARN digest task unclaimed task=${taskId} session=${row.targetSessionId} waited=${waited}ms started=${row.startedAt ? 'yes' : 'no'} acked=${row.ackedAt ? 'yes' : 'no'}`
@@ -199,20 +218,8 @@ export function createTaskLifecycle(deps) {
           deps.fileLog(`digest claim advisory failed task=${taskId}: ${error?.message ?? error}`)
         }
       } else {
-        // Twice the window and still nothing. Two very different situations share this point
-        // (T-mwurolzr): a row the worker never touched, and one it signed for and then did not
-        // deliver (T-mwumb28l: acked 12:37, stalled 13:36). Only the first is "unclaimed"; the
-        // second must not be recorded as if nobody had seen it.
-        const ackedAt = Number(row.ackedAt) || 0
-        if (ackedAt > 0) {
-          if (Number(row.unfulfilledAt) > 0) continue
-          deps.taskRegistry.updateTaskRow(taskId, { unfulfilledAt: now, stalledReason: 'acked-not-settled' })
-          deps.fileLog(
-            `WARN digest task unfulfilled task=${taskId} session=${row.targetSessionId} waited=${waited}ms reason=acked-not-settled ackedAt=${ackedAt} — signed for but never declared; not a stall`,
-          )
-          continue
-        }
-        // Genuinely announced and never touched: mark it stalled so triage can see it.
+        // CLAIM_STALL: twice the window, nobody ever touched it (the acked / seen cases left
+        // through CLAIM_UNFULFILLED above). Genuinely announced and never attended.
         // death-allowed: not a restart verdict — claimState() read the row's own markers
         deps.taskRegistry.updateTaskRow(taskId, { status: 'stalled', stalledAt: now, stalledReason: 'unclaimed' })
         deps.fileLog(`WARN digest task stalled task=${taskId} session=${row.targetSessionId} waited=${waited}ms reason=unclaimed`)
@@ -604,7 +611,11 @@ export function createTaskLifecycle(deps) {
       if (type === 'turn/start') {
         if (turn !== null) deps.turnStartedAt.set(sessionId, Math.max(turn, deps.turnStartedAt.get(sessionId) ?? 0))
         for (const [taskId, task] of deps.pendingTasks) {
-          if (task.sessionId !== sessionId || task.settled || task.startedAt) continue
+          if (task.sessionId !== sessionId || task.settled) continue
+          // A digest task never gets `startedAt`, so the sighting marker is its own guard: a
+          // row already seen needs no second write (one log line per announcement, not per turn).
+          if (task.startedAt && !task.declaredOnly) continue
+          if (task.declaredOnly && task.seenAt) continue
           // Same ownership rule as settlement: a queue task owns a strictly later turn, a
           // steer task may own the running one. A null baseline means we had no turn
           // knowledge at injection (T-253): claim only if this turn starts within the
@@ -627,6 +638,22 @@ export function createTaskLifecycle(deps) {
                 ? turn !== null && (task.mode === 'steer' ? turn >= task.baselineTurn : turn > task.baselineTurn)
                 : turn !== null && withinWindow
           if (!ownsTurn) continue
+          // A digest task is ANNOUNCED, not injected: opening a turn is not "this turn is doing
+          // that task", it is at most "the session saw the board". Writing `started` here claimed
+          // ownership nothing granted — and worse, `claimState()` treats `startedAt` as a
+          // resolution, so one glance from any turn removed the task from the only watchdog that
+          // could chase it (2026-12-02: four tasks announced back-to-back into one session, all
+          // four marked started in the same turn, none ever declared, no alarm for 44h).
+          // Record the sighting separately and leave the row pending: settlement is still only
+          // `mesh_complete`, but "seen" must never look like "handled".
+          if (task.declaredOnly) {
+            if (!task.seenAt) {
+              task.seenAt = now
+              deps.taskRegistry.updateTaskRow(taskId, { seenAt: now })
+              deps.fileLog(`task ${taskId} seen turn=${turn} (digest: board read, not claimed)`)
+            }
+            continue
+          }
           if (resumed) {
             task.dormant = false
             task.source = 'resumed'

@@ -8,6 +8,14 @@
 
 ### Fixed
 
+- **同一会话连派多单时，后面的单永远没有回执**（2026-12-02 NAS `xiajiang` 实测：4 条任务 `acked=yes`、`status=started`、44 小时无结算、无任何告警）。根因是三处叠加，全部在 digest 通道上：**①「看一眼」被记成「开始了」**——`digestDelivery:'on'` 的任务只公告不注入（`declaredOnly`），而 `turn/start` 会给**所有**公告任务写 `started`/`startedAt`。会话只要开一个回合，连续派进来的 4 单就全部变成 `started`，看起来都有人管，实际最多干了 1 单。**②这个假进度正好关掉了唯一的告警**——`claimState()` 把 `startedAt > 0` 当作终态返回 `CLAIM_OK`，理由是「已启动的任务由 stall 看门狗接手」；但 `armStallTimer` 对 `declaredOnly` 任务**根本不会启动**，两个看门狗都以为对方在看。**③已签收但未声明的情况被静默跳过**——`claimSweep` 原有的 acked 分支只写日志、不通知派单方。现改为：`turn/start` 不再给 `declaredOnly` 任务写 `started`，改记 `seenAt`（只表示「板子被读过」），任务保持 `pending` 并留在监控范围内；`claimState()` 只认 `settledAt` / `claimDismissedAt` 为终态，并新增 `CLAIM_UNFULFILLED` 区分「没人碰过」（`CLAIM_WARN` → `unclaimed`）与「读了没交」（→ `unfulfilled`，`stalledReason: 'acknowledged-not-declared'`），后者现在也会给派单方发 advisory。`seenAt` 同时进入 `taskRowForApi` 与 `/mesh/status.pendingTaskList`。
+- **`/mesh/inject` 与 `mesh_dispatch` 的分支顺序不一致，锁被 digest 绕过**：`mesh_dispatch` 是「锁优先 → digest → 注入」（7301-7306 有专门注释记录过这个修复），而 `/mesh/inject` 是「digest 优先 → 锁 → 注入」。后果是同一条路走工具与走 HTTP 的并发语义不同：被锁的任务先被公告进 digest、然后才去等锁，任务板上显示「已公告」而 worktree 仍属别人。现对齐为锁优先——并发保护不因投递时机优化而让步。
+- **`/mesh/inject` 的返回体没有 `digestQueued`**：`mesh_dispatch` 会回 `digestQueued: true` 告诉调用方「这条只上板、不会自动结算」，`/mesh/inject` 只回 `ok:true`，调用方无从区分「真投递」与「只公告」。现补同名同义字段，调用方一套判据。
+- **`/mesh/status.pendingTaskList` 的 `status` 恒为空、`createdAt` 缺失**：这两个字段只在 registry 行上，而该视图直接投影 `pendingTasks` 的生命周期对象。「这单卡在哪一步」因此只能翻 `tasks.jsonl`。现从 registry 补齐，并加上 `declaredOnly` / `seenAt` / `ackedAt` / `notifiedAt`，让「为什么没有回执」不必读日志就能回答。
+
+### Changed
+
+- `declaredOnly`（digest 公告）任务的 `status` 不再出现 `started`：它只有 `pending` → （`mesh_complete`）→ 结算。任何据此判断「已被接单」的消费方应改读 `seenAt`（板子被读过）或 `ackedAt`（已签收）。这是有意的语义收紧：**签收与看到都不是交付**。
 - **设置页的版本横幅说错了生效条件**（T-503）：横幅原文写「重启 DSH 后生效」，但 `@deepseek-ai/dsh-hmr` 的 README 明确说 profile 重组（HMR 的 profile watch 与 Plugin Manager 都会触发）会替换「加载文件已变化」的插件，**覆盖 `node_modules` 下的包与 `link:` 包的目标目录**，因此原地变更的包「takes effect without a restart at the next such recomposition」。waker 正是以 `link:` 装入 profile 的，真实要求是**触发一次重组**（改一次 profile patch，或在插件页做一次操作），重启只是运行时无法替换模块时的兜底（如 packed worker）。文案改为条件式表述；`README.md` 安装段同步更新。
 
 ## [0.10.1] - 2026-11-30

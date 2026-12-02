@@ -7,7 +7,7 @@ import { pathToFileURL } from 'node:url'
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
 
-import { CLAIM_OK, CLAIM_STALL, CLAIM_WARN, claimState } from '../plugins/mesh-waker/lib/digest-claim.mjs'
+import { CLAIM_OK, CLAIM_STALL, CLAIM_UNFULFILLED, CLAIM_WARN, claimState } from '../plugins/mesh-waker/lib/digest-claim.mjs'
 import { createTaskLifecycle } from '../plugins/mesh-waker/lib/task-lifecycle.mjs'
 import { createUnclaimedNotice } from '../plugins/mesh-waker/lib/unclaimed-notice.mjs'
 import { buildReceipt } from '../plugins/mesh-waker/lib/receipt.mjs'
@@ -56,35 +56,70 @@ test('claimState: an acked row is still watched — ack is "I saw it", not "it i
   const now = 10_000_000
   const base = { notifiedAt: now - WINDOW - 1, status: 'pending' }
   assert.equal(claimState(base, { now, windowMs: WINDOW }), CLAIM_WARN)
-  // The worker acked right after the digest — the exact real-world sequence.
-  assert.equal(claimState({ ...base, ackedAt: now - 1000, ackBy: 'worker' }, { now, windowMs: WINDOW }), CLAIM_WARN)
-  // The requester's receipt ack is a different marker and does not suppress it either.
+  // The worker acked right after the digest — the exact real-world sequence. It is still
+  // watched, but the report changes: an acked row was read and not delivered, which is
+  // CLAIM_UNFULFILLED, not "unclaimed" (nobody touched it).
+  assert.equal(
+    claimState({ ...base, ackedAt: now - 1000, ackBy: 'worker' }, { now, windowMs: WINDOW }),
+    CLAIM_UNFULFILLED,
+  )
+  // The requester's receipt ack is a different marker and does not suppress the watch either.
   assert.equal(claimState({ ...base, receiptAckedAt: now - 1000 }, { now, windowMs: WINDOW }), CLAIM_WARN)
-  // Nor does the ack push a stalled row back: twice the window still stalls.
+  // An attended row never becomes a "stall": that state means silence, and an ack is the
+  // opposite of silence.
   assert.equal(
     claimState(
       { notifiedAt: now - WINDOW * 2 - 1, ackedAt: now - WINDOW * 2, claimWarnedAt: now - WINDOW },
       { now, windowMs: WINDOW, warnedAt: now - WINDOW },
     ),
-    CLAIM_STALL,
+    CLAIM_UNFULFILLED,
   )
 })
 
-test('claimState: a row the worker already started is claimed, not unclaimed', () => {
-  // XJ-SPAWN-01 regression: the worker opened a turn (startedAt set) and was mid-flight, yet
-  // the advisory still fired because only settledAt/dismissal ended the watch. `startedAt` is
-  // the opposite of `ackedAt`: it proves the task was picked up.
+test('claimState: a start is attention, not a declaration', () => {
+  // Replaces the old "a started row is claimed" assertion, which was the bug.
+  //
+  // XJ-SPAWN-01 taught us that `startedAt` must not be read as `ackedAt` (opposite signals).
+  // It then over-corrected by treating `startedAt` as a RESOLUTION. Two things that broke:
+  //   · a declaredOnly task never arms a stall timer (armStallTimer is not called for it), so
+  //     "the stall watchdog will handle it" was never true — nobody watched it;
+  //   · for a digest task `startedAt` did not mean the worker was on it: any turn opening in
+  //     that session stamped every announced row (2026-12-02: four tasks announced back to
+  //     back, all four started by one turn, none declared, silent for 44h).
+  // Now a started/seen row is watched like any other and reports the honest outcome.
   const now = 10_000_000
-  const base = { notifiedAt: now - WINDOW - 1, status: 'pending', startedAt: now - WINDOW }
-  assert.equal(claimState(base, { now, windowMs: WINDOW }), CLAIM_OK)
-  // Even well past twice the window: a started task is the stall watchdog's business, not this.
+  const base = { notifiedAt: now - WINDOW - 1, status: 'started', startedAt: now - WINDOW }
+  assert.equal(claimState(base, { now, windowMs: WINDOW }), CLAIM_UNFULFILLED)
+  // Still inside the window: nothing to report yet.
+  assert.equal(claimState({ ...base, notifiedAt: now - 1000 }, { now, windowMs: WINDOW }), CLAIM_OK)
+  // Once recorded, the same row does not report twice.
   assert.equal(
-    claimState({ ...base, notifiedAt: now - WINDOW * 3 }, { now, windowMs: WINDOW }),
+    claimState({ ...base, unfulfilledAt: now - 1000 }, { now, windowMs: WINDOW }),
     CLAIM_OK,
+  )
+  // Being seen (digest: the board was read in a turn) is the same kind of evidence.
+  assert.equal(
+    claimState({ notifiedAt: now - WINDOW - 1, status: 'pending', seenAt: now - WINDOW }, { now, windowMs: WINDOW }),
+    CLAIM_UNFULFILLED,
   )
   // A settled row is still settled, and an explicit dismissal still wins.
   assert.equal(claimState({ ...base, settledAt: now - 1000 }, { now, windowMs: WINDOW }), CLAIM_OK)
   assert.equal(claimState({ ...base, claimDismissedAt: now - 1000 }, { now, windowMs: WINDOW }), CLAIM_OK)
+})
+
+test('claimState: "nobody touched it" and "signed for it" must not report the same thing', () => {
+  // The whole point of splitting CLAIM_WARN from CLAIM_UNFULFILLED: the first may be a misroute
+  // (nobody ever saw the digest), the second is a worker that read the board and moved on.
+  const now = 10_000_000
+  const untouched = { notifiedAt: now - WINDOW - 1 }
+  assert.equal(claimState(untouched, { now, windowMs: WINDOW }), CLAIM_WARN)
+  assert.equal(claimState({ ...untouched, ackedAt: now - 1000 }, { now, windowMs: WINDOW }), CLAIM_UNFULFILLED)
+  assert.equal(claimState({ ...untouched, seenAt: now - 1000 }, { now, windowMs: WINDOW }), CLAIM_UNFULFILLED)
+  // An attended row never claims the "stall" state — that state is reserved for silence.
+  assert.equal(
+    claimState({ notifiedAt: now - WINDOW * 3, ackedAt: now - WINDOW * 3 }, { now, windowMs: WINDOW }),
+    CLAIM_UNFULFILLED,
+  )
 })
 
 // ── 2. the sweep, driven directly (no 30-minute wait) ─────────────────────────
@@ -201,18 +236,25 @@ test('claim sweep: twice the window marks the row stalled and keeps it', () => {
 test('claim sweep: a settled digest task raises no alarm', () => {
   const { flow, logs, notices, taskRows } = makeLifecycle()
   taskRows.set('T-settled', staleRow({ taskId: 'T-settled', settledAt: Date.now() }))
-  taskRows.set('T-open', staleRow({ taskId: 'T-open', status: 'started' }))
+  // A digest row is never `started` (a turn does not start it) — it stays pending and seen.
+  taskRows.set('T-open', staleRow({ taskId: 'T-open', status: 'pending', seenAt: Date.now() - WINDOW }))
   flow.claimSweep()
-  assert.equal(logs.length, 0)
-  assert.equal(notices.length, 0)
+  // The settled one is silent. The seen-but-undeclared one is reported — that is the whole
+  // point of the split: reading the board is not delivering the work.
+  assert.match(logs.join('\n'), /WARN digest task unfulfilled task=T-open/)
+  assert.doesNotMatch(logs.join('\n'), /T-settled/)
+  assert.equal(notices.length, 1)
+  assert.equal(notices[0].taskId, 'T-open')
 })
 
 // ── T-485 cases a–e, driven through the real sweep ──────────────────────────
-test('claim sweep (a): an acked row past the window still warns and sends the advisory', () => {
+test('claim sweep (a): an acked row past the window reports unfulfilled and sends the advisory', () => {
   const { flow, logs, notices, taskRows } = makeLifecycle()
   taskRows.set('T-acked-old', staleRow({ taskId: 'T-acked-old', ackedAt: Date.now() - WINDOW }))
   flow.claimSweep()
-  assert.match(logs.join('\n'), /WARN digest task unclaimed task=T-acked-old/)
+  // Acked means it was read. That is "signed for but never declared", not "unclaimed".
+  assert.match(logs.join('\n'), /WARN digest task unfulfilled task=T-acked-old/)
+  assert.doesNotMatch(logs.join('\n'), /unclaimed task=T-acked-old/)
   assert.equal(notices.length, 1)
   assert.equal(notices[0].taskId, 'T-acked-old')
   assert.equal(taskRows.get('T-acked-old').status, 'pending', 'an ack never settles anything')
@@ -247,16 +289,21 @@ test('claim sweep (c): an acked row past twice the window is unfulfilled, never 
   const row = taskRows.get('T-acked-stall')
   assert.equal(row.status, 'pending', 'a signed-for task must not be recorded as unseen')
   assert.equal(row.stalledAt ?? null, null, 'no stall timestamp on an acked row')
-  assert.equal(row.stalledReason, 'acked-not-settled')
+  assert.equal(row.stalledReason, 'acknowledged-not-declared')
   assert.ok(Number(row.unfulfilledAt) > 0, 'the acked-but-undelivered case gets its own marker')
-  assert.match(logs.join('\n'), /WARN digest task unfulfilled task=T-acked-stall .*reason=acked-not-settled/)
+  assert.match(logs.join('\n'), /WARN digest task unfulfilled task=T-acked-stall .*acknowledged but never declared/)
   assert.doesNotMatch(logs.join('\n'), /digest task stalled task=T-acked-stall/)
-  assert.equal(notices.length, 0)
+  // An attended row now also notifies the dispatcher: "signed for and dropped" is exactly what
+  // the dispatcher must hear about, and it used to be the one case that stayed silent.
+  assert.equal(notices.length, 1)
+  assert.equal(notices[0].taskId, 'T-acked-stall')
 
   // One report per row: the next sweep does not repeat it.
   const logCount = logs.length
+  const noticeCount = notices.length
   flow.claimSweep()
   assert.equal(logs.length, logCount, 'the unfulfilled notice is logged once')
+  assert.equal(notices.length, noticeCount, 'and it is delivered once')
 })
 
 // The real T-mwumb28l shape: acked BEFORE the stall, started AFTER it. The row must come back
@@ -340,7 +387,7 @@ test('claim sweep (e): an explicit dismissal silences the watch, unlike an ack',
   flow.claimSweep()
   // Same clock, same age: only the marker separates the two rows.
   assert.doesNotMatch(logs.join('\n'), /task=T-dismissed/)
-  assert.match(logs.join('\n'), /WARN digest task unclaimed task=T-acked-only/)
+  assert.match(logs.join('\n'), /WARN digest task unfulfilled task=T-acked-only/)
   assert.equal(notices.length, 1)
   assert.equal(notices[0].taskId, 'T-acked-only')
 })
@@ -353,7 +400,7 @@ test('claim sweep: a digest task inside the window is left alone', () => {
   assert.equal(notices.length, 0)
 })
 
-test('declaredOnly: a turn records startedAt but its end never settles the task', () => {
+test('declaredOnly: a turn records the sighting, never promotes the row to started', () => {
   const { flow, deps, taskRows, logs } = makeLifecycle()
   const pending = new Map()
   const target = { id: WORKER, title: 'claim worker', cwd: 'proj' }
@@ -372,11 +419,16 @@ test('declaredOnly: a turn records startedAt but its end never settles the task'
   taskRows.set('T-claim-start', { taskId: 'T-claim-start', status: 'pending', declaredOnly: true, targetSessionId: WORKER })
   flow.handleSessionEvent({ id: WORKER }, { type: 'turn/start', turn: 1 })
   flow.handleSessionEvent({ id: WORKER }, { type: 'turn/end', turn: 1, reason: { kind: 'completed' } })
-  assert.ok(Number(taskRows.get('T-claim-start').startedAt) > 0, 'turn/start is evidence the worker began')
-  // L2-20261124-03: the status field must say `started` too. Leaving it at `pending` meant
-  // "was this ever picked up?" could only be answered by reading a timestamp.
-  assert.equal(taskRows.get('T-claim-start').status, 'started', 'the status field must not contradict the worker')
-  assert.match(logs.join('\n'), /task T-claim-start started turn=1/)
+  // L2-20261124-03 originally demanded `status: 'started'` here, on the theory that opening a
+  // turn means the worker picked the task up. For a digest task that is false — the turn was
+  // not doing this task — and it had a nasty side effect: `startedAt` counted as a resolution,
+  // so one glance from any turn removed the row from the only watchdog that could chase it
+  // (2026-12-02: four tasks announced back to back, all four stamped by one turn, none
+  // declared, silent for 44h). The sighting is recorded; the row stays pending.
+  assert.equal(taskRows.get('T-claim-start').startedAt ?? null, null, 'a turn does not start a digest task')
+  assert.equal(taskRows.get('T-claim-start').status, 'pending', 'a digest row is never "started"')
+  assert.ok(Number(taskRows.get('T-claim-start').seenAt) > 0, 'the sighting is recorded instead')
+  assert.match(logs.join('\n'), /task T-claim-start seen turn=1/)
   assert.equal(pending.get('T-claim-start').settled, false)
   void target
 })
@@ -763,11 +815,17 @@ test('advisory: a declared digest task raises no alarm and writes no unclaimed r
     h.emit(WORKER, 'turn/end', 1, { reason: { kind: 'completed' } })
     await sleep(300)
     const row = await h.request(h.base, '/mesh/tasks/T-claim-ok')
-    // L2-20261124-03: a digest task is `started` once the worker opens a turn — the status must
-    // describe reality. What must NOT happen is settlement: turn/end never closes it.
-    assert.equal(row.json?.task?.status, 'started', 'turn/end must not settle a digest task')
+    assert.match(h.log(), /task T-claim-ok seen turn=1/, 'the sighting is recorded in the log')
+    // A digest task is announced, never injected: turn/end must neither settle it NOR promote it
+    // to `started`. `started` used to be written here on the theory that it "describes reality —
+    // the worker opened a turn". For a digest task that is not reality: opening a turn does not
+    // mean the turn is doing this task, and the stamp also removed the row from the claim
+    // watchdog (2026-12-02: four tasks announced back to back, all four started by one turn,
+    // none declared, no alarm for 44h). The sighting goes to `seenAt`; the row stays pending.
+    assert.equal(row.json?.task?.status, 'pending', 'turn/end must not settle a digest task')
     assert.equal(row.json?.task?.settledAt ?? null, null, 'a digest task has no settlement yet')
-    assert.ok(Number(row.json?.task?.startedAt) > 0, 'turn/start records startedAt')
+    assert.equal(row.json?.task?.startedAt ?? null, null, 'a digest task is never "started" by a turn')
+    assert.ok(Number(row.json?.task?.seenAt) > 0, 'turn/start records the sighting as seenAt')
     await h.tool('mesh_complete').execute({ taskId: 'T-claim-ok', status: 'done', summary: 'ok' }, { sessionId: WORKER })
     await sleep(900)
     assert.doesNotMatch(h.log(), /WARN digest task unclaimed task=T-claim-ok/)
