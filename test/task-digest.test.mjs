@@ -9,7 +9,7 @@ import { pathToFileURL } from 'node:url'
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
 
-import { buildDigestText, digestBackoffMs, isDigestCandidate } from '../plugins/mesh-waker/lib/task-digest.mjs'
+import { buildDigestText, digestBackoffMs, isDigestCandidate, keepOpenRows } from '../plugins/mesh-waker/lib/task-digest.mjs'
 
 const REPO = path.join(import.meta.dirname, '..')
 const ENTRY = path.join(REPO, 'plugins', 'mesh-waker', 'index.js')
@@ -595,6 +595,32 @@ test('buildDigestText contract', () => {
       '- T-1 first task',
       '- T-2 second task',
       "取正文并签收：mesh_tasks({include:'text'}) → mesh_ack({ids:[...]})",
+      // A digest is a queued message and can arrive long after its rows settled; the text has to
+      // say so, because the waker cannot retract it (2026-12-02: a digest arrived asking to ack a
+      // task that had been cancelled 8 seconds after the digest was queued).
+      '先核对再动作：上面每一条都以 mesh_tasks 的当前状态为准；已结算/已取消的直接忽略并说明，不要签收已不存在的任务。',
     ].join('\n'),
   )
+})
+
+test('keepOpenRows: rows that settled between selection and injection are dropped', () => {
+  const snapshot = [
+    { taskId: 'T-open', status: 'pending' },
+    { taskId: 'T-cancelled', status: 'pending' },
+    { taskId: 'T-settled', status: 'pending' },
+    { taskId: 'T-acked', status: 'pending' },
+  ]
+  const current = {
+    'T-open': { taskId: 'T-open', status: 'started' },
+    'T-cancelled': { taskId: 'T-cancelled', status: 'cancelled', settledAt: 1 },
+    'T-settled': { taskId: 'T-settled', status: 'settled', settledAt: 1 },
+    'T-acked': { taskId: 'T-acked', status: 'pending', ackedAt: 1 },
+  }
+  assert.deepEqual(
+    keepOpenRows(snapshot, (id) => current[id] ?? null).map((row) => row.taskId),
+    ['T-open'],
+  )
+  // A missing row falls back to the snapshot instead of silently dropping the task.
+  assert.deepEqual(keepOpenRows([{ taskId: 'T-gone', status: 'pending' }], () => null).map((r) => r.taskId), ['T-gone'])
+  assert.deepEqual(keepOpenRows(undefined, () => null), [])
 })

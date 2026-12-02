@@ -45,7 +45,7 @@ import { createWorkspaceLocks } from './lib/workspace-locks.mjs'
 import { createDshTitleReader, applyDshTitles } from './lib/session-titles.mjs'
 import { createSettleHook } from './lib/settle-hook.mjs'
 import { createUnclaimedNotice } from './lib/unclaimed-notice.mjs'
-import { digestCandidates, buildDigestText } from './lib/task-digest.mjs'
+import { digestCandidates, buildDigestText, keepOpenRows } from './lib/task-digest.mjs'
 import { buildReceiptDigestText, receiptDigestCandidates } from './lib/receipt-digest.mjs'
 import { normalizeCoordinators, coordinatorsView, expireCoordinators, syncPrimary, primaryOf, isOwnerTokenValid, recordAudit } from './lib/coordinators.mjs'
 
@@ -6230,8 +6230,14 @@ export function apply(ctx, config) {
       (task) => task.sessionId === sessionId && !task.settled && !task.declaredOnly && task.mode === 'queue',
     )
     if (ahead) return null
-    const rows = digestCandidates([...taskRows.values()], { sessionId, now: Date.now() })
-    if (!rows.length) return null
+    const candidates = digestCandidates([...taskRows.values()], { sessionId, now: Date.now() })
+    // Re-read the registry right before injecting: selection and injection are separated by an
+    // await, and a task that settles in that window must not be announced as outstanding.
+    const rows = keepOpenRows(candidates, (taskId) => taskRows.get(taskId) ?? null)
+    if (!rows.length) {
+      if (candidates.length) fileLog(`digest skipped session=${sessionId} reason=all-settled`)
+      return null
+    }
     const text = buildDigestText(rows)
     // Claim the session BEFORE the await: the host may start the digest turn (and emit
     // turn/start) while promptWithResume is still resolving (T-470).

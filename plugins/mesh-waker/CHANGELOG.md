@@ -16,6 +16,7 @@
 
 ### Changed
 
+- **digest 正文自带失效判据**：digest 是一条**排队消息**，可能排在长回合后面几小时才被读到，而它列出的任务那时早已结算。waker 无法把已进入宿主队列的消息撤回，所以只能让正文自我失效——末尾新增「先核对再动作：以 `mesh_tasks` 当前状态为准，已结算/已取消的直接忽略并说明」。动因：2026-12-02 一条自测任务的 digest 排进队列 8 秒后该任务被取消，digest 随后仍要求签收一个已不存在的任务。同时注入前用 `keepOpenRows` 重读一次注册表，把「选择候选」与「注入」之间结算掉的条目剔掉（窗口很小，但比不查好）。
 - `declaredOnly`（digest 公告）任务的 `status` 不再出现 `started`：它只有 `pending` → （`mesh_complete`）→ 结算。任何据此判断「已被接单」的消费方应改读 `seenAt`（板子被读过）或 `ackedAt`（已签收）。这是有意的语义收紧：**签收与看到都不是交付**。
 - **设置页的版本横幅说错了生效条件**（T-503）：横幅原文写「重启 DSH 后生效」，但 `@deepseek-ai/dsh-hmr` 的 README 明确说 profile 重组（HMR 的 profile watch 与 Plugin Manager 都会触发）会替换「加载文件已变化」的插件，**覆盖 `node_modules` 下的包与 `link:` 包的目标目录**，因此原地变更的包「takes effect without a restart at the next such recomposition」。waker 正是以 `link:` 装入 profile 的，真实要求是**触发一次重组**（改一次 profile patch，或在插件页做一次操作），重启只是运行时无法替换模块时的兜底（如 packed worker）。文案改为条件式表述；`README.md` 安装段同步更新。
 

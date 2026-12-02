@@ -61,5 +61,29 @@ export function buildDigestText(rows) {
     `[TASK-DIGEST] ${list.length} 条待办（未签收）`,
     ...lines,
     "取正文并签收：mesh_tasks({include:'text'}) → mesh_ack({ids:[...]})",
+    // A digest is a queued message: it can sit behind a long turn for hours, and the rows it
+    // names may settle meanwhile (2026-12-02: a self-test task was cancelled 8s after its digest
+    // was queued; the digest then arrived asking to ack a task that no longer existed). The
+    // waker cannot retract a message already in the host queue, so the text must invalidate
+    // itself: verify, do not trust the list.
+    '先核对再动作：上面每一条都以 mesh_tasks 的当前状态为准；已结算/已取消的直接忽略并说明，不要签收已不存在的任务。',
   ].join('\n')
+}
+
+/**
+ * Drop rows that are no longer open, using a fresh lookup. Belt-and-braces before injection:
+ * candidate selection and injection are separated by an await, so a task can settle in between.
+ * The real stale case covers days of queueing, which this cannot fix — `buildDigestText` tells
+ * the reader to re-verify for that.
+ */
+export function keepOpenRows(rows, lookup) {
+  const list = Array.isArray(rows) ? rows : []
+  if (typeof lookup !== 'function') return list
+  return list.filter((row) => {
+    const current = lookup(row.taskId) ?? row
+    if (current.settledAt) return false
+    if (current.ackedAt) return false
+    const status = String(current.status ?? 'pending')
+    return status === 'pending' || status === 'started'
+  })
 }
