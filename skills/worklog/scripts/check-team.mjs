@@ -144,9 +144,18 @@ for (const m of members) {
   if (m.reportsTo === m.id) fail('T3', `${m.id}.reportsTo 指向自己`)
 }
 
-// ── T4 恰好一个 active ──────────────────────────────────────────────────────
+// ── T4 常驻成员恰好一个 active；按单派生成员恰好零个 ──────────────────────
+// `mode: "per-task"` 表示这个成员不长期持有会话：每件活派生一个新会话，做完归档。
+// 它仍然是一个**成员**（有归属、有台账、有角色卡），只是没有「现在用哪个会话」。
+// 这类成员若还挂着一个 active 会话，说明常驻模型没退干净，同样算错。
 for (const m of members) {
   const actives = (m.sessions ?? []).filter((s) => s.active === true)
+  if (m.mode === 'per-task') {
+    if (actives.length !== 0) fail('T4', `${m.id} 是按单派生成员，不应有常驻会话，实际 ${actives.length} 个 active`)
+    // 角色卡是这类成员唯一可复用的东西：派生会话靠它被 brief，没有它等于边界失传。
+    if (!m.roleCard) fail('T4', `${m.id} 是按单派生成员，必须登记 roleCard（派生会话靠它拿到边界）`)
+    continue
+  }
   if (actives.length !== 1) {
     fail('T4', `${m.id} 的 active 会话应恰好 1 个，实际 ${actives.length} 个`)
   }
@@ -165,7 +174,8 @@ const wsEntry = registry?.workspaces?.[slug]
 
 for (const m of members) {
   const active = (m.sessions ?? []).find((s) => s.active === true)
-  if (active) {
+  // 按单派生成员没有常驻会话，也就没有「与注册表对齐」这件事可比（T5 跳过）。
+  if (active && m.mode !== 'per-task') {
     if (m.kind === 'worker') {
       const reg = wsEntry?.workers?.[m.id]?.sessionId
       if (!reg) warn('T5', `${m.id} 在 workspaces.json 里没有 workers.${m.id}（可能尚未登记）`)
