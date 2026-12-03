@@ -1,4 +1,4 @@
-<!-- drift: waker=^0.10.0 owner=waker -->
+<!-- drift: waker=^0.11.0 owner=waker -->
 # 任务状态字段契约
 
 > 适用范围：`/mesh/tasks/<id>`、`/mesh/status.pendingTaskList`、`tasks.jsonl` 的字段。

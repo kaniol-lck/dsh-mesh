@@ -1,4 +1,4 @@
-<!-- drift: waker=^0.10.0 hub=^0.8.1 owner=docs -->
+<!-- drift: waker=^0.11.0 hub=^0.8.1 owner=docs -->
 # 接入 dsh-mesh（一页纸）
 
 给**公网上的陌生人**：网络环境未知（很可能是双 NAT、没有公网 IP、公司防火墙），
