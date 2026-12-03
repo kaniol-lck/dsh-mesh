@@ -26,7 +26,7 @@
 | `release/vX.Y.Z` | 发布准备 | 从 `dev` 切，`--no-ff` 合入 `main` 并打 tag |
 | `hotfix/<kebab>` | 线上热修 | 从 `main` 切，合 `main` 后回合并 `dev` |
 
-- **worker 不切分支**：分支切换只由协调/收尾在合并窗口执行（见 `AGENTS.md`「共享工作树纪律」C）。
+- **worker 不切分支**：分支切换只由协调/收尾在合并窗口执行（见 `AGENTS.md`「6.5 共享工作树纪律」C）。
 - 派活默认 `base=dev`；回执核对 `git.branch`，发现不在 `dev` 先停手。
 - 小版本可跳过 `release/*`（见 §1.4），但 `main` 仍然只接受合入、不接受日常直推。
 

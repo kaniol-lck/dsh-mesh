@@ -41,5 +41,9 @@ __pycache__/
 
 refs/
 
+# Linked worktrees live inside the repo (one task = one tree under .wt/<short>).
+# They share this repo's object database; never commit them.
+.wt/
+
 # QA 运行产物（本地证据，不入库）
 qa/reports/
