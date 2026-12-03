@@ -20,6 +20,7 @@
  * 退出码：0 = 成功/dry-run；1 = 拒绝或失败；2 = 用法错误
  */
 import { existsSync, readFileSync, appendFileSync, mkdirSync } from 'node:fs'
+import { execFileSync } from 'node:child_process'
 import path from 'node:path'
 import process from 'node:process'
 import { fileURLToPath } from 'node:url'
@@ -42,6 +43,10 @@ const USAGE = `spawn.mjs — 派生一个专项会话（重构讨论 / 方案对
 可选：
   --parent <id>         父会话 id（默认 $DSH_SESSION_ID），回执回到它
   --cwd <path>          新会话工作目录（默认当前目录）
+  --worktree <短名>     在 <仓根>/.wt/<短名> 建一棵 linked worktree 再派生（要改代码时用）
+  --worktree-branch <b> 配合 --worktree 的分支名（默认 chore/<短名>）
+  --worktree-base <ref> 配合 --worktree 的基线（默认 dev）
+  --worktree-junction   配合 --worktree：把 .worklog 用 junction 链到主树（建完即可读账本）
   --role-card <path>    角色卡路径（相对 cwd；默认自动探测 .worklog/roles/special.md 或 l1-special.md）
   --report-dir <path>   期望产物目录（只写进 brief 提示，不创建；默认自动探测）
   --task-prefix <text>  taskId 前缀（默认 T）
@@ -51,6 +56,11 @@ const USAGE = `spawn.mjs — 派生一个专项会话（重构讨论 / 方案对
   --apply               真正执行（默认 dry-run，零副作用）
   --json                机器可读输出
   -h, --help            本说明（零副作用）
+
+关于 --worktree：worker 在主工作区开分支会把主树 HEAD 挪走，父会话随后提交就会把别人未复核的
+提交一起推上主线（"显式路径 git add" 防不了"提交到别人的分支"）。所以**要改代码就给它一棵树**。
+给了 --worktree 后，会话的 cwd 会被设为 <仓根>/.wt（**父目录，不是那棵树**）——派发侧只做 cwd
+精确匹配，传子树会给每棵树各建一个工作区 slug。因此 brief 首行会被自动插入一行，写明真正的仓库根。
 
 环境：
   MESH_WAKER_URL        本机 waker 地址（默认 ${BASE}）
@@ -90,6 +100,16 @@ function refuse(message, code = 1) {
   error.printed = true
   // 不要用 process.exit()：fetch 之后硬退出会撞 libuv 断言（UV_HANDLE_CLOSING）。
   throw error
+}
+
+/** 在指定仓根跑一条 git 命令；失败时把 stderr 折进错误消息（调用方负责 refuse）。 */
+function runGit(args, cwd) {
+  try {
+    return execFileSync('git', args, { cwd, encoding: 'utf8', timeout: 120_000 }).trim()
+  } catch (error) {
+    const detail = String(error.stderr ?? error.message ?? '').trim().split('\n')[0]
+    throw new Error(`git ${args.join(' ')} 失败：${detail}`)
+  }
 }
 
 async function jsonFetch(pathname, init) {
@@ -182,7 +202,8 @@ async function main() {
   }
 
   const parent = String(val('--parent') ?? process.env.DSH_SESSION_ID ?? '').trim()
-  const cwd = path.resolve(val('--cwd') ?? process.cwd())
+  // `let`：给了 --worktree 之后 cwd 要被改写成 .wt（父目录），见下面的工作树块。
+  let cwd = path.resolve(val('--cwd') ?? process.cwd())
   const explicitTask = val('--task')
   const taskPrefix = String(val('--task-prefix') ?? 'T')
   const taskId = String(explicitTask ?? `${taskPrefix}-${Date.now().toString(36).toUpperCase()}`)
@@ -244,9 +265,44 @@ async function main() {
     )
   }
 
+  // ── 工作树：要改代码的 worker 必须有自己的一棵树（不是主树 HEAD）──
+  // 顺序很关键：先确定树的落点，再把会话 cwd 指向 .wt（父目录），最后往 brief 首行插一句
+  // 「真正的仓库根在哪」。三步漏任何一步都会退回"共享 HEAD"的老问题。
+  const worktreeName = String(val('--worktree') ?? '').trim()
+  let worktree = null
+  if (worktreeName) {
+    if (!/^[a-z0-9][a-z0-9._-]*$/.test(worktreeName)) refuse(`--worktree 短名只允许小写字母/数字/._-：${worktreeName}`, 2)
+    const repoRoot = path.resolve(val('--cwd') ?? process.cwd())
+    const wtRoot = path.join(repoRoot, '.wt')
+    const treePath = path.join(wtRoot, worktreeName)
+    const branchDefault = `chore/${worktreeName}`
+    const wtBranch = String(val('--worktree-branch') ?? branchDefault)
+    const wtBase = String(val('--worktree-base') ?? 'dev')
+    if (existsSync(treePath)) refuse(`工作树已存在：${treePath}\n  用 \`git worktree list\` 看现有树，或换一个短名。`, 3)
+    worktree = {
+      name: worktreeName,
+      repoRoot,
+      root: wtRoot,
+      path: treePath,
+      relPath: `.wt/${worktreeName}`,
+      branch: wtBranch,
+      base: wtBase,
+      junction: has('--worktree-junction'),
+    }
+    // cwd 必须是 .wt 本身：派发侧只做精确匹配，传子树会给每棵树各建一个工作区 slug。
+    cwd = wtRoot
+  }
+
   const header = roleCard ? `角色卡：先读 \`${roleCard}\` 并遵守；本单边界以下文为准。\n\n` : ''
+  // 会话 cwd 是 `.wt`（那里不是仓库根），worker 必须被明确告知真正的仓库根，否则第一条
+  // `git`/测试命令就会失败，然后它可能"聪明地"跑回主树——正好绕开隔离。
+  const worktreeLine = worktree
+    ? `你的仓库根是 ${worktree.relPath}，先 cd 进去再干活；在 .wt 根上跑 git/测试会失败（那里不是仓库）。\n\n`
+    : ''
   const footer = `\n\n---\n产物落 \`${reportDir}/\`；回执给父会话，细节放报告，不超过 10 行结论。`
-  const text = brief.startsWith('角色卡：') ? brief : `${header}${brief}${footer}`
+  const text = brief.startsWith('角色卡：')
+    ? brief
+    : `${header}${worktreeLine}${brief}${footer}`
 
   const plan = {
     dryRun: !apply,
@@ -257,6 +313,17 @@ async function main() {
     roleCard: roleCard || '(未探测到，brief 不加角色卡首行)',
     reportDir,
     briefBytes: Buffer.byteLength(text, 'utf8'),
+    ...(worktree
+      ? {
+          worktree: {
+            path: worktree.relPath,
+            branch: worktree.branch,
+            base: worktree.base,
+            junction: worktree.junction,
+            createsTree: true,
+          },
+        }
+      : {}),
     activeDerived: active.length,
     aliveDerived: alive.map((item) => ({ session: item.child, idleMinutes: item.idleMs === null ? null : Math.round(item.idleMs / 60000) })),
     unknownDerived: unknown,
@@ -276,6 +343,24 @@ async function main() {
       console.log('  加 --apply 才建会话并派首单')
     }
     return 0
+  }
+
+  // 建树必须在建会话之前：会话 cwd 依赖 .wt 是否存在。
+  if (worktree) {
+    try {
+      runGit(['worktree', 'add', worktree.relPath, '-b', worktree.branch, worktree.base], worktree.repoRoot)
+    } catch (error) {
+      refuse(`建工作树失败：${error.message}\n  前提：仓根 ${worktree.repoRoot} 是 git 仓、基线 ${worktree.base} 存在、分支 ${worktree.branch} 未被占用。`, 1)
+    }
+    console.log(`工作树已建：${worktree.path}（分支 ${worktree.branch}，基线 ${worktree.base}）`)
+    if (worktree.junction) {
+      try {
+        execFileSync('cmd', ['/c', 'mklink', '/J', path.join(worktree.path, '.worklog'), path.join(worktree.repoRoot, '.worklog')], { cwd: worktree.repoRoot, timeout: 60_000 })
+        console.log('账本 junction 已建（tree/.worklog → 主树 .worklog）')
+      } catch (error) {
+        console.error(`账本 junction 失败（不阻断，worker 可用 --worklog-dir 显式指向主树）：${String(error.message).split('\n')[0]}`)
+      }
+    }
   }
 
   let created

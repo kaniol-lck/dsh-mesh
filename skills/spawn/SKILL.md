@@ -38,7 +38,50 @@ node ~/.dsh/skills/spawn/scripts/spawn.mjs \
 | `--title` | 必填 | 新会话标题（≤60） |
 | `--brief` | 必填 | 专项 brief 文件（空文件拒绝） |
 | `--parent` | `$DSH_SESSION_ID` | 父会话 id，回执回到它 |
-| `--cwd` | 当前目录 | 新会话工作目录 |
+| `--cwd` | 当前目录 | 新会话工作目录。**要改代码的会话不要传仓库根**，见下节 |
+| `--worktree` | 关 | 在 `<仓根>/.wt/<短名>` 建一棵 linked worktree 再派生；自动把 cwd 设为 `.wt`、并在 brief 首行写明真正的仓库根 |
+| `--worktree-branch` | `chore/<短名>` | 配合 `--worktree` 的分支名 |
+| `--worktree-base` | `dev` | 配合 `--worktree` 的基线 |
+| `--worktree-junction` | 关 | 配合 `--worktree`：把 `.worklog` 用 junction 链到主树，建完即可读写账本 |
+
+## 工作树隔离：要改代码就用 `--worktree`
+
+**不给工作树的代价是有事故原型的**：worker 在主工作区 `git checkout -b fix/xxx` 会把**主树 HEAD**
+挪走；父会话随后 `git add` + `commit` + `push`，于是自己那份提交和 worker **未复核**的提交一起进了主线。
+「显式路径 `git add`」防的是"提交别人的文件"，**防不了"提交到别人的分支"**。
+
+```bash
+node ~/.dsh/skills/spawn/scripts/spawn.mjs \
+  --title "<这件事的名字>" --brief <brief.md> \
+  --worktree <短名> [--worktree-junction] --apply
+```
+
+它会做三件事，**步骤顺序不能换**：
+
+1. `git worktree add .wt/<短名> -b chore/<短名> dev`（与本仓共用对象库，不是 clone）；
+2. 把新会话的 **cwd 设为 `<仓根>/.wt`**（父目录，**不是那棵树**）——派发侧只做 cwd 精确匹配，
+   传子树会给每棵树各建一个工作区 slug；
+3. 在 brief 首行插入：`你的仓库根是 .wt/<短名>，先 cd 进去再干活；在 .wt 根上跑 git/测试会失败（那里不是仓库）。`
+
+第 3 步不能省：会话的 cwd 不是仓库根，不告诉它真正的位置，它第一条 `git`/测试就会失败，
+然后可能"聪明地"跑回主树——正好绕开隔离。
+
+### 清理：顺序不能反
+
+```bash
+cmd /c rmdir .wt/<短名>\.worklog        # ① 先断 junction
+git worktree remove .wt/<短名> --force  # ② 再删树
+git branch -D chore/<短名>              # ③ 最后删分支
+```
+
+如果建过账本 junction，**必须先 `rmdir` 再 `worktree remove`**。反序时 `remove` 可能顺着 junction
+把**主树的 `.worklog`** 一起删掉——账本不进 git，删了没有历史可恢复。
+
+### 隔离的代价（不要试图消除）
+
+只要 worker 的 cwd 与主线不同，它就会被登记成**独立工作区 slug**（放仓库外和放 `.wt` 里结果一样），
+任务落**机器级** `local/` 层、回执写 `local/receipts.jsonl`。想让它在同一工作区，cwd 就必须是仓根——
+那又回到共享 HEAD。**两者不可兼得**；但**回执不会丢**（记录查找是「工作区层 → 机器层」逐级回退的）。
 | `--role-card` | 自动探测 | 追加到 brief 首行的角色卡（相对 cwd 解析） |
 | `--report-dir` | 自动探测 | 期望产物目录（只写进 brief 提示，不创建） |
 | `--task-prefix` | `T` | taskId 前缀（跨区可用 `XJ`） |
