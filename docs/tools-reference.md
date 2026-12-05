@@ -31,12 +31,12 @@
 
 ## `mesh_cancel`
 
-> Stop the running turn of a dispatched task (or of an explicit session) and settle its receipt as aborted. Pass task (task id) or session (session id / exact title / unique title substring); at least one is required, and both must resolve to the same session. This stops the turn only: the session stays alive and is NOT deleted or archived — use /mesh/sessions/delete to remove a session. Returns turnWasOpen/turnStopped/sessionLive and the receipt status; 404 for an unknown task, 409 when there is nothing to cancel. dryRun:true answers the same question WITHOUT stopping anything: it returns turnWasOpen/turn/sessionLive and changes no state — no cancel, no receipt, no task row. Use it to check whether a session is still running.
+> Stop the running turn of a dispatched task (or of an explicit session) and settle its receipt as aborted. Pass task (task id) or session (session id); at least one is required, and both must resolve to the same session. This stops the turn only: the session stays alive and is NOT deleted or archived — use /mesh/sessions/delete to remove a session. Returns turnWasOpen/turnStopped/sessionLive and the receipt status; 404 for an unknown task, 409 when there is nothing to cancel. dryRun:true answers the same question WITHOUT stopping anything: it returns turnWasOpen/turn/sessionLive and changes no state — no cancel, no receipt, no task row. Use it to check whether a session is still running.
 
 | 参数 | 类型 / 取值 | 必填 | 说明 |
 |---|---|---|---|
 | `task` | string |  | Task id whose target session should be stopped (e.g. T-mwasu2ot). |
-| `session` | string |  | Session id, exact title, or a unique title substring to stop. |
+| `session` | string |  | Session id to stop (a title is display text and is rejected). |
 | `reason` | string |  | Short reason recorded in the receipt (reasonDetail: "cancelled by <caller>: <reason>"). |
 | `dryRun` | boolean |  | Read-only probe: report whether a turn is running here and change nothing (no cancel, no receipt, no row update). Defaults to false — the real cancel. |
 
@@ -54,16 +54,16 @@
 
 ## `mesh_dispatch`
 
-> Send work to another session. ONE entry for both cases — the plugin routes it for you: target = a local session (id / unique title substring) → injected locally; target = a known remote agent name (another machine) → sent over the hub. Never hand-pick between "local" and "hub" yourself; that choice is the source of past mistakes. Returns immediately with taskId; do NOT poll or wait for the result — the waker writes a receipt when that turn ends (file by default). Pass the same batchId for several tasks to get exactly one aggregate notice after all of them finish (batch barrier). Pass a thread id to group follow-ups: once bound, a later dispatch may omit target and goes to the same session. Set createIfMissing:true to create the session when target does not resolve. A created session always lives in a workspace: it inherits the caller session’s cwd by default, or the absolute path you pass as workspacePath; a cross-workspace create is refused. requester names the session that should receive the receipt (usually passed by the CLI; models may omit it).
+> Send work to another session. ONE entry for both cases — the plugin routes it for you: target = a local session id → injected locally; target = a known remote agent name (another machine) → sent over the hub. Never hand-pick between "local" and "hub" yourself; that choice is the source of past mistakes. A session title is display text the user can rename at any time, so it never addresses a session: pass the id. Returns immediately with taskId; do NOT poll or wait for the result — the waker writes a receipt when that turn ends (file by default). Pass the same batchId for several tasks to get exactly one aggregate notice after all of them finish (batch barrier). Pass a thread id to group follow-ups: once bound, a later dispatch may omit target and goes to the same session. Set createIfMissing:true to create the session when target does not resolve. A created session always lives in a workspace: it inherits the caller session’s cwd by default, or the absolute path you pass as workspacePath; a cross-workspace create is refused. requester names the session that should receive the receipt (usually passed by the CLI; models may omit it).
 
 | 参数 | 类型 / 取值 | 必填 | 说明 |
 |---|---|---|---|
-| `target` | string |  | Session id / unique title substring (local dispatch), or a registered remote agent name such as "hermes" (hub dispatch). Required unless a known `thread` is given. There is no "send to myself": this machine’s own agent id is never a valid target — name the session instead. |
+| `target` | string |  | Local session id (e.g. session-…), or a registered remote agent name such as "hermes" (hub dispatch). Required unless a known `thread` is given. A title is display text and is rejected. There is no "send to myself": this machine’s own agent id is never a valid target — name the session instead. |
 | `text` | string | 是 | Task text, delivered verbatim after a one-line [TASK …] header (max 64 KiB). |
 | `workspacePath` | string |  | Absolute workspace path for a session created by createIfMissing, e.g. /path/to/workspace (any platform-absolute form works, including a drive-qualified path on Windows). Omit to inherit the caller session’s workspace. Refused when it points at a different workspace than the caller’s. |
 | `cwd` | string |  | Alias of workspacePath (absolute path). |
 | `thread` | string |  | Optional follow-up thread id (≤128 bytes, e.g. TH-1). A known thread lets you omit target and keeps binding follow-ups to the same session. |
-| `requester` | string |  | Session id or title that receives the receipt (the dispatcher). Usually set by the CLI; the tool handler also uses the caller session when the host exposes it. |
+| `requester` | string |  | Session id that receives the receipt (the dispatcher); a title is rejected. Usually set by the CLI; the tool handler also uses the caller session when the host exposes it. |
 | `subject` | string |  | Readable task title for the registry/panel (≤120 chars). Omit to derive one from the first line of text. |
 | `createIfMissing` | boolean |  | Create a session titled with target when it does not resolve (default false). |
 | `mode` | `queue` \| `steer` |  | queue (default) or steer. |
@@ -88,12 +88,12 @@
 
 ## `mesh_rebind`
 
-> Point an inbound conversation at a session. conversation is the hub conversation id from the inbound message. With no to, it binds to the CALLING session — use that when this session was auto-created for a conversation that belongs elsewhere. With to, it binds to that session id or title (unresolvable is an error, never a silent no-op). replay:true also delivers the conversation backlog parked in unbound.jsonl into the new target and clears it, then marks those messages read. deliverRole names a role instead of a session (for example waker): when the bound session dies the conversation follows whoever holds that role now, per the workspace role projection pushed by rotate-session. Rebinding a conversation that already points at a live session is allowed (the caller may know better) but is always logged with old→new and the caller. Boundary: mesh_thread manages TASK threads; mesh_rebind manages where INBOUND conversations are delivered.
+> Point an inbound conversation at a session. conversation is the hub conversation id from the inbound message. With no to, it binds to the CALLING session — use that when this session was auto-created for a conversation that belongs elsewhere. With to, it binds to that session id (a title is display text and is rejected; an unresolvable id is an error, never a silent no-op). replay:true also delivers the conversation backlog parked in unbound.jsonl into the new target and clears it, then marks those messages read. deliverRole names a role instead of a session (for example waker): when the bound session dies the conversation follows whoever holds that role now, per the workspace role projection pushed by rotate-session. Rebinding a conversation that already points at a live session is allowed (the caller may know better) but is always logged with old→new and the caller. Boundary: mesh_thread manages TASK threads; mesh_rebind manages where INBOUND conversations are delivered.
 
 | 参数 | 类型 / 取值 | 必填 | 说明 |
 |---|---|---|---|
 | `conversation` | string | 是 | Hub conversation id (the value the inbound message carried). |
-| `to` | string |  | Target session id or title. Omit to bind to the calling session. |
+| `to` | string |  | Target session id. Omit to bind to the calling session. |
 | `replay` | boolean |  | After binding, deliver the parked backlog for this conversation into the target and clear it. |
 | `deliverRole` | string |  | Role this conversation follows when its session dies (e.g. waker). Empty string clears it. |
 

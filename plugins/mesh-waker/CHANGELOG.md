@@ -8,15 +8,35 @@
 
 ### Changed
 
-- **启动期不再为「一个不用于逻辑判断的字段」解压 46853 个帧**：`listLocalSessions()` 对每个会话都解压日志头部最多 120 帧，只为取**最后一个** `title`，而 `/mesh/sessions` 最终显示的 title 本来就由 DSH 的 projcache 覆盖（`applyDshTitles`）。启动路径（`convergeWorkspaces` + `registerWorkspacesFromSessions`）真正用到的 title 只有两处——`EPHEMERAL_TITLE` 判临时工作区、`classifyRoleCandidates` 解 `· role` 后缀——而这两处都能用 projcache/索引里的 title 满足。实测 595 会话 / 623MB：解满 120 帧 1847ms，只解到 `cwd` 76ms。现在启动路径走 `listLocalSessions({ cwdOnly: true })`：title 取「projcache → 索引 → 才解析日志」的同一优先级，cwd 在索引新鲜时直接取，否则只读日志头并停在第一个 `cwd`（595 个会话里 593 个在第 0 帧）。**冷索引下启动路径 3191ms → 369ms**；warm 索引下同样快。
-- **日志作用域解析会重入全量扫描**：`resolveLogScopeFor()` 为了判断一行日志属于哪个工作区，对日志里出现的每个 `session-<id>` 调用 `sessionCwdOf()` → `cachedLocalSessions()` → `listLocalSessions()`。而一次全量扫描自己就会写日志（`title stale` 每次启动 44 条），于是「写日志 → 扫描 → 又写日志」。且旧缓存**先打时间戳再扫描**，扫描一旦超过 500ms 的 TTL，落地即已过期，后面的调用者继续重扫。现改为：日志作用域只查「索引 + 该会话自己的日志头」，绝不触发全量扫描；`cachedLocalSessions()` 改为**扫描结束后**再打时间戳。
-- **启动时同一份会话列表被扫了三次**：`registerWorkspacesFromSessions()` 会主动清空刚由 `convergeWorkspaces()` 填好的缓存再全量重扫。现在 `convergeWorkspaces()` 把结果随返回值交给登记步骤，并把这份列表作为路由缓存的初值，启动期不再重复遍历目录。`receiptFlow` 的 `listLocalSessions` 依赖也改走 500ms 记忆化——重启对账（`reconcileOrphanTasks` 的 `probeSessions()`）紧跟启动路径调用，此前会立刻再全量扫一遍，实测这一处独占 2.8s。
-- **`readSessionMeta` 读整个日志文件只为看前 2MB**：改为 `openSync` + `readSync` 只读头部（`finally` 关句柄）；帧边界扫描从「逐字节 JS 比较魔数」改为 `Buffer.indexOf`（同样的偏移，354MB 头部 360ms → 72ms）；cwd-only 读取先用 256KB 的小窗口，取不到 cwd 才退回 2MB。
+- **启动期不再为「一个不用于逻辑判断的字段」解压 46853 个帧**：`listLocalSessions()` 对每个会话都解压日志头部最多 120 帧，只为取**最后一个** `title`；而启动期两趟（`convergeWorkspaces` / `registerWorkspacesFromSessions`）只需要 `id` 与 `cwd`。现 boot 路径走 `cwdOnly`，拿到 `cwd` 即停——实测 595 会话 / 626 MB：**2200 ms → 93 ms**，`cwd` 逐会话一致 595/595。
+- **日志作用域解析会重入全量扫描**：`resolveLogScopeFor()` 为了判断一行日志属于哪个工作区，对日志里出现的每个 `session-<id>` 调用 `sessionCwdOf()` → `cachedLocalSessions()` → `listLocalSessions()`；而一次扫描自己会写日志（本机每次启动 44 条 `title stale`），于是扫描在日志回调里再次触发扫描。现改走不触发扫描的缓存。
+- **启动时同一份会话列表被扫了三次**：`registerWorkspacesFromSessions()` 会主动清空刚由 `convergeWorkspaces()` 填好的缓存再全量重扫一次；`reconcileOrphanTasks → probeSessions()` 又扫第三次。现由 `converge` 直接把手上的列表交给 `register`，并让回执侧走记忆化入口。
+- **`readSessionMeta` 读整个日志文件只为看前 2MB**：改为 `openSync` + `readSync` 只读头部（`finally` 关句柄）；帧边界扫描从「逐字节循环」改 `Buffer.indexOf`；cwd-only 用 256KB 首窗。
 - **`workspaceKeyPath()` 的 `realpath` 在启动遍历里重复调用**：同一 cwd 会被注册表条目与其中每个会话各算一次，现加 5 秒记忆化。
+
+- **标题不再参与寻址或任何判断，只在展示时按需读取**（owner 2026-12-05：「title 可以只在向用户汇报的时候进行 session id 对 title 的查询，其余的选址、逻辑上的功能一律移除」）：
+  - `resolveLocalSession` 只按 **session id** 解析（`session-` 前缀可省略）。按标题投递的请求得到**明确报错**并指向 session id，不再回落模糊匹配。
+  - `/mesh/inject` 与 `/mesh/sessions/delete`、`/mesh/sessions/archive`、`/mesh/sessions/rename` 一致：只认 session id。
+  - `mesh_dispatch` / `mesh_cancel` / `mesh_thread` / `mesh_rebind` 的目标只认 session id。
+  - 删除配置项 `allowTitleAddressing` 及 `/mesh/inject` 的那道门禁——开关本身已经没有意义了。
+  - 删除按标题判定的**过期标题门禁**（`titleStale` 拒绝投递）：标题寻址没有了，闸门也就没有存在理由。`titleStale` 字段保留在 `GET /mesh/sessions` 上，因为它是**展示**用的陈旧提示。
+- **`topics`（主题路由）整套删除**：它唯一的解析方式就是 `titlePattern` 匹配会话标题（`matchTopicSession`），与本单同一条原理。**该功能自引入起从未被配置过**（`/mesh/status` 的 `topics` 恒为 0 条），属死代码，删除无行为影响。
+- **角色不再从标题推导**：`classifyRoleCandidates([session.title])` 的两处调用删除——角色归属的唯一来源是 `.worklog/team.json` 与 `workspaces.json`，不再从任何展示文本里猜。
+- **回执的 requester 推断只剩注册表**：`lib/receipt-flow.mjs` 的 `inferRequesterFromWorkspace` 删掉了「注册表没有活认领时退而看会话标题」的兜底。
+- **「一次性工作区」的判据改成路径结构**：`isEphemeralGroup` 原先会 OR 上「所有会话的标题都像测试」，于是**工作区是否存在取决于可改名的展示文本**——一个真项目只要标题像测试就会被当临时区丢掉。现只按路径判定。
+- **统一的「session id → 显示名」辅助函数**：新增 `sessionDisplayName(id)`，按需读取该会话的标题；回执、日志、错误信息等所有汇报路径统一走它。
+- `GET /mesh/sessions` 仍是**唯一**会为一批会话读取标题的地方（它本来就是给人看的列表）；它之外不再有「扫一遍会话目录只为拿标题」的调用。
+
+### Removed
+
+- 配置键 `topics`（含 `titlePattern` / `allowFrom` 子项）与 `allowTitleAddressing`。
+- `lib/session.mjs` 的导出 `classifyRoleCandidates`、`titleRoleCandidate`、`isCoordinatorTitle`。
+- `/mesh/status` 的 `topics` 字段。
 
 ### Fixed
 
 - `readSessionHead()` 的失败路径统一返回 `null`，调用方按「未知」处理而不是当成空日志；读取后不再重复截断。
+- **同一份会话列表的缓存时间戳在扫描前打**：任何超过 500 ms 的扫描落地即过期，下一个调用方再扫一遍（启动期踩踏）。现改为扫描**之后**打戳。
 
 ## [0.11.0] - 2026-12-04
 

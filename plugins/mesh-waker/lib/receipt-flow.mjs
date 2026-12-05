@@ -1,7 +1,6 @@
 // Receipt delivery subsystem (T-317): moved verbatim out of index.js so the flow can be
 // imported without loading the plugin. Every dependency arrives through `deps`; the only
-// module-level imports are the two pure helpers it needs.
-import { isCoordinatorTitle } from './session.mjs'
+// module-level imports are the pure helpers it needs.
 import { liveRequesterOf } from './coordinators.mjs'
 import { buildReceipt } from './receipt.mjs'
 
@@ -31,15 +30,17 @@ import { buildReceipt } from './receipt.mjs'
  */
 export function createReceiptFlow(deps) {
   /**
-   * Resolve a requester id/title once. When the dispatcher named nobody, infer the coordinator
-   * of the *target's* workspace. The global receiptTo is deliberately not consulted: one waker
-   * can serve several workspaces, and a receipt must never cross into another project's
-   * coordinator (T-255).
+   * Resolve a requester id once. When the dispatcher named nobody, infer the coordinator of the
+   * *target's* workspace. The global receiptTo is deliberately not consulted: one waker can
+   * serve several workspaces, and a receipt must never cross into another project's coordinator
+   * (T-255).
    *
-   * T-mwwdyc7i: identity comes from the workspace registry (`coordinators[]` + live lease), never
-   * from a session title. The title path below is a *last resort*, is logged as deprecated, and
-   * cannot fire when the registry has a live claim — a long-dead session whose title still says
-   * `mesh · 协调` used to receive every unattributed receipt (same class as WORKLOG:594).
+   * T-mwwdyc7i + owner 2026-12-05: identity comes from the workspace registry
+   * (`coordinators[]` + live lease) and nothing else. The title path that used to run here was
+   * a last resort that matched `mesh · 协调` in a session title — the exact shape that let a
+   * long-dead session receive every unattributed receipt (WORKLOG:594). A title is display text
+   * the user can rename, so when the registry has no live claim this now reports `none` (the
+   * receipt stays file-only) instead of guessing a recipient from wording.
    */
   function inferRequesterFromWorkspace(target) {
     const cwd = String(target?.cwd ?? '').trim()
@@ -52,7 +53,6 @@ export function createReceiptFlow(deps) {
     }
     const liveById = new Map(sessions.filter((session) => !session.archived).map((session) => [session.id, session]))
 
-    // 1) Registry first: the truth about who leads this cwd.
     let entry = null
     try {
       entry = deps.getWorkspaceEntry?.(cwd) ?? null
@@ -67,33 +67,18 @@ export function createReceiptFlow(deps) {
         return { kind: 'one', session, source: 'registry', why: live.why }
       }
       if (live.kind === 'ambiguous') {
-        // The registry itself says "several lead here": never guess, not even with titles.
-        return { kind: 'ambiguous', candidates: live.candidates.map((id) => liveById.get(id) ?? { id }), cwd, source: 'registry', why: live.why }
+        // The registry itself says "several lead here": never guess.
+        return {
+          kind: 'ambiguous',
+          candidates: live.candidates.map((id) => liveById.get(id) ?? { id }),
+          cwd,
+          source: 'registry',
+          why: live.why,
+        }
       }
-      // live.kind === 'none': no live claim. Fall through to the deprecated title path.
+      // live.kind === 'none': no live claim. Nothing else may stand in for identity.
     }
-
-    // 2) Deprecated: title matching, only when the registry has nothing to say.
-    const matches = sessions.filter(
-      (session) =>
-        session.id !== target.id &&
-        !session.archived &&
-        String(session.cwd ?? '').trim() === cwd &&
-        // title-identity-allowed: fallback — reached only after the registry reported no live claim, logged as source=title-fallback
-        isCoordinatorTitle(session.title),
-    )
-    if (matches.length === 1) return { kind: 'one', session: matches[0], source: 'title-fallback' }
-    if (matches.length > 1) {
-      // Numbered coordinators are normal (mesh · 协调 2). A clearly newer one wins; only
-      // equal/unknown activity keeps the "ambiguous, do not guess" behaviour (T-287).
-      matches.sort((left, right) => Number(right.last_active ?? 0) - Number(left.last_active ?? 0))
-      const newest = Number(matches[0].last_active ?? 0)
-      const runnerUp = Number(matches[1].last_active ?? 0)
-      if (Number.isFinite(newest) && Number.isFinite(runnerUp) && newest > runnerUp) {
-        return { kind: 'one', session: matches[0], pickedLatest: true, source: 'title-fallback' }
-      }
-    }
-    return { kind: matches.length === 0 ? 'none' : 'ambiguous', candidates: matches, cwd, source: 'title-fallback' }
+    return { kind: 'none', cwd, source: 'registry', why: entry ? 'no live coordinator claim' : 'workspace not registered' }
   }
 
   function resolveRequester(raw, target = null) {
@@ -101,18 +86,12 @@ export function createReceiptFlow(deps) {
     if (!requester) {
       const inferred = inferRequesterFromWorkspace(target)
       if (inferred.kind === 'one') {
-        if (inferred.source === 'registry') {
-          deps.fileLog(
-            `requester inferred from workspace: ${inferred.session.title ?? '(no title)'} (${inferred.session.id}) source=registry why=${inferred.why}`,
-          )
-        } else {
-          deps.fileLog(
-            `WARN requester inferred from workspace by TITLE (deprecated, source=title-fallback): ${inferred.session.title} (${inferred.session.id})` +
-              `${inferred.pickedLatest ? ' [newest of several coordinators]' : ''} — the registry has no live coordinator claim for this workspace; ` +
-              'titles are not identity, approve a coordinator so this fallback is never needed',
-          )
-        }
-        return { requester: inferred.session.title || inferred.session.id, sessionId: inferred.session.id, inferred: true }
+        deps.fileLog(
+          `requester inferred from workspace: ${inferred.session.title ?? '(no title)'} (${inferred.session.id}) source=registry why=${inferred.why}`,
+        )
+        // The label is the session id: it is the stable handle, and a title is only ever
+        // looked up for display (and may legitimately be absent).
+        return { requester: inferred.session.id, sessionId: inferred.session.id, inferred: true }
       }
       if (inferred.kind === 'ambiguous') {
         deps.fileLog(
@@ -122,7 +101,7 @@ export function createReceiptFlow(deps) {
       return { requester: null, sessionId: null, inferred: false }
     }
     try {
-      const target = deps.resolveLocalSession({ session: requester, title: requester })
+      const target = deps.resolveLocalSession({ session: requester })
       return { requester, sessionId: target.id, inferred: false }
     } catch (error) {
       deps.state.lastError = `requester not resolved (${requester}): ${error.message}; falling back to receiptTo`
@@ -146,7 +125,7 @@ export function createReceiptFlow(deps) {
         return null
       }
       try {
-        targetId = deps.resolveLocalSession({ session: deps.config.receiptTo, title: deps.config.receiptTo }).id
+        targetId = deps.resolveLocalSession({ session: deps.config.receiptTo }).id
       } catch (error) {
         deps.state.lastError = `receiptTo not resolved: ${error.message}`
         deps.fileLog(`${label} delivery skipped: ${error.message}`)

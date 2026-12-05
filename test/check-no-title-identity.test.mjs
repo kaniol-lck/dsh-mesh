@@ -269,9 +269,10 @@ test('gate: comments mentioning a classifier are not uses', () => {
   )
 })
 
-test('gate: the shipped tree is clean and every use is justified', () => {
-  // The real plugin tree, as committed. 5 uses are expected to carry markers and 3 declaration
-  // sites are expected to be recognised; if someone adds a use without a reason, this fails.
+test('gate: the shipped tree is clean and carries no title classifier at all', () => {
+  // The real plugin tree, as committed. Since 2026-12-05 the title parsers themselves are gone
+  // (owner: a title may only be READ to display a known session id), so a clean tree means zero
+  // declarations and zero uses — any reappearance is a regression, not a marker to review.
   const result = (() => {
     try {
       const stdout = execFileSync(process.execPath, [GATE, '--json'], { cwd: REPO, encoding: 'utf8' })
@@ -282,6 +283,6 @@ test('gate: the shipped tree is clean and every use is justified', () => {
   })()
   assert.equal(result.code, 0, `the real tree must be clean: ${JSON.stringify(result.json?.issues)}`)
   assert.equal(result.json?.unexplainedUses, '0 unexplained uses')
-  assert.equal(result.json?.markedUses, '5 marked uses', 'exactly the five reviewed uses carry a reason')
-  assert.equal(result.json?.definitions, '3 declarations/exports')
+  assert.equal(result.json?.markedUses, '0 marked uses')
+  assert.equal(result.json?.definitions, '0 declarations/exports')
 })

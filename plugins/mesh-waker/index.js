@@ -29,7 +29,7 @@ import { zstdDecompressSync } from 'node:zlib'
 import { truncateText, truncateUtf8, previewText, inlineBodyText, humanDuration, durationToMs, cleanTaskSubject, resolveTaskSubject, messageText } from './lib/text.mjs'
 import { classifyTurnEnd, buildReceipt, receiptNoticeText, deriveLivenessState, buildBatchReceipt } from './lib/receipt.mjs'
 import { MESH_DISPATCH_TOOL, MESH_ASK_TOOL, DISPATCH_OUTPUT, ASK_OUTPUT, MESH_COMPLETE_TOOL, COMPLETE_OUTPUT, MESH_THREAD_TOOL, THREAD_OUTPUT, MESH_REBIND_TOOL, REBIND_OUTPUT, MESH_CANCEL_TOOL, CANCEL_OUTPUT, MESH_LOCK_TOOL, LOCK_OUTPUT, MESH_TASKS_TOOL, TASKS_OUTPUT, MESH_ACK_TOOL, ACK_OUTPUT, validateToolSchema, buildDispatchMeta } from './lib/tools.mjs'
-import { hubConsoleUrlFor, SESSION_PAGE_DEFAULT, SESSION_PAGE_MAX, paginateSessions, normalizeThread, withTaskHeader, isCoordinatorTitle, classifyRoleCandidates, ROLE_UNRECOGNIZED_MAX } from './lib/session.mjs'
+import { hubConsoleUrlFor, SESSION_PAGE_DEFAULT, SESSION_PAGE_MAX, paginateSessions, normalizeThread, withTaskHeader, ROLE_UNRECOGNIZED_MAX } from './lib/session.mjs'
 import { resolveTaskText, storeTaskText, compactTaskRows } from './lib/tasks.mjs'
 import { LOG_MAX_BYTES_DEFAULT, clampInterval, resolveUnreadWatchdog, resolveRotationWatchdog, normalizeSha } from './lib/settings.mjs'
 import { classifyRotationCandidate, describeRotationNotice, pruneCooldownLedger } from './lib/rotation-watchdog.mjs'
@@ -53,7 +53,7 @@ import { normalizeCoordinators, coordinatorsView, expireCoordinators, syncPrimar
 export { truncateText, truncateUtf8, previewText, inlineBodyText, humanDuration, durationToMs, cleanTaskSubject, resolveTaskSubject, messageText } from './lib/text.mjs'
 export { classifyTurnEnd, buildReceipt, receiptNoticeText, deriveLivenessState, buildBatchReceipt } from './lib/receipt.mjs'
 export { MESH_DISPATCH_TOOL, MESH_ASK_TOOL, DISPATCH_OUTPUT, ASK_OUTPUT, MESH_COMPLETE_TOOL, COMPLETE_OUTPUT, MESH_THREAD_TOOL, THREAD_OUTPUT, MESH_REBIND_TOOL, REBIND_OUTPUT, MESH_CANCEL_TOOL, CANCEL_OUTPUT, MESH_LOCK_TOOL, LOCK_OUTPUT, MESH_TASKS_TOOL, TASKS_OUTPUT, MESH_ACK_TOOL, ACK_OUTPUT, validateToolSchema, buildDispatchMeta } from './lib/tools.mjs'
-export { hubConsoleUrlFor, SESSION_PAGE_DEFAULT, SESSION_PAGE_MAX, paginateSessions, normalizeThread, withTaskHeader, isCoordinatorTitle, ROLE_NAMES, ROLE_UNRECOGNIZED_MAX, titleRoleCandidate, classifyRoleCandidates } from './lib/session.mjs'
+export { hubConsoleUrlFor, SESSION_PAGE_DEFAULT, SESSION_PAGE_MAX, paginateSessions, normalizeThread, withTaskHeader, ROLE_NAMES, ROLE_UNRECOGNIZED_MAX } from './lib/session.mjs'
 export { createReceiptFlow } from './lib/receipt-flow.mjs'
 export { createThreads } from './lib/threads.mjs'
 export { createTaskRegistry } from './lib/task-registry.mjs'
@@ -552,10 +552,6 @@ function normalizeBase(config) {
     boundDeliveryMode: ['queue', 'steer', 'branch'].includes(String(c.boundDeliveryMode))
       ? String(c.boundDeliveryMode)
       : 'queue',
-    // Topic routing (0.5.7): remote senders address a stable label; the plugin resolves it
-    // to a local session by title. Raw entries are validated in apply() where warnings can
-    // be logged; an empty list keeps the previous behaviour byte for byte.
-    topics: Array.isArray(c.topics) ? c.topics : [],
     // Remote approval bridge (0.6.0): answer DSH approval prompts through the mesh inbox.
     // Disabled unless explicitly enabled, so an install without config keeps the old path.
     approvalBridge: {
@@ -698,9 +694,6 @@ function normalizeBase(config) {
     // Receipt digest (T-467): queue-mode receipts are merged into one notice instead of one
     // turn each. Off by default; file/wake delivery keeps its existing behaviour.
     receiptDigest: String(c.receiptDigest) === 'on' ? 'on' : 'off',
-    // Title addressing is deprecated (2026-11-14): titles are display-only; callers must pass
-    // a session id. Kept as an opt-in only for legacy clients/tests.
-    allowTitleAddressing: c.allowTitleAddressing === true,
     // B-tier role injection (T-469): role -> file path (relative to the target cwd) or
     // inline text. Empty by default, so an unconfigured install appends nothing.
     roleInstructions:
@@ -833,7 +826,6 @@ export function apply(ctx, config) {
   //
   // 清单（函数数）：
   //   · 会话索引与历史（27）
-  //   · Topic 路由（5）
   //   · 审批桥（6）
   //   · 提问桥（mesh_ask）（6）
   //   · 会话生命周期（3）
@@ -1712,200 +1704,57 @@ export function apply(ctx, config) {
     })
   }
 
-  function ambiguityError(matches) {
-    const listed = matches
-      .slice(0, 5)
-      .map((session) => `${session.id}(${session.title})`)
-      .join(', ')
-    return new Error(
-      `标题匹配到多个会话，请改用 id：${listed}；可用 GET /mesh/sessions 查看 archived 字段，或直接配置 session id`,
-    )
+  /**
+   * THE one "session id → display name" helper (owner 2026-12-05).
+   *
+   * A title may be read only when the id is already known and the value is about to be shown to
+   * a user. So this takes an id, asks the host for THAT session's title on demand (never a full
+   * listing, never during boot), and falls back to the id itself — a missing or renamed title
+   * must never render as an empty string or `null` in front of a person.
+   *
+   * Callers used to each do `listLocalSessions().find((s) => s.id === id)`, which re-walked every
+   * session directory (and re-read every DSH title) per lookup. This reads one row and is cached
+   * by the title reader per file mtime.
+   */
+  function sessionDisplayName(sessionId, { fallback = null } = {}) {
+    const id = String(sessionId ?? '').trim()
+    if (!id) return fallback
+    try {
+      const title = readDshTitle(id) ?? sessionIndex[id]?.title ?? null
+      const text = typeof title === 'string' ? title.trim() : ''
+      return text || id
+    } catch {
+      return id
+    }
   }
 
   /**
-   * Resolve `{id}` then exact title, then a unique title substring; ambiguous is an error.
-   * Title matching prefers non-archived sessions: an old same-title history must not make
-   * the live session permanently ambiguous. Archived sessions are a fallback only.
+   * Resolve a local session **by id only**. A title is display text the user can rename at any
+   * moment, so it is never an address (owner 2026-12-05: title queries are allowed only when a
+   * session id is already known and the result is being shown to a user). A caller that passes
+   * a title instead gets an explicit error naming the id requirement — never a fuzzy match and
+   * never a silent miss.
    */
   function resolveLocalSession(draft) {
-    const sessions = listLocalSessions()
-    const wanted = String(draft.session ?? draft.id ?? '').trim()
-    const title = String(draft.title ?? '').trim()
+    const wanted = String(draft?.session ?? draft?.id ?? '').trim()
+    const rejectedTitle = String(draft?.title ?? '').trim()
     if (wanted) {
-      const hit = sessions.find((session) => session.id === wanted || session.id === 'session-' + wanted)
+      const hit = listLocalSessions().find((session) => session.id === wanted || session.id === 'session-' + wanted)
       if (hit) return hit
+      throw new Error(
+        `找不到会话 "${wanted}"；可用 GET /mesh/sessions 查看本机会话列表（含 archived 字段），或用完整 session id 寻址`,
+      )
     }
-    if (title) {
-      fileLog(`WARN title addressing deprecated title=${JSON.stringify(title).slice(0, 80)}; pass session id`)
-      // T-429: a title whose index value disagrees with DSH is not trustworthy — refuse to
-      // route by it and name the session so the caller can switch to its id.
-      const eligible = sessions.filter((session) => !session.titleStale)
-      const blocked = sessions.filter((session) => {
-        if (!session.titleStale) return false
-        const names = [session.title, session.titleIndex].filter(Boolean)
-        return names.some((name) => name === title || name.includes(title))
-      })
-      const exact = eligible.filter((session) => session.title === title)
-      const activeExact = exact.filter((session) => !session.archived)
-      if (activeExact.length === 1) return activeExact[0]
-      if (activeExact.length > 1) throw ambiguityError(activeExact)
-      if (exact.length === 1) return exact[0]
-      if (exact.length > 1) throw ambiguityError(exact)
-
-      const fuzzy = eligible.filter((session) => session.title && session.title.includes(title))
-      const activeFuzzy = fuzzy.filter((session) => !session.archived)
-      if (activeFuzzy.length === 1) return activeFuzzy[0]
-      if (activeFuzzy.length > 1) throw ambiguityError(activeFuzzy)
-      if (fuzzy.length === 1) return fuzzy[0]
-      if (fuzzy.length > 1) throw ambiguityError(fuzzy)
-      if (blocked.length) {
-        const ids = blocked
-          .slice(0, 5)
-          .map((session) => session.id)
-          .join(', ')
-        throw new Error(
-          `会话标题已过期（DSH 已改名），拒绝按标题投递：${ids}；请改用 session id（GET /mesh/sessions 查看 titleSource/titleStale）`,
-        )
-      }
+    if (rejectedTitle) {
+      throw new Error(
+        `标题不能用来定位会话（"${rejectedTitle.slice(0, 60)}" 是显示文本，用户可随时改名）；请传完整 session id，` +
+          '本机会话 id 见 GET /mesh/sessions',
+      )
     }
-    throw new Error(
-      '找不到会话；可用 GET /mesh/sessions 查看本机会话列表（含 archived 字段），或用完整 session id 寻址',
-    )
+    throw new Error('找不到会话：请传完整 session id（可用 GET /mesh/sessions 查看本机会话列表，含 archived 字段）')
   }
 
   const sleep = (ms) => new Promise((resolvePromise) => setTimeout(resolvePromise, ms))
-
-  // ---------------------------------------------------------------- topic routing
-  //
-  // A remote peer addresses a stable label (`ops/frontend`); the label is resolved to a
-  // local session by title only inside this process. Session ids and titles never leave the
-  // machine — `/mesh/status` reports just label / bound / lastDeliveredAt.
-
-  const topics = new Map()
-  for (const raw of c.topics) {
-    const label = String(raw?.label ?? '').trim()
-    const titlePattern = String(raw?.titlePattern ?? '').trim()
-    if (!/^[a-z0-9][a-z0-9/_-]{1,40}$/.test(label)) {
-      log.warn(
-        `[mesh-waker] topic ignored: label ${JSON.stringify(label)} must match ^[a-z0-9][a-z0-9/_-]{1,40}$`,
-      )
-      continue
-    }
-    if (topics.has(label)) {
-      log.warn(`[mesh-waker] topic ignored: duplicate label ${label}`)
-      continue
-    }
-    if (!titlePattern) {
-      log.warn(`[mesh-waker] topic ignored: ${label} has an empty titlePattern`)
-      continue
-    }
-    const allowFrom = (Array.isArray(raw?.allowFrom) ? raw.allowFrom : [])
-      .map((peer) => String(peer).trim())
-      .filter(Boolean)
-    topics.set(label, {
-      label,
-      titlePattern,
-      allowFrom,
-      mode: raw?.mode === 'steer' ? 'steer' : 'queue',
-      boundSessionId: null,
-      lastDeliveredAt: null,
-    })
-  }
-
-  // ══ 子系统：Topic 路由 ══════════════════════════════════════════════════
-  // 职责：按 label 绑定/自动绑定会话、投递记录、拒绝审计
-  // 共享闭包：topics, conversations, topicDenied, state
-  // 对外入口：ensureTopicBinding / recordTopicDelivery（被 wake 与 pull 调用）
-  // 注意：autoBindTopics 在启动和每次 pull 后都会跑
-
-  function matchTopicSession(topic, active) {
-    const exact = active.filter((session) => session.title === topic.titlePattern)
-    if (exact.length === 1) return exact[0]
-    if (exact.length > 1) return null
-    const fuzzy = active.filter((session) => session.title && session.title.includes(topic.titlePattern))
-    return fuzzy.length === 1 ? fuzzy[0] : null
-  }
-
-  // A denied delivery is re-evaluated on every poll, so the log must not repeat per tick.
-  // Remember (label|sender|message id); new messages log immediately, repeats are counted
-  // and reported every 50 suppressions.
-  const deniedSeen = new Set()
-  let deniedRepeat = 0
-  function logTopicDenied(topic, sender, messages) {
-    const ids = (Array.isArray(messages) ? messages : []).map((message) => String(message?.id ?? '')).filter(Boolean)
-    const fresh = ids.filter((id) => !deniedSeen.has(`${topic.label}|${sender}|${id}`))
-    for (const id of fresh) deniedSeen.add(`${topic.label}|${sender}|${id}`)
-    if (deniedSeen.size > 1000) {
-      for (const key of [...deniedSeen].slice(0, 500)) deniedSeen.delete(key)
-    }
-    if (!ids.length || fresh.length) {
-      fileLog(`topic denied label=${topic.label} peer=${sender} msgs=${ids.length || 1}${deniedRepeat ? ` (suppressed ${deniedRepeat} repeat(s))` : ''}`)
-      deniedRepeat = 0
-      return
-    }
-    deniedRepeat += 1
-    if (deniedRepeat % 50 === 0) {
-      fileLog(`topic denied label=${topic.label} peer=${sender} (suppressed ${deniedRepeat} repeat(s))`)
-    }
-  }
-
-  /**
-   * Bind a topic's conversation to the live session matching its titlePattern. A live
-   * binding (manual or previous auto-bind) is kept; a dead one is re-resolved so an
-   * archived/recreated session is picked up automatically. Unresolved only logs.
-   */
-  function ensureTopicBinding(topic) {
-    const entry = conversations[topic.label] ?? (conversations[topic.label] = { sessionId: null, createdAt: 0, wakes: 0, title: null })
-    const sessions = listLocalSessions().filter((session) => !session.archived)
-    // T-429: a title the index and DSH disagree on cannot pick a target; skip it and say why.
-    const active = sessions.filter((session) => !session.titleStale)
-    if (entry.deliverTo && active.some((session) => session.id === entry.deliverTo)) {
-      topic.boundSessionId = entry.deliverTo
-      return entry.deliverTo
-    }
-    const match = matchTopicSession(topic, active)
-    if (!match) {
-      const stale = matchTopicSession(topic, sessions.filter((session) => session.titleStale))
-      if (stale) {
-        fileLog(
-          `topic deferred label=${topic.label} reason=title-stale sessions=${sessions
-            .filter((session) => session.titleStale)
-            .map((session) => session.id)
-            .slice(0, 5)
-            .join(',')}`,
-        )
-      } else {
-        fileLog(`topic unresolved label=${topic.label} pattern=${topic.titlePattern}`)
-      }
-      return null
-    }
-    entry.deliverTo = match.id
-    entry.boundByTopic = true
-    entry.createdAt = entry.createdAt || Date.now()
-    conversations[topic.label] = entry
-    saveConversations()
-    topic.boundSessionId = match.id
-    fileLog(`topic bound label=${topic.label} pattern=${topic.titlePattern}`)
-    return match.id
-  }
-
-  function autoBindTopics() {
-    for (const topic of topics.values()) {
-      try {
-        ensureTopicBinding(topic)
-      } catch (error) {
-        fileLog(`topic bind failed label=${topic.label}: ${error.message}`)
-      }
-    }
-  }
-
-  function recordTopicDelivery(conversation) {
-    const topic = topics.get(conversation)
-    if (!topic) return
-    topic.lastDeliveredAt = Date.now()
-    const bound = conversations[conversation]?.deliverTo
-    if (bound) topic.boundSessionId = bound
-  }
 
   // ---------------------------------------------------------------- approval bridge
   //
@@ -1932,15 +1781,12 @@ export function apply(ctx, config) {
       .replace(/\s+/g, ' ')
       .trim()
       .slice(0, 400)
-    let title = ''
-    try {
-      const sessionId = String(request?.agent?.id ?? '')
-      title = listLocalSessions().find((session) => session.id === sessionId)?.title ?? ''
-    } catch {
-      title = ''
-    }
+    // Display only: the id is already known, so asking the host for its title is the one
+    // allowed title read. No listing, and the id stands in when the title cannot be read.
+    const sessionId = String(request?.agent?.id ?? '').trim()
+    const label = sessionId ? sessionDisplayName(sessionId) : ''
     return [
-      `【审批请求】${toolName}${title ? ` · 会话「${title}」` : ''}`,
+      `【审批请求】${toolName}${label ? ` · 会话「${label}」` : ''}`,
       `摘要：${reason || '（无）'}`,
       `request_id：${String(request?.callId ?? '')}`,
       '回复方式：approve 放行 / deny 拒绝（只回一个词即可）。',
@@ -2292,9 +2138,9 @@ export function apply(ctx, config) {
 
   // ══ 子系统：会话生命周期 ══════════════════════════════════════════════════
   // 职责：停止/删除会话后的绑定清理与 throttle 摘要
-  // 共享闭包：conversations, topics, liveness, ctx.agents
+  // 共享闭包：conversations, liveness, ctx.agents
   // 对外入口：dropConversationBindings / stopLiveSession
-  // 注意：删除会话必须同时清 topic 绑定与 archived tombstone
+  // 注意：删除会话必须同时清 conversation 绑定与 archived tombstone
 
   /**
    * Drop every conversations.json binding that points at one session: the delivery target
@@ -2390,7 +2236,7 @@ export function apply(ctx, config) {
     if (sessionArg) {
       let resolved = null
       try {
-        resolved = resolveLocalSession({ session: sessionArg, title: sessionArg })
+        resolved = resolveLocalSession({ session: sessionArg })
       } catch (error) {
         throw httpError(/找不到会话/.test(error.message) ? 404 : 400, error.message)
       }
@@ -2484,7 +2330,7 @@ export function apply(ctx, config) {
     }
     const task = String(args.task ?? '').trim()
     const session = String(args.session ?? '').trim()
-    if (!task && !session) throw new Error('pass task (task id) or session (session id / title)')
+    if (!task && !session) throw new Error('pass task (task id) or session (session id)')
     const result = await cancelTaskOrSession({
       task,
       session,
@@ -2523,11 +2369,11 @@ export function apply(ctx, config) {
       return { ok: true, action, workspace: slug, lock: workspaceLocks.lockFor(slug) }
     }
     if (action === 'acquire') {
-      const session = listLocalSessions().find((item) => item.id === caller) ?? null
+      // Display only: the caller id is already known, so this is the one allowed title read.
       const result = workspaceLocks.acquire({
         workspace,
         ownerSessionId: caller,
-        ownerLabel: session?.title ?? null,
+        ownerLabel: sessionDisplayName(caller),
         reason: args.reason === undefined ? null : String(args.reason).slice(0, 200),
         ttlMs: args.ttlMs,
       })
@@ -2570,21 +2416,24 @@ export function apply(ctx, config) {
     const status = args.status === 'all' ? 'all' : 'unacked'
     const limit = Math.min(100, Math.max(1, Number(args.limit) || 20))
 
-    // Resolve requester titles ONCE for the whole page (T-mwxn99u7): one session listing serves
-    // every row, and an archived/unknown requester yields null instead of failing the call — a
-    // missing title must never cost the worker its whole board.
-    const sessionTitles = (() => {
-      try {
-        return new Map(listLocalSessions().map((session) => [session.id, session.title ?? null]))
-      } catch (error) {
-        fileLog(`mesh_tasks: session listing failed, requesterTitle falls back to null: ${error?.message ?? error}`)
-        return new Map()
-      }
-    })()
+    // `requesterTitle` is display only, resolved per DISTINCT requester on this page (T-mwxn99u7)
+    // through the one id→name helper, which reads a single session's title on demand instead of
+    // walking every session directory. An unknown/archived requester yields null; a title that
+    // cannot be read falls back to the id, so a missing name never costs the worker its board.
+    const requesterTitles = new Map()
     const requesterTitleOf = (requesterId) => {
       const id = String(requesterId ?? '').trim()
       if (!id) return null
-      return sessionTitles.get(id) ?? null
+      if (!requesterTitles.has(id)) {
+        let label = null
+        try {
+          label = sessionIndex[id]?.title ?? readDshTitle(id) ?? null
+        } catch {
+          label = null
+        }
+        requesterTitles.set(id, typeof label === 'string' && label.trim() ? label.trim() : null)
+      }
+      return requesterTitles.get(id)
     }
 
     const rows = [...taskRows.values()]
@@ -3008,9 +2857,9 @@ export function apply(ctx, config) {
         ? (entry.coordinator ?? null)
         : null
     // T-mwwdyc7i: `role` is display/compat only. The registry is the source of truth —
-    // `workers[role].sessionId` is an explicit registration, so it wins over anything the
-    // title happens to say. Title derivation is the last resort and is marked as such, so a
-    // consumer can tell "registered" from "guessed" without reading the title itself.
+    // `workers[role].sessionId` is an explicit registration and the ONLY source of a role. The
+    // title is never read here: it is user-renamable display text, and guessing a role from it
+    // (`mesh · waker`) both mislabels renamed sessions and is how a dead session once got mail.
     const role = (() => {
       const registered = []
       for (const [candidateSlug, workspaceEntry] of Object.entries(workspaces.workspaces ?? {})) {
@@ -3021,13 +2870,7 @@ export function apply(ctx, config) {
       }
       if (registered.length === 1) return { role: registered[0].role, source: 'registry' }
       if (registered.length > 1) return { role: null, source: 'registry-ambiguous' }
-      try {
-        // title-identity-allowed: display — `role` is reporting only (never routing/settlement), reported as source=title-fallback
-        const derived = classifyRoleCandidates([session.title]).roles[0] ?? null
-        return derived ? { role: derived, source: 'title-fallback' } : { role: null, source: 'none' }
-      } catch {
-        return { role: null, source: 'none' }
-      }
+      return { role: null, source: 'none' }
     })()
     return {
       ok: true,
@@ -3566,18 +3409,6 @@ export function apply(ctx, config) {
       if (!bridgeWaiting.has(conversation)) await consumeApprovalTraffic(conversation, messages)
       return { outcome: 'consumed', reason: 'approval-bridge' }
     }
-    const topic = topics.get(conversation)
-    if (topic) {
-      const sender = String(meta?.sender ?? '')
-      // allowFrom is a delivery gate, not an inbox rule: the message stays unread so the
-      // agent can still see it, but it never reaches a local session.
-      if (topic.allowFrom.length && !topic.allowFrom.includes(sender)) {
-        // Never claim, never read, never inject: the message stays unread for audit.
-        logTopicDenied(topic, sender, messages)
-        return { outcome: 'denied', reason: 'topic-allowFrom' }
-      }
-      ensureTopicBinding(topic)
-    }
     // The agent often drains the inbox with mesh_inbox before this turn starts (the ping
     // and the tool call race). Re-check: injecting a prompt for messages that are already
     // read leaves a stale turn in the user's input queue.
@@ -3712,7 +3543,7 @@ export function apply(ctx, config) {
         applyTrustPolicy(target, trustFor(meta.sender))
         const requested = requestedDeliveryMode(messages)
         const wanted = requested ?? (steerModeFor(target, messages) === 'steer' ? 'steer' : c.boundDeliveryMode)
-        const mode = topic?.mode === 'steer' ? 'steer' : wanted === 'steer' ? steerModeFor(target, messages, requested === 'steer') : 'queue'
+        const mode = wanted === 'steer' ? steerModeFor(target, messages, requested === 'steer') : 'queue'
         if (wanted === 'branch') {
           const branch = await ensureBranchSession(conversation, entry, meta, target)
           applyTrustPolicy(branch, trustFor(meta.sender))
@@ -3723,7 +3554,6 @@ export function apply(ctx, config) {
           saveConversations()
           state.sessionId = branch
           state.conversations = Object.keys(conversations).length
-          recordTopicDelivery(conversation)
           fileLog(`delivered ${messages.length} msg into branch session ${branch} (${conversation}) mode=branch`)
           fileLog(`conversation=${conversation} target=${branch} reason=${via} messages=${messages.length} mode=branch`)
           return { outcome: 'delivered', target: branch, mode: 'branch' }
@@ -3735,7 +3565,6 @@ export function apply(ctx, config) {
         saveConversations()
         state.sessionId = target
         state.conversations = Object.keys(conversations).length
-        recordTopicDelivery(conversation)
         const label = via === 'unbound' ? 'auto-created' : 'bound'
         fileLog(`delivered ${messages.length} msg into ${label} session ${target} (${conversation}) mode=${mode}`)
         fileLog(`conversation=${conversation} target=${via === 'unbound' ? 'auto-created session=' + target : target} reason=${via} messages=${messages.length} mode=${mode}`)
@@ -4592,7 +4421,9 @@ export function apply(ctx, config) {
           continue
         }
 
-        const title = sessionIndex[row.sessionId]?.title ?? null
+        // Display only: the reminder tells a human which session it is about, so the title is
+        // read by id on demand and falls back to the id when it cannot be read.
+        const title = sessionDisplayName(row.sessionId, { fallback: null })
         const birth = session?.birthtimeMs && session.birthtimeMs > 0 ? session.birthtimeMs : null
         const ageDays = birth && birth <= startedAt ? (startedAt - birth) / 86_400_000 : null
         const text = describeRotationNotice({
@@ -5215,7 +5046,9 @@ export function apply(ctx, config) {
           : null
       return { ok: true, cwd: state.path, warning }
     }
-    const title = session?.title ? ` "${session.title}"` : ''
+    // Display only: the id already names the session, the title just makes the error readable.
+    const label = session?.id ? sessionDisplayName(session.id, { fallback: null }) : null
+    const title = label ? ` "${label}"` : ''
     const error = new Error(
       `target session ${session?.id ?? '-'}${title} cannot work: its cwd ${state.path} does not exist ` +
         '(the worktree was probably removed with `git worktree remove`). Refusing to dispatch — a task ' +
@@ -5264,8 +5097,18 @@ export function apply(ctx, config) {
     return slug
   }
 
-  const EPHEMERAL_TITLE = /(-selftest-|^test-|-test$|^tooltest$|^dshtest$)/i
-  const EPHEMERAL_CWD = /(-selftest-|^test-|-test$|^tooltest$|^dshtest$)/i
+  // Throwaway workspaces are recognised by WHERE they live, never by what a session is called:
+  // a title is display text the user can rename, so it cannot decide whether a workspace is
+  // real (a real project whose one session happens to be named "test-…" used to be dropped, and
+  // a renamed throwaway came back). One structural signal: a path segment that names a
+  // deliberately throwaway harness directory (`selftest-…`, `test-…`, `tooltest`, `dshtest`).
+  const EPHEMERAL_CWD = /^selftest[-_]|^test[-_]|-selftest-|-selftest$|-test$|^tooltest$|^dshtest$/i
+
+  /** True when any path segment names a throwaway harness directory. Structure, not wording. */
+  function pathLooksEphemeral(cwd) {
+    const segments = String(cwd ?? '').split(/[\\/]+/).filter(Boolean)
+    return segments.some((segment) => EPHEMERAL_CWD.test(segment))
+  }
 
   function taskFilesWithRows() {
     return taskRecordFiles().filter((file) => {
@@ -5297,21 +5140,24 @@ export function apply(ctx, config) {
     return false
   }
 
-  /** A cwd whose sessions are all throwaway tests and that never produced task data. */
+  /**
+   * A cwd whose sessions are all throwaway tests and that never produced task data.
+   *
+   * Judged by path only (see EPHEMERAL_CWD). It used to OR in "every session's title looks like
+   * a test" — which made a workspace's existence a function of user-renamable display text: a
+   * renamed session could resurrect a throwaway workspace, and a legitimately named one could
+   * make a real workspace vanish. Path + task history are the same two facts that were doing
+   * the actual work, minus the title.
+   */
   function isEphemeralGroup(cwd, sessions) {
     if (sessionsHaveTasks(new Set(sessions.map((session) => session.id)))) return false
-    const base = String(cwd ?? '').replace(/[\\/]+$/, '').split(/[\\/]/).filter(Boolean).pop() ?? ''
-    const pathLooksTemp = EPHEMERAL_CWD.test(base)
     let cwdExists = false
     try {
       cwdExists = existsSync(cwd)
     } catch {
       cwdExists = false
     }
-    if (sessions.length) {
-      return sessions.every((session) => EPHEMERAL_TITLE.test(String(session.title ?? ''))) || pathLooksTemp
-    }
-    return pathLooksTemp || !cwdExists
+    return pathLooksEphemeral(cwd) || (!sessions.length && !cwdExists)
   }
 
   /** Move/merge ws/<old> into ws/<new>; an empty source directory is removed. */
@@ -5563,57 +5409,26 @@ export function apply(ctx, config) {
           changed = true
         }
       }
-      // Roles come only from the whitelist (T-295). A `·` suffix that is not a known role is
-      // a title fragment: it is parked in rolesUnrecognized instead of roles. Roles a human
-      // wrote stay: anything not derivable from the current titles is kept as-is, so cleanup
-      // can never delete a hand-written value (T-286's constraint).
-      //
-      // T-mwwdyc7i: title derivation is display/compat only. When the entry already carries an
-      // explicit `roles` list, that list is the truth and this pass must not overwrite it with
-      // whatever the current titles happen to look like — it only records, separately, which
-      // title-derived roles are NOT registered (`rolesUnrecognized`), so the divergence stays
-      // visible instead of being silently applied.
-      // title-identity-allowed: display — feeds rolesUnrecognized/roles cleanup, never identity or routing
-      const { roles: knownRoles, unrecognized } = classifyRoleCandidates(list.map((session) => session.title))
+      // Roles come from exactly two explicit sources: the entry's own `roles` list and the
+      // registered workers (`workers[role]`). Nothing is derived from a session title any more
+      // (owner 2026-12-05): a `mesh · waker` suffix is display text the user can rename at will,
+      // so guessing a role from it mislabels renamed sessions and is how a dead session once
+      // received mail meant for a live one. `rolesUnrecognized` is left untouched (legacy data
+      // stays readable) but is no longer written — nothing can produce a title fragment now.
       const registeredFromWorkers = new Set(
         Object.entries(entry.workers && typeof entry.workers === 'object' ? entry.workers : {})
           .filter(([, worker]) => worker && typeof worker === 'object' && (worker.sessionId || worker.role))
           .map(([workerRole]) => workerRole),
       )
       const existingRoles = Array.isArray(entry.roles) ? entry.roles.map(String) : []
-      const hasExplicitRoles = existingRoles.length > 0
-      const derived = new Set([...knownRoles, ...unrecognized])
-      let nextRoles
-      let unrecognizedNext
-      if (hasExplicitRoles) {
-        // Registry first: the explicit list is the truth, so title-derived KNOWN roles are never
-        // merged in (that is title-as-identity). What stays allowed is hygiene: a value that is
-        // both non-whitelisted AND derivable from a current title was written by the old
-        // auto-derivation, not by a human, so it moves to rolesUnrecognized. A hand-written role
-        // that no title implies is kept (T-286).
-        const cleaned = existingRoles.filter((role) => !derived.has(role) || knownRoles.includes(role))
-        nextRoles = [...new Set([...cleaned, ...registeredFromWorkers])]
-        const removed = existingRoles.filter((role) => !nextRoles.includes(role))
-        if (removed.length) fileLog(`workspaces: roles cleaned ${removed.length} → unrecognized`)
-        const dropped = knownRoles.filter((role) => !nextRoles.includes(role))
-        if (dropped.length) {
-          fileLog(`workspaces: ${slug} title-derived roles ${dropped.join(',')} not applied (roles are registry-explicit)`)
-        }
-        unrecognizedNext = [...new Set([...unrecognized, ...dropped])]
-      } else {
-        const manualRoles = existingRoles.filter((role) => !derived.has(role))
-        nextRoles = [...manualRoles]
-        for (const role of knownRoles) if (!nextRoles.includes(role)) nextRoles.push(role)
-        const removed = existingRoles.filter((role) => derived.has(role) && !knownRoles.includes(role))
-        if (removed.length) fileLog(`workspaces: roles cleaned ${removed.length} → unrecognized`)
-        unrecognizedNext = unrecognized
-      }
+      const nextRoles = [...new Set([...existingRoles, ...registeredFromWorkers])]
+      const previousUnrecognized = Array.isArray(entry.rolesUnrecognized) ? entry.rolesUnrecognized.map(String) : []
+      const unrecognizedNext = previousUnrecognized
       if (JSON.stringify(nextRoles) !== JSON.stringify(existingRoles)) {
         if (nextRoles.length) entry.roles = nextRoles
         else delete entry.roles
         changed = true
       }
-      const previousUnrecognized = Array.isArray(entry.rolesUnrecognized) ? entry.rolesUnrecognized.map(String) : []
       if (JSON.stringify(unrecognizedNext) !== JSON.stringify(previousUnrecognized)) {
         if (unrecognizedNext.length) entry.rolesUnrecognized = unrecognizedNext
         else delete entry.rolesUnrecognized
@@ -5707,7 +5522,7 @@ export function apply(ctx, config) {
     if (!raw) return null
     try {
       if (cachedLocalSessions().some((session) => session.id === raw)) return raw
-      return resolveLocalSession({ session: raw, title: raw }).id
+      return resolveLocalSession({ session: raw }).id
     } catch {
       return null
     }
@@ -6138,6 +5953,8 @@ export function apply(ctx, config) {
     fileLog,
     // 按 id 解析本机会话（sessionForId；拿不到标题时返回 id）
     resolveLocalSession,
+    // sessionId → 展示名（标题只用于显示，按需读取；读不到回落 id）
+    displayName: sessionDisplayName,
   })
 
   // ══ 子系统：任务账本 ══════════════════════════════════════════════════
@@ -7379,7 +7196,7 @@ export function apply(ctx, config) {
           `unknown thread "${thread}"; pass target to create it${knownThreads.length ? ` (known threads: ${knownThreads.join(', ')})` : ' (no threads registered yet)'}`,
         )
       }
-      target = known.targetSessionId || known.targetTitle || ''
+      target = known.targetSessionId || ''
       if (!target) throw new Error(`thread "${thread}" has no target session recorded; pass target to re-bind it`)
     }
     const text = String(args.text ?? '')
@@ -7397,8 +7214,8 @@ export function apply(ctx, config) {
     if (!thread && target && selfName && target === selfName) {
       throw new Error(
         `"${target}" is this machine's own agent id — every session here shares it, so it is not a ` +
-          'dispatch target. Name the session instead: target = a session id or a unique title substring ' +
-          '(list_local_sessions shows them).',
+          'dispatch target. Name the session instead: target = a session id (list_local_sessions ' +
+          'shows them); a title is display text and never addresses a session.',
       )
     }
 
@@ -7406,7 +7223,7 @@ export function apply(ctx, config) {
     let createdSession = false
     let createdWorkspacePath = null
     try {
-      session = resolveLocalSession({ session: target, title: target })
+      session = resolveLocalSession({ session: target })
     } catch (error) {
       if (!explicitTarget) {
         throw new Error(`thread "${thread}" target is unavailable (${target}): ${error.message}; pass target to re-bind it`)
@@ -7607,7 +7424,7 @@ export function apply(ctx, config) {
       // Resolve `to` strictly: a typo must be an error, not a silent no-op that leaves the
       // conversation pointing at the old session.
       try {
-        targetId = resolveLocalSession({ session: wanted, title: wanted }).id
+        targetId = resolveLocalSession({ session: wanted }).id
       } catch (error) {
         throw new Error(`mesh_rebind target "${wanted}" not found: ${error.message}`)
       }
@@ -8317,7 +8134,6 @@ export function apply(ctx, config) {
   restartRecheckTimer.unref?.()
   receiptTimers.add(restartRecheckTimer)
   restoreBatches()
-  autoBindTopics()
   batchSweepTimer = setInterval(sweepBatches, Math.max(1000, Math.min(30000, Math.floor(c.waitLongMs / 2))))
   batchSweepTimer.unref?.()
   // T-418: locks are in-memory, so a restart starts clean; the sweeper expires TTLs and
@@ -9206,17 +9022,14 @@ export function apply(ctx, config) {
       }
       try {
         const draft = await readJsonRequest(req)
-        if (!draft.session && !draft.title) throw new Error('session or title is required')
-        // Same addressing as /mesh/inject: exact id (the `session-` prefix may be omitted),
-        // exact title, then a unique title substring. An ambiguous title fails instead of
-        // guessing, and the lookup stays inside discovery's list so a caller can never aim
-        // the delete at an arbitrary path.
+        // Id only (the `session-` prefix may be omitted). A title is display text, so it can
+        // never aim a destructive endpoint at a session; resolveLocalSession() says so.
         let target
         try {
           target = resolveLocalSession(draft)
         } catch (error) {
-          // Keep the old error semantics: an unknown session is 404, a bad/ambiguous
-          // selector is 400; the message (with the candidate list) is relayed verbatim.
+          // Keep the old error semantics: an unknown session is 404, a bad selector is 400;
+          // the message is relayed verbatim.
           const status = /找不到会话/.test(error.message) ? 404 : 400
           res.writeHead(status, { 'content-type': 'application/json', 'access-control-allow-origin': '*' })
           res.end(JSON.stringify({ ok: false, error: error.message }))
@@ -9302,7 +9115,8 @@ export function apply(ctx, config) {
       for await (const chunk of req) chunks.push(chunk)
       try {
         const draft = JSON.parse(Buffer.concat(chunks).toString('utf8') || '{}')
-        const target = resolveLocalSession(draft)
+        // `title` here is the NEW name to write, never an address: the target is an id.
+        const target = resolveLocalSession({ session: draft.session, id: draft.id })
         const title = String(draft.title ?? '').trim().slice(0, 60)
         if (!title) throw new Error('title is required')
         await ctx.sessionController.rename({ sessionId: target.id, title })
@@ -9326,7 +9140,7 @@ export function apply(ctx, config) {
       for await (const chunk of req) chunks.push(chunk)
       try {
         const draft = JSON.parse(Buffer.concat(chunks).toString('utf8') || '{}')
-        const target = resolveLocalSession(draft)
+        const target = resolveLocalSession({ session: draft.session, id: draft.id })
         await ctx.workspaceRegistry.archiveSession(target.id)
         clearArchivedTombstone(target.id)
         fileLog(`archived local session ${target.id} (${target.title ?? 'no title'})`)
@@ -9856,24 +9670,28 @@ export function apply(ctx, config) {
         // thread:<id>. Persisted on the task row so a later reader never has to guess.
         const routedTo = String(draft.routedTo ?? meta.routedTo ?? '').trim()
         if (routedTo) meta.routedTo = routedTo.slice(0, 120)
-        const explicitTarget = Boolean(String(draft.session ?? draft.title ?? '').trim())
-        // A caller that already names a session id is not title addressing: ignore a title that
-        // merely repeats it (T-478 regression), and gate only real title-only addressing.
-        const hasSessionId = /^session-[A-Za-z0-9-]+$/.test(String(draft.session ?? '').trim())
-        if (draft.title && !hasSessionId && !c.allowTitleAddressing) {
-          throw new Error('title addressing is disabled: pass a session id (legacy clients can set allowTitleAddressing: true)')
+        // Title addressing was removed on owner 2026-12-05 (a title is display text the user
+        // can rename at any moment). A title that merely repeats a session id is harmless and
+        // ignored; a title used *instead of* an id is an explicit error pointing at the id.
+        const sessionField = String(draft.session ?? '').trim()
+        const explicitTarget = Boolean(sessionField)
+        if (draft.title && !/^session-[A-Za-z0-9-]+$/.test(sessionField)) {
+          throw new Error(
+            `标题不能用来定位会话（"${String(draft.title).slice(0, 60)}" 是显示文本，用户可随时改名）；` +
+              '请传完整 session id（GET /mesh/sessions 可列出本机会话）',
+          )
         }
         let target
         if (!explicitTarget) {
-          if (!thread) throw new Error('session/title is required unless a known thread is given')
+          if (!thread) throw new Error('session is required unless a known thread is given')
           const known = threadRows.get(thread)
           if (!known) {
             const knownThreads = [...threadRows.keys()].sort()
             throw new Error(
-              `unknown thread "${thread}"; pass session/title to create it${knownThreads.length ? ` (known threads: ${knownThreads.join(', ')})` : ' (no threads registered yet)'}`,
+              `unknown thread "${thread}"; pass session to create it${knownThreads.length ? ` (known threads: ${knownThreads.join(', ')})` : ' (no threads registered yet)'}`,
             )
           }
-          target = resolveLocalSession({ session: known.targetSessionId, title: known.targetTitle })
+          target = resolveLocalSession({ session: known.targetSessionId })
         } else {
           target = resolveLocalSession(draft)
         }
@@ -10086,13 +9904,6 @@ export function apply(ctx, config) {
               // previews are one-line and bounded, no tokens or paths.
               pendingQuestions: [...questionWaiting.values()],
               pendingApprovals: [...bridgeWaiting.values()],
-              // Topic routing: labels only. Session ids and titles stay local (see
-              // /mesh/admin/bindings for the local view).
-              topics: [...topics.values()].map((topic) => ({
-                label: topic.label,
-                bound: Boolean(conversations[topic.label]?.deliverTo),
-                lastDeliveredAt: topic.lastDeliveredAt ?? null,
-              })),
               lastReceipt,
               receiptMode: c.receiptMode,
               receiptFile: c.receiptFile,
