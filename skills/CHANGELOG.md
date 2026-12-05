@@ -4,6 +4,16 @@
 
 > 最新发布：`0.4.2`。
 
+## [0.4.5] - 2026-12-05
+
+### Added
+
+- `worklog/scripts/tool-doctor.mjs`：巡检工作区 `.worklog/bin/` 下那几个「本应是薄壳、却长成了完整副本」的脚本（`rotate-session` / `roadmap` / `check-team` / `add-todo` / `defects`），`--apply` 时替换成标准转发壳并留备份。**为什么需要**：这些壳是手工复制的——`skills/bin/install.mjs` 只把技能装进 `~/.dsh/skills/`，**从不给工作区生成壳**，也没有门禁跨工作区巡检。于是壳会静默腐化：实测两个工作区的 `rotate-session.mjs` 各 567 行、哈希完全相同（同一份旧实现的两个副本），它们 `import './lib/rotation-feedback.mjs'`，而 `.worklog/bin/lib/` 从未存在过——**两个副本一跑就崩**，报错还只是 `Cannot find module`，看不出根因，直到真要轮换时才发现。**判定**：转发壳（提到技能路径 + `spawnSync`）一律 OK，且**允许比标准壳长**——`roadmap.mjs` 在本仓有 49 行的定制壳（多了 board 重建），不该被朴素覆盖；只有「自带实现 / 完全没转发」才判红。默认只读，`--help` 零副作用。
+
+### Changed
+
+- 标准转发壳带一行 `// MESH-TOOL-SHELL` 标记，让巡检能把自己生成的壳与手写副本区分开。
+
 ## [0.4.4] - 2026-12-04
 
 ### Added

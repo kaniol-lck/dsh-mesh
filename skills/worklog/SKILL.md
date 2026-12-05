@@ -235,3 +235,19 @@ node .../add-todo.mjs --role docs --entry-file entry.txt --dry-run
 | worker 长期不在线，协调者顺手代做 | 无人复核，也没有"就地"记录，事后无法审计 |
 | 把"结果正确"当成"过程正确"的替代品 | 测试全绿不等于流程合规；两者是不同维度 |
 | 只在有机械门禁的地方守规矩 | 散文约束会退化成建议——所以关键约束要写成脚本，不要写成提醒 |
+
+## 13. 工作区工具自检（`tool-doctor.mjs`）
+
+`.worklog/bin/` 下有几个脚本的真实实现**只在技能包里**（`rotate-session` / `roadmap` / `check-team` / `add-todo` / `defects`），工作区那份应当只是**转发壳**。壳是手工复制的——技能安装器只装技能，不生成壳，也没有门禁跨工作区巡检——所以它会静默腐化。
+
+```bash
+node ~/.dsh/skills/worklog/scripts/tool-doctor.mjs                 # 巡检当前工作区（默认只读）
+node ~/.dsh/skills/worklog/scripts/tool-doctor.mjs --repo <dir>    # 指定工作区
+node ~/.dsh/skills/worklog/scripts/tool-doctor.mjs --apply         # 把判红的换成标准壳（先备份）
+```
+
+**判据**：转发壳（提到技能路径 + `spawnSync`）一律 OK，**允许比标准壳长**（本地定制壳不该被覆盖）；只有「自带实现 / 完全没转发」才判红。
+
+**典型腐化形态**：某工作区的 `rotate-session.mjs` 是几百行的完整副本，`import './lib/...'` 指向一个从未存在的目录——一跑就崩，报错却只是 `Cannot find module`，看不出根因，直到真要轮换时才发现。同类副本可能同时存在于多个工作区（实测两个工作区的副本哈希完全相同）。
+
+**什么时候跑**：收到 `[轮换提醒]` 却跑不动轮换脚本时；接手一个陌生工作区时；怀疑某工具行为与技能文档不一致时。
