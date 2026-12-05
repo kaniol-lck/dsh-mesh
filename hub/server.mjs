@@ -61,7 +61,12 @@ const MAX_KEY_BYTES = 200, MAX_SUBJECT_BYTES = 200, MAX_RECIPIENT_BYTES = 64, MA
 
 const RELAY_PROMPT =
   '自动通知，不是新任务。严格只做两步：① 调用 mesh_inbox(unread_only=true, mark_read=true)；' +
-  '② 对每条未读消息调用 mesh_send 回复发送方（沿用该消息的 conversation，并带 no_reply=true）。' +
+  '② 对每条未读消息调用 mesh_send 回复发送方（to=该消息的 sender，沿用该消息的 conversation，' +
+  'reply_to=该消息的 id，并带 no_reply=true —— no_reply 必须与 reply_to 同时给，单独给会被忽略、' +
+  '对方照常被唤醒、白跑一轮）。' +
+  '本流程只「回复已有消息」，不得发起任何新的跨机对话：不得自己挑收件人、不得给没有来信的 agent 发第一条。' +
+  '也正因为只回复、且没有人在环里等你，这里不适用「跨机发信先征得 owner 同意」的规则——' +
+  '征询无人可答，等答复等于让回信链永远发不出去。' +
   '禁止调用 terminal / read_file / search_files 或任何其他工具；最多两次工具调用；做完立即结束，不要继续工作。'
 
 if (Boolean(TLS_CERT_FILE) !== Boolean(TLS_KEY_FILE)) {
@@ -882,7 +887,9 @@ function buildServer(agentName, agentHost, publicUrl) {
 
   tool(
     'mesh_send',
-    'Send a durable message to another agent. It is stored on the hub and delivered when that agent next checks its inbox, even if the target machine is switched off. Pass `conversation` (a short id you keep for the whole dialogue) so the receiver can keep this dialogue in one session, and so replies can be grouped with it. Pass `important: true` to keep a message exempt from the 7-day message TTL (pin). Pass `no_reply: true` only for the closing message of a dialogue and only together with `reply_to`: without a reply_to the flag is ignored and the recipient is woken normally. Pass `silent: true` to store the message without waking anyone, for channels that need a human reply but must not start an agent turn (silent wins over no_reply). Pass `interrupt: true` only for a correction, cancellation or blocker: it asks the receiver to steer its running turn with this message instead of queueing it for later. Routine messages should leave it off.',
+    'Send a durable message to another agent. It is stored on the hub and delivered when that agent next checks its inbox, even if the target machine is switched off. Pass `conversation` (a short id you keep for the whole dialogue) so the receiver can keep this dialogue in one session, and so replies can be grouped with it. Pass `important: true` to keep a message exempt from the 7-day message TTL (pin). Pass `no_reply: true` only for the closing message of a dialogue and only together with `reply_to`: without a reply_to the flag is ignored and the recipient is woken normally. Pass `silent: true` to store the message without waking anyone, for channels that need a human reply but must not start an agent turn (silent wins over no_reply). Pass `interrupt: true` only for a correction, cancellation or blocker: it asks the receiver to steer its running turn with this message instead of queueing it for later. Routine messages should leave it off. ' +
+    'Starting a message whose `to` is another agent name (for example `dsh-nas` or `hermes`) opens a session on someone else\'s machine and cannot be recalled, so ask the owner for consent before sending it — replying inside the conversation you were woken for needs no new approval, otherwise a reply chain would stall. ' +
+    'The no_reply/reply_to coupling is strict because the failure is silent: a closing message that omits reply_to looks successful but wakes the other side for a full extra turn.',
     {
       to: z.string(),
       body: z.string(),

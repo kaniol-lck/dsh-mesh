@@ -8,6 +8,11 @@
 
 ### Changed
 
+- **唤醒提示教了一个会被静默忽略的用法，导致跨机误唤醒**：每轮提示原先只写「收尾那条带 `no_reply: true`」，却没说 hub 要求它**必须与 `reply_to` 同时给**；而 `renderMessages()` 从来不渲染消息 id，agent 无从填 `reply_to`。实测后果：某工作区自行给 `dsh-nas` 发信（那台机器上并没有这个工作区），对方回信带 `no_reply` 被 hub 判 `no_reply_ignored`，于是再次唤醒、来回三轮全是空转。现改为：
+  - `renderMessages()` 在每条消息前带上 `[<message id>]`（仅展示层新增，正文裁剪与既有排版不变），agent 有办法填 `reply_to`；
+  - 每轮提示写明 `no_reply` 必须与 `reply_to` 同给，并写出「单独给会被忽略、对方照常被唤醒、白白多跑一轮」的后果；
+  - 新增一条：`to` 若是另一个 agent 名（另一台机器、会唤醒对方一整个会话、发出撤不回）属于跨机发信，**先征得 owner 同意**；仅回复本轮 conversation 不必再问，否则回信链会卡死。
+
 - **启动期不再为「一个不用于逻辑判断的字段」解压 46853 个帧**：`listLocalSessions()` 对每个会话都解压日志头部最多 120 帧，只为取**最后一个** `title`；而启动期两趟（`convergeWorkspaces` / `registerWorkspacesFromSessions`）只需要 `id` 与 `cwd`。现 boot 路径走 `cwdOnly`，拿到 `cwd` 即停——实测 595 会话 / 626 MB：**2200 ms → 93 ms**，`cwd` 逐会话一致 595/595。
 - **日志作用域解析会重入全量扫描**：`resolveLogScopeFor()` 为了判断一行日志属于哪个工作区，对日志里出现的每个 `session-<id>` 调用 `sessionCwdOf()` → `cachedLocalSessions()` → `listLocalSessions()`；而一次扫描自己会写日志（本机每次启动 44 条 `title stale`），于是扫描在日志回调里再次触发扫描。现改走不触发扫描的缓存。
 - **启动时同一份会话列表被扫了三次**：`registerWorkspacesFromSessions()` 会主动清空刚由 `convergeWorkspaces()` 填好的缓存再全量重扫一次；`reconcileOrphanTasks → probeSessions()` 又扫第三次。现由 `converge` 直接把手上的列表交给 `register`，并让回执侧走记忆化入口。
