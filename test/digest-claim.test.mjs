@@ -273,19 +273,77 @@ test('claim sweep: a session holding an open turn is not reported as unclaimed',
   // open "no declaration yet" is not neglect — the worker is inside the turn that will declare.
   const { flow, logs, notices, taskRows, deps } = makeLifecycle()
   taskRows.set('T-busy', staleRow({ taskId: 'T-busy', targetSessionId: WORKER, ackedAt: Date.now() - WINDOW }))
-  deps.liveness.set(WORKER, { openTurn: 7, openCalls: new Map(), openJobs: new Map(), openApprovals: new Map() })
+  // The turn is emitting events right now. (The old fixture omitted lastEventAt entirely,
+  // which made the artificial state untestable once quiet time became the signal.)
+  deps.liveness.set(WORKER, {
+    openTurn: 7,
+    lastEventAt: Date.now(),
+    openCalls: new Map(),
+    openJobs: new Map(),
+    openApprovals: new Map(),
+  })
   flow.claimSweep()
   assert.equal(notices.length, 0, 'a busy session must not be nagged')
   assert.doesNotMatch(logs.join('\n'), /T-busy/)
+})
 
-  // But a session that stays stuck past twice the window is still reported — the guard must
-  // not turn into a permanent silence.
+test('claim sweep: a long task in a live turn is never called unfulfilled', () => {
+  // 2026-12-05: two derived sessions each ran well past twice the window, acknowledged the
+  // task within a minute of dispatch and worked the whole time — and the sweep reported both
+  // as "unfulfilled" because the guard was a timeout (`waited < windowMs * 2`) rather than a
+  // judgement about the turn. The alarm fired for exactly the case it exists to stay out of.
+  const { flow, logs, notices, taskRows, deps } = makeLifecycle()
+  const startedLongAgo = Date.now() - WINDOW * 5
   taskRows.set(
-    'T-stuck',
-    staleRow({ taskId: 'T-stuck', targetSessionId: WORKER, notifiedAt: Date.now() - WINDOW * 3, ackedAt: Date.now() - WINDOW * 3 }),
+    'T-long',
+    staleRow({ taskId: 'T-long', targetSessionId: WORKER, notifiedAt: startedLongAgo, ackedAt: startedLongAgo }),
   )
+  deps.liveness.set(WORKER, {
+    openTurn: 12,
+    lastTurnStartAt: startedLongAgo,
+    lastEventAt: Date.now() - 1000, // still working one second ago
+    openCalls: new Map([['c1', { name: 'pwsh', startedAt: Date.now() - 1000 }]]),
+    openJobs: new Map(),
+    openApprovals: new Map(),
+  })
   flow.claimSweep()
-  assert.match(logs.join('\n'), /WARN digest task unfulfilled task=T-stuck/)
+  assert.equal(notices.length, 0, 'work in progress is not a claim failure')
+  assert.doesNotMatch(logs.join('\n'), /T-long/)
+
+  // Even 5x the window later, as long as the turn keeps emitting, it stays silent.
+  deps.liveness.get(WORKER).lastEventAt = Date.now()
+  flow.claimSweep()
+  assert.equal(notices.length, 0)
+})
+
+test('claim sweep: an open turn that has gone quiet is reported, as its own kind', () => {
+  // The other half of the same judgement: the worker is still inside a turn but the turn has
+  // produced nothing for a full window. That is stuck, and it must not be confused with
+  // "signed for, never delivered" — the worker never left the turn.
+  const { flow, logs, notices, taskRows, deps } = makeLifecycle()
+  const longAgo = Date.now() - WINDOW * 3
+  taskRows.set(
+    'T-quiet',
+    staleRow({ taskId: 'T-quiet', targetSessionId: WORKER, notifiedAt: longAgo, ackedAt: longAgo }),
+  )
+  deps.liveness.set(WORKER, {
+    openTurn: 9,
+    lastTurnStartAt: longAgo,
+    lastEventAt: longAgo, // nothing since the turn started
+    openCalls: new Map(),
+    openJobs: new Map(),
+    openApprovals: new Map(),
+  })
+  flow.claimSweep()
+  assert.match(logs.join('\n'), /WARN digest task turn-silent task=T-quiet/)
+  assert.doesNotMatch(logs.join('\n'), /unfulfilled task=T-quiet/, 'a hung turn is not an unfulfilled task')
+  assert.equal(notices.length, 1)
+  assert.equal(notices[0].info.status, 'stalled')
+  assert.equal(notices[0].info.reasonKind, 'turn-silent')
+
+  // One-shot: the row records turnSilentAt and the next sweep stays quiet.
+  flow.claimSweep()
+  assert.equal(notices.length, 1, 'the advisory is sent once, not every sweep')
 })
 
 test('claim sweep: the unfulfilled receipt says unfulfilled, not unclaimed', () => {

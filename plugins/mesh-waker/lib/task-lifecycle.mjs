@@ -6,7 +6,7 @@ import { dirname, join } from 'node:path'
 
 import { messageText } from './text.mjs'
 import { buildReceipt, classifyTurnEnd } from './receipt.mjs'
-import { CLAIM_OK, CLAIM_STALL, CLAIM_UNFULFILLED, CLAIM_WARN, claimState } from './digest-claim.mjs'
+import { CLAIM_OK, CLAIM_STALL, CLAIM_TURN_SILENT, CLAIM_UNFULFILLED, CLAIM_WARN, claimState } from './digest-claim.mjs'
 import { normalizeThread } from './session.mjs'
 
 
@@ -180,22 +180,49 @@ export function createTaskLifecycle(deps) {
       if (row.status !== 'pending' && row.status !== 'started') continue
       // A session works on one turn at a time. While it holds an open turn, "no declaration
       // yet" is not evidence of neglect — the worker is busy inside the very turn that will
-      // declare. Reporting then produced graded noise: two tasks were actively running (the
-      // UI showed them as 跑着) and the owner still received "unclaimed" advisories for them
-      // (2026-12-03). Wait for the turn to end; the window keeps running, so a session that
-      // stays stuck still trips the 2x threshold below.
-      const openTurn = deps.livenessFor(row.targetSessionId)?.openTurn ?? null
-      const waitedForTurn = now - Number(row.notifiedAt)
-      if (openTurn !== null && waitedForTurn < windowMs * 2) continue
+      // declare. The old guard here was a timeout (`waitedForTurn < windowMs * 2`), so any
+      // task that legitimately ran longer than twice the window fell through to the
+      // unfulfilled branch and produced a false advisory on the way to completing
+      // (2026-12-05: two derived sessions did exactly that, both visibly working).
+      //
+      // Judging by the turn's own quiet time instead of by the task's age separates the two
+      // cases: a turn that keeps emitting events is busy no matter how long the task has
+      // been open; a turn that has gone quiet past the window is stuck.
+      const ledger = deps.livenessFor(row.targetSessionId) ?? {}
+      const openTurn = ledger.openTurn ?? null
+      const quietBase = Number(ledger.lastEventAt) || Number(ledger.lastTurnStartAt) || Number(row.notifiedAt)
+      const quietForMs = openTurn !== null ? Math.max(0, now - quietBase) : 0
       const task = deps.pendingTasks.get(taskId) ?? null
       const claimStatus = claimState(row, {
         now,
         windowMs,
         warnedAt: row.claimWarnedAt ?? 0,
         stalledAt: row.stalledAt ?? 0,
+        turnOpen: openTurn,
+        quietForMs,
       })
       if (claimStatus === CLAIM_OK) continue
       const waited = now - Number(row.notifiedAt)
+      if (claimStatus === CLAIM_TURN_SILENT) {
+        // Open turn, nothing happening in it. Not "signed for, never delivered" — the worker
+        // has not come out of the turn — so the notice must not claim that it did.
+        deps.taskRegistry.updateTaskRow(taskId, { turnSilentAt: now, stalledReason: 'turn-open-and-quiet' })
+        deps.fileLog(
+          `WARN digest task turn-silent task=${taskId} session=${row.targetSessionId} turn=${openTurn} quiet=${Math.round(quietForMs / 1000)}s watched=${waited}ms`,
+        )
+        try {
+          deps.sendUnclaimedNotice?.(taskId, task ?? { sessionId: row.targetSessionId }, {
+            waitedMs: waited,
+            started: true,
+            status: 'stalled',
+            reasonKind: 'turn-silent',
+            reasonText: `the session is still inside turn ${openTurn} but has produced no event for ${Math.round(quietForMs / 60000)}m (\`mesh_complete\` never called)`,
+          })
+        } catch (error) {
+          deps.fileLog(`digest claim advisory failed task=${taskId}: ${error?.message ?? error}`)
+        }
+        continue
+      }
       if (claimStatus === CLAIM_UNFULFILLED) {
         // Read or acked, but never declared. This is the honest failure mode for a digest
         // task: the worker signed for it and did not deliver. Distinct from "unclaimed".
