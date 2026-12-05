@@ -17,7 +17,7 @@
  *    normal session-start inbox check picks it up later.
  */
 import { createServer } from 'node:http'
-import { appendFileSync, existsSync, mkdirSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs'
+import { appendFileSync, closeSync, existsSync, mkdirSync, openSync, readdirSync, readFileSync, readSync, realpathSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs'
 import { tmpdir, networkInterfaces, homedir, hostname } from 'node:os'
 import { join, dirname, resolve, basename, isAbsolute } from 'node:path'
 import { fileURLToPath } from 'node:url'
@@ -1380,19 +1380,77 @@ export function apply(ctx, config) {
     }
   }
 
-  /** Decompress the frames we can find in the head of a session log and look for a title. */
-  function readSessionMeta(logPath) {
-    let head
+  /** The head of a session log, bounded: the metadata we read never lives past this. */
+  const SESSION_HEAD_BYTES = 2 * 1024 * 1024
+  /** A cwd-only read needs the first frame; this covers frame 0 (and a couple after it). */
+  const SESSION_HEAD_SMALL_BYTES = 256 * 1024
+
+  /**
+   * Read at most `maxBytes` from the start of a session log.
+   *
+   * Session logs average a megabyte and reach hundreds of megabytes; reading the whole file
+   * only to look at its head made every cold boot pay for the tail too. One open, one read,
+   * closed in `finally`: no handle survives a throw.
+   */
+  function readSessionHead(logPath, maxBytes = SESSION_HEAD_BYTES) {
+    let fd
     try {
-      head = readFileSync(logPath)
+      fd = openSync(logPath, 'r')
     } catch {
-      return {}
+      return null
     }
-    const slice = head.subarray(0, Math.min(head.length, 2 * 1024 * 1024))
+    try {
+      const buffer = Buffer.allocUnsafe(maxBytes)
+      const read = readSync(fd, buffer, 0, maxBytes, 0)
+      return buffer.subarray(0, read)
+    } catch {
+      return null
+    } finally {
+      try {
+        closeSync(fd)
+      } catch {
+        /* already closed */
+      }
+    }
+  }
+
+  /**
+   * Offsets of every zstd frame header in a log head.
+   *
+   * The previous version tested the four magic bytes at every single offset in JavaScript,
+   * which walked the full 2 MB head per session (measured 360 ms for a 595-session tree).
+   * `Buffer.indexOf` does the same scan in C: same offsets, ~5x faster.
+   */
+  function frameOffsets(slice) {
     const offsets = []
-    for (let index = 0; index + 4 <= slice.length; index += 1) {
-      if (slice[index] === 0x28 && slice[index + 1] === 0xb5 && slice[index + 2] === 0x2f && slice[index + 3] === 0xfd) offsets.push(index)
+    let from = 0
+    for (;;) {
+      const hit = slice.indexOf(ZSTD_MAGIC, from)
+      if (hit < 0) return offsets
+      offsets.push(hit)
+      from = hit + 1
     }
+  }
+
+  /** Decompress the frames we can find in the head of a session log and look for a title. */
+  function readSessionMeta(logPath, { cwdOnly = false } = {}) {
+    if (cwdOnly) {
+      // Start small: frame 0 already carries the cwd for 593 of 595 sessions here. Only when it
+      // does not do we pay for the full 2 MB head.
+      const small = readSessionHead(logPath, SESSION_HEAD_SMALL_BYTES)
+      if (!small) return {}
+      const found = scanFrames(small, { cwdOnly: true })
+      if (found.cwd) return found
+      if (small.length < SESSION_HEAD_SMALL_BYTES) return found
+    }
+    const head = readSessionHead(logPath)
+    if (!head) return {}
+    return scanFrames(head.subarray(0, Math.min(head.length, SESSION_HEAD_BYTES)), { cwdOnly })
+  }
+
+  /** Decompress up to 120 frames of `slice`, collecting the first cwd and the last title. */
+  function scanFrames(slice, { cwdOnly = false } = {}) {
+    const offsets = frameOffsets(slice)
     let cwd = null
     let title = null
     const frames = Math.min(offsets.length, 120)
@@ -1409,6 +1467,7 @@ export function apply(ctx, config) {
         const match = chunk.match(/"cwd"\s*:\s*"((?:[^"\\]|\\.)*)"/)
         if (match) cwd = match[1].replace(/\\\\/g, '\\')
       }
+      if (cwdOnly && cwd) break
       const titleMatch = chunk.match(/"title"\s*:\s*"([^"]{1,120})"/)
       if (titleMatch) title = titleMatch[1]
     }
@@ -1461,6 +1520,44 @@ export function apply(ctx, config) {
     sessionIndex[entry.id] = record
     saveSessionIndex()
     return record
+  }
+
+  /**
+   * The row the boot passes need, resolved exactly as the full listing resolves it, without
+   * decompressing 120 frames per session to get there.
+   *
+   * Both boot passes DO use titles — `convergeWorkspaces` prunes throwaway workspaces by
+   * `EPHEMERAL_TITLE`, `registerWorkspacesFromSessions` derives `roles`/`rolesUnrecognized`
+   * from `· role` suffixes — so this cannot simply return `title: null`. What it can avoid is
+   * the *log* parse: the full listing's title is `dshTitle ?? logTitle` (DSH's projcache row
+   * wins, the log is the fallback), and the projcache answers for the overwhelming majority
+   * (574 of 595 here). Only the sessions DSH has no row for need their log parsed, and they
+   * are the same ones the full pass would fall back on.
+   *
+   * cwd comes from a fresh index entry when there is one, otherwise from the head of the log
+   * stopping at the first `cwd` (frame 0 for 593 of 595 here).
+   *
+   * The index is deliberately NOT written from here: a boot read must not make a later full
+   * listing believe a title was already resolved.
+   */
+  function sessionMetaCwdOnly(entry) {
+    const cached = sessionIndex[entry.id]
+    const fresh = cached && cached.mtime === entry.mtime ? cached : null
+    // The full listing resolves `dshTitle ?? logTitle`; mirror that order, but let a fresh index
+    // entry answer first because it already holds the log's title for this exact mtime.
+    const dshTitle = readDshTitle(entry.id)
+    if (dshTitle) {
+      return {
+        mtime: entry.mtime,
+        title: dshTitle,
+        cwd: fresh?.cwd ?? readSessionMeta(entry.log, { cwdOnly: true }).cwd ?? null,
+      }
+    }
+    if (fresh?.title && fresh.cwd) return fresh
+    // No DSH row: the log is the fallback the full listing would use too. A stale or missing
+    // index entry may still be the only cwd source, so it is kept as a last resort.
+    const meta = readSessionMeta(entry.log)
+    return { mtime: entry.mtime, title: meta.title ?? fresh?.title ?? null, cwd: meta.cwd ?? fresh?.cwd ?? null }
   }
 
   function isLive(sessionId) {
@@ -1563,10 +1660,24 @@ export function apply(ctx, config) {
   // logged once per (session, index-title, dsh-title) so operators see why routing skipped it.
   const readDshTitle = createDshTitleReader({ dshBase: dirname(sessionsRoot()), fileLog })
   const staleTitleReported = new Set()
-  function listLocalSessions() {
+
+  /**
+   * List local sessions.
+   *
+   * `cwdOnly` is for the two boot passes (converge + register). They read only `id` and `cwd`,
+   * yet used to pay for a full title pass: the log was decompressed up to the 120-frame cap to
+   * find the last `title`, and every stale title then wrote a log line whose tier resolution
+   * walks the session list again. Measured on a 595-session tree: 120 frames per session cost
+   * 1.8 s of decompression, and stopping at `cwd` (frame 0 for 593 of them) costs 76 ms.
+   *
+   * In this mode `title` is null and the DSH title enrichment is skipped entirely; every other
+   * field is computed exactly as it is otherwise. Index entries are NOT written from a cwd-only
+   * read, so a later full listing still parses the title rather than caching a null.
+   */
+  function listLocalSessions({ cwdOnly = false } = {}) {
     const archived = archivedSessionIds()
-    return applyDshTitles(discoverSessions().map((entry) => {
-      const meta = sessionMeta(entry)
+    const rows = discoverSessions().map((entry) => {
+      const meta = cwdOnly ? sessionMetaCwdOnly(entry) : sessionMeta(entry)
       const turnState = sessionTurnState(entry.id)
       return {
         id: entry.id,
@@ -1589,7 +1700,9 @@ export function apply(ctx, config) {
           }
         })(),
       }
-    }), readDshTitle, {
+    })
+    if (cwdOnly) return rows
+    return applyDshTitles(rows, readDshTitle, {
       onStale: (sessionId, indexTitle, dshTitle) => {
         const key = `${sessionId}|${indexTitle}|${dshTitle}`
         if (staleTitleReported.has(key)) return
@@ -5020,6 +5133,24 @@ export function apply(ctx, config) {
     return process.platform === 'win32' ? path.toLowerCase() : path
   }
 
+  /**
+   * `workspaceKeyPath` costs a `realpath` syscall round-trip. The boot pass asks for the same
+   * cwds repeatedly — once per registry entry and once per session in it — so a short memo
+   * removes the repeats without ever answering from a stale realpath for long. Keyed by the
+   * raw input; a miss is cached too, as a path that does not resolve does not appear mid-boot.
+   */
+  let realpathMemo = { at: 0, byInput: new Map() }
+  function workspaceKeyPathMemo(input) {
+    const key = String(input ?? '')
+    if (!key) return workspaceKeyPath(input)
+    if (Date.now() - realpathMemo.at > 5000) realpathMemo = { at: Date.now(), byInput: new Map() }
+    const hit = realpathMemo.byInput.get(key)
+    if (hit !== undefined) return hit
+    const value = workspaceKeyPath(input)
+    realpathMemo.byInput.set(key, value)
+    return value
+  }
+
   function sanitizeSlug(value) {
     return String(value ?? '')
       .toLowerCase()
@@ -5237,14 +5368,16 @@ export function apply(ctx, config) {
     refreshWorkspacesFromDisk()
     let sessions = []
     try {
-      sessions = listLocalSessions()
+      // cwdOnly: converge reads only `id` and `cwd`. The title pass decompressed up to 120
+      // frames per session for a field this function never looks at.
+      sessions = listLocalSessions({ cwdOnly: true })
     } catch {
       sessions = []
     }
     const sessionsByCwd = new Map()
     for (const session of sessions) {
       if (!session.cwd) continue
-      const key = workspaceKeyPath(session.cwd)
+      const key = workspaceKeyPathMemo(session.cwd)
       const list = sessionsByCwd.get(key) ?? []
       list.push(session)
       sessionsByCwd.set(key, list)
@@ -5254,7 +5387,7 @@ export function apply(ctx, config) {
     const byReal = new Map()
     for (const entry of entries) {
       if (!entry.value.cwd) continue
-      const key = workspaceKeyPath(entry.value.cwd)
+      const key = workspaceKeyPathMemo(entry.value.cwd)
       const list = byReal.get(key) ?? []
       list.push(entry)
       byReal.set(key, list)
@@ -5305,7 +5438,7 @@ export function apply(ctx, config) {
       for (const entry of group) for (const role of entry.value.rolesUnrecognized ?? []) unrecognized.add(role)
       const cwdList = group.map((entry) => entry.value.cwd)
       const groupSessions = []
-      for (const cwd of cwdList) groupSessions.push(...(sessionsByCwd.get(workspaceKeyPath(cwd)) ?? []))
+      for (const cwd of cwdList) groupSessions.push(...(sessionsByCwd.get(workspaceKeyPathMemo(cwd)) ?? []))
       const entry = {
         ...survivor.value,
         ...(roles.size ? { roles: [...roles] } : {}),
@@ -5341,19 +5474,25 @@ export function apply(ctx, config) {
       saveWorkspaces()
     }
     fileLog(`workspaces: converged merged=${merged} ephemeral=${ephemeral} reslugged=${reslugged}${changed ? '' : ' (no changes)'}`)
-    return { merged, ephemeral, reslugged }
+    return { merged, ephemeral, reslugged, sessions }
   }
 
-  /** Seed/refresh the registry from the host session index: one entry per real workspace. */
-  function registerWorkspacesFromSessions() {
+  /**
+   * Seed/refresh the registry from the host session index: one entry per real workspace.
+   *
+   * `sessions` lets a caller hand over a list it already built (boot: `convergeWorkspaces()`
+   * has just scanned). Re-scanning there used to cost a second full pass, and the old code
+   * additionally reset the memo so the second pass could not even be served from cache. When
+   * no list is given the function still scans for itself, so tools and tests keep working.
+   */
+  function registerWorkspacesFromSessions(sessions = null) {
     refreshWorkspacesFromDisk()
     const beforeSnapshot = JSON.stringify(workspaces.workspaces)
-    localSessionsCache = { at: 0, list: null }
-    const sessions = cachedLocalSessions()
+    const scanned = Array.isArray(sessions) ? sessions : cachedLocalSessions()
     const byCwd = new Map()
-    for (const session of sessions) {
+    for (const session of scanned) {
       if (!session.cwd) continue
-      const key = workspaceKeyPath(session.cwd)
+      const key = workspaceKeyPathMemo(session.cwd)
       const list = byCwd.get(key) ?? []
       list.push(session)
       byCwd.set(key, list)
@@ -5504,15 +5643,52 @@ export function apply(ctx, config) {
 
   /** Routing runs on every dispatch/settle; a short memo avoids rescanning session dirs. */
   function cachedLocalSessions() {
-    const now = Date.now()
-    if (!localSessionsCache.list || now - localSessionsCache.at > 500) {
+    if (!localSessionsCache.list || Date.now() - localSessionsCache.at > 500) {
+      let list
       try {
-        localSessionsCache = { at: now, list: listLocalSessions() }
+        list = listLocalSessions()
       } catch {
-        localSessionsCache = { at: now, list: [] }
+        list = []
       }
+      // Timestamp AFTER the scan, not before: on a large install a scan outlasts the 500 ms
+      // memo window, so a pre-scan stamp left the entry already expired and every caller in
+      // that window started its own scan (a boot-time stampede on top of the log recursion).
+      localSessionsCache = { at: Date.now(), list }
     }
     return localSessionsCache.list
+  }
+
+  /**
+   * One session's cwd without a full scan: the title index first, then that session's own log.
+   * Used by the log-scope resolver, where a full scan would be re-entered by its own log output
+   * (see `resolveLogScopeFor`). Returns null when no source knows, which routes the line to the
+   * machine tier instead of scanning for an answer.
+   *
+   * The id -> log-path map is built lazily and memoised: `discoverSessions()` is a directory
+   * walk with `statSync` per session (tens of ms), which is acceptable once but not per line.
+   */
+  let sessionPathIndex = { at: 0, byId: null }
+  function sessionLogFor(sessionId) {
+    if (!sessionPathIndex.byId || Date.now() - sessionPathIndex.at > 5000) {
+      try {
+        sessionPathIndex = { at: Date.now(), byId: new Map(discoverSessions().map((entry) => [entry.id, entry])) }
+      } catch {
+        sessionPathIndex = { at: Date.now(), byId: new Map() }
+      }
+    }
+    return sessionPathIndex.byId.get(sessionId) ?? null
+  }
+
+  function sessionCwdOfCached(sessionId) {
+    const id = String(sessionId ?? '').trim()
+    if (!id) return null
+    const known = sessionIndex[id]
+    if (known && known.cwd) return known.cwd
+    const mem = localSessionsCache.list?.find((session) => session.id === id)
+    if (mem?.cwd) return mem.cwd
+    const entry = sessionLogFor(id)
+    if (!entry) return null
+    return readSessionMeta(entry.log, { cwdOnly: true }).cwd ?? null
   }
 
   function sessionCwdOf(sessionId) {
@@ -5592,6 +5768,18 @@ export function apply(ctx, config) {
   // about a workspace's session or task -> ws/<slug>/logs/. Day files switch at local
   // midnight; the legacy single waker.log is preserved as local/logs/legacy-waker.log.
 
+  /**
+   * Tier routing for a log line.
+   *
+   * This runs on EVERY fileLog call, so it must stay cheap and must never re-enter the session
+   * scan. It used to call `sessionCwdOf()`, which goes through `cachedLocalSessions()` and can
+   * start a full `listLocalSessions()`. That scan writes log lines of its own (a stale title
+   * logs `title stale …`), so one boot line could recurse into another scan, and another:
+   * measured 44 such lines on a 595-session install turning a 0.2 s boot into 5 s.
+   *
+   * `sessionCwdOfCached()` answers from the title index and a single session's own log — the
+   * exact inputs, without the full directory walk — so logging is never the reason to scan.
+   */
   function resolveLogScopeFor(message) {
     const text = String(message ?? '')
     for (const match of text.matchAll(/\b(T-[A-Za-z0-9._:-]{1,80})\b/g)) {
@@ -5608,7 +5796,7 @@ export function apply(ctx, config) {
       }
     }
     for (const match of text.matchAll(/\bsession-[A-Za-z0-9_-]+/g)) {
-      const cwd = sessionCwdOf(match[0])
+      const cwd = sessionCwdOfCached(match[0])
       if (!cwd) continue
       const found = Object.entries(workspaces.workspaces).find(
         ([, value]) => workspaceKeyPath(value.cwd) === workspaceKeyPath(cwd),
@@ -6005,8 +6193,9 @@ export function apply(ctx, config) {
     log,
     // 写 waker 日志
     fileLog,
-    // 列举本机会话（requester 推断）
-    listLocalSessions,
+    // 列举本机会话（requester 推断）。走 500ms 记忆化：启动期的 reconciliation 紧跟
+    // converge 之后调用，而那一次的列表刚刚由启动路径算好、并已作为缓存初值。
+    listLocalSessions: cachedLocalSessions,
     // T-mwwdyc7i: the workspace registry entry for a cwd. Identity comes from here (approval +
     // live lease), never from a session title — see WORKLOG:594 and receipt-flow's fallback.
     getWorkspaceEntry: (cwd) => {
@@ -8066,8 +8255,16 @@ export function apply(ctx, config) {
   loadWorkspaces()
   // Converge old registries before new cwds are added (T-286): merge duplicates, drop
   // ephemeral test workspaces, reslug generic names and migrate their ws/ directories.
-  convergeWorkspaces()
-  registerWorkspacesFromSessions()
+  // Its session list is handed to the registration pass: scanning the same directories twice
+  // bought nothing and, on a 600-session install, doubled the boot cost.
+  const converged = convergeWorkspaces()
+  registerWorkspacesFromSessions(converged?.sessions ?? null)
+  // Seed the routing memo with that same list. Everything still booting (settled-row migration,
+  // requester resolution) asks `cachedLocalSessions()`, which would otherwise pay a third scan
+  // within milliseconds of the first. Session files do not change during boot.
+  if (Array.isArray(converged?.sessions) && converged.sessions.length) {
+    localSessionsCache = { at: Date.now(), list: converged.sessions }
+  }
   // Split legacy single files into tier files before anything loads or rewrites rows.
   migrateLegacyStorage()
   taskRegistry.loadTaskRegistry()

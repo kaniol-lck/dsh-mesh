@@ -4,6 +4,20 @@
 
 > 最新发布：`0.10.1`。
 
+## [未发布]
+
+### Changed
+
+- **启动期不再为「一个不用于逻辑判断的字段」解压 46853 个帧**：`listLocalSessions()` 对每个会话都解压日志头部最多 120 帧，只为取**最后一个** `title`，而 `/mesh/sessions` 最终显示的 title 本来就由 DSH 的 projcache 覆盖（`applyDshTitles`）。启动路径（`convergeWorkspaces` + `registerWorkspacesFromSessions`）真正用到的 title 只有两处——`EPHEMERAL_TITLE` 判临时工作区、`classifyRoleCandidates` 解 `· role` 后缀——而这两处都能用 projcache/索引里的 title 满足。实测 595 会话 / 623MB：解满 120 帧 1847ms，只解到 `cwd` 76ms。现在启动路径走 `listLocalSessions({ cwdOnly: true })`：title 取「projcache → 索引 → 才解析日志」的同一优先级，cwd 在索引新鲜时直接取，否则只读日志头并停在第一个 `cwd`（595 个会话里 593 个在第 0 帧）。**冷索引下启动路径 3191ms → 369ms**；warm 索引下同样快。
+- **日志作用域解析会重入全量扫描**：`resolveLogScopeFor()` 为了判断一行日志属于哪个工作区，对日志里出现的每个 `session-<id>` 调用 `sessionCwdOf()` → `cachedLocalSessions()` → `listLocalSessions()`。而一次全量扫描自己就会写日志（`title stale` 每次启动 44 条），于是「写日志 → 扫描 → 又写日志」。且旧缓存**先打时间戳再扫描**，扫描一旦超过 500ms 的 TTL，落地即已过期，后面的调用者继续重扫。现改为：日志作用域只查「索引 + 该会话自己的日志头」，绝不触发全量扫描；`cachedLocalSessions()` 改为**扫描结束后**再打时间戳。
+- **启动时同一份会话列表被扫了三次**：`registerWorkspacesFromSessions()` 会主动清空刚由 `convergeWorkspaces()` 填好的缓存再全量重扫。现在 `convergeWorkspaces()` 把结果随返回值交给登记步骤，并把这份列表作为路由缓存的初值，启动期不再重复遍历目录。`receiptFlow` 的 `listLocalSessions` 依赖也改走 500ms 记忆化——重启对账（`reconcileOrphanTasks` 的 `probeSessions()`）紧跟启动路径调用，此前会立刻再全量扫一遍，实测这一处独占 2.8s。
+- **`readSessionMeta` 读整个日志文件只为看前 2MB**：改为 `openSync` + `readSync` 只读头部（`finally` 关句柄）；帧边界扫描从「逐字节 JS 比较魔数」改为 `Buffer.indexOf`（同样的偏移，354MB 头部 360ms → 72ms）；cwd-only 读取先用 256KB 的小窗口，取不到 cwd 才退回 2MB。
+- **`workspaceKeyPath()` 的 `realpath` 在启动遍历里重复调用**：同一 cwd 会被注册表条目与其中每个会话各算一次，现加 5 秒记忆化。
+
+### Fixed
+
+- `readSessionHead()` 的失败路径统一返回 `null`，调用方按「未知」处理而不是当成空日志；读取后不再重复截断。
+
 ## [0.11.0] - 2026-12-04
 
 ### Fixed
