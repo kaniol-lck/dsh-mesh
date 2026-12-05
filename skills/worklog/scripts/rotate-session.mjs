@@ -897,7 +897,9 @@ if (!has('--selftest')) await (async () => {
         try {
           const out = execFileSync(process.execPath, [
             dispatcher,
-            '--session', created,
+            // 兜底分支只在新会话投递 404 时才走，最需要可靠；waker 的 bin/dispatch.mjs 只认 --target，
+            // 而 scripts/mesh-dispatch.mjs 两种都认 → 统一用 --target（2026-12-05 saros 实测报出 --session 报 unknown argument）。
+            '--target', created,
             '--mode', 'steer',
             '--receipt', 'queue',
             '--task', `RF-${Date.now().toString(36)}`,

@@ -1,7 +1,7 @@
 // 轮换反馈：把老会话的「未结任务 / 未签收回执 / 进行中待办」汇总成一个文件。
 // 从 rotate-session.mjs 抽出来是为了可单测（不跑整个轮换也能用真实台账验证）。
 import { existsSync, readFileSync, readdirSync, mkdirSync, writeFileSync } from 'node:fs'
-import { join } from 'node:path'
+import { join, relative, resolve } from 'node:path'
 
 /** tasks.jsonl 是追加日志：同一 taskId 取最后一行（2026-11-14 误报教训）。 */
 export function readLastTaskRows({ meshHome, slug }) {
@@ -18,7 +18,9 @@ export function readLastTaskRows({ meshHome, slug }) {
 }
 
 /**
- * @returns {{ path: string, total: number, openTasks: number, unacked: number, openTodos: number }}
+ * `relPath` 是相对工作区根（`worklogDir` 的上一级）的路径，给投给新会话的交接正文用：
+ * 交接正文里写绝对路径既长又暴露本机拓扑，写 basename 又找不到。
+ * @returns {{ path: string, relPath: string, total: number, openTasks: number, unacked: number, openTodos: number }}
  */
 export function buildRotationFeedback({
   worklogDir,
@@ -76,5 +78,8 @@ export function buildRotationFeedback({
   mkdirSync(outDir, { recursive: true })
   const path = join(outDir, `rotation-feedback-${today}.md`)
   writeFileSync(path, out.join('\n'), 'utf8')
-  return { path, total, openTasks: openTasks.length, unacked: unacked.length, openTodos: openTodos.length }
+  // 交接正文里要一个能直接读的路径（2026-12-05 实测：调用方读的是 relPath，而这里只返回 path，
+  // 于是投给新会话的正文里出现「交接件与老会话尾巴：undefined（20 项）」——新会话根本不知道读哪个文件）。
+  const relPath = relative(resolve(worklogDir, '..'), path).replaceAll('\\', '/')
+  return { path, relPath, total, openTasks: openTasks.length, unacked: unacked.length, openTodos: openTodos.length }
 }

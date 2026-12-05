@@ -43,7 +43,12 @@ export function buildRotationHandoffText({
   const archive = selfArchiveDeferred
     ? `\n2) 归档老会话（它就在自己的回合里，自己归档不了自己，必须由你执行）：\n` +
       `   curl -s -X POST ${base}/mesh/sessions/archive -H 'content-type: application/json' ` +
-      `-d '{"session":"${oldSession}","archived":true}'\n   再 GET /mesh/sessions 复核 archived:true。`
+      `-d '{"session":"${oldSession}","archived":true}'\n` +
+      // 2026-12-05 实测：老会话的回合因等待新会话而一直开着，archive 直接返回 400 "active (turn)"；
+      // 只写 archive 命令等于让新会话撞墙，必须先收敛它的回合（cancel 只停回合，不删会话）。
+      `   若返回 "active (turn)"（它还在回合里出不来），先 curl -s -X POST ${base}/mesh/cancel ` +
+      `-H 'content-type: application/json' -d '{"session":"${oldSession}","reason":"rotation handoff"}' 再重试归档；\n` +
+      `   最后 GET /mesh/sessions 复核 archived:true。`
     : ''
   return head + where + archive
 }
