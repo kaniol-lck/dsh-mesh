@@ -194,7 +194,7 @@ test('receipt default: a dispatch without a receipt argument notifies the reques
   try {
     // No receipt argument: the dispatch inherits the plugin default, and since T-483 that
     // default is queue (an explicit receipt:'file' would have to be passed per task).
-    const dispatch = await h.tool('mesh_dispatch').execute({ target: 'rd worker', text: 'plain body', taskId: TASK_ID }, { sessionId: REQ })
+    const dispatch = await h.tool('mesh_dispatch').execute({ target: WORKER, text: 'plain body', taskId: TASK_ID }, { sessionId: REQ })
     assert.equal(dispatch.ok, true)
     h.emit(WORKER, 'turn/start', 1)
     h.emit(WORKER, 'turn/end', 1, { reason: { kind: 'completed' } })
@@ -214,7 +214,7 @@ test('receipt default: a dispatch without a receipt argument notifies the reques
 test('receipt default + receiptDigest: an unqualified dispatch lands in the receipt digest (T-483)', async () => {
   const h = await startHarness({ config: { receiptDigest: 'on' }, receiptDigest: 'on' })
   try {
-    await h.tool('mesh_dispatch').execute({ target: 'rd worker', text: 'digest body', taskId: 'T-rd-digest' }, { sessionId: REQ })
+    await h.tool('mesh_dispatch').execute({ target: WORKER, text: 'digest body', taskId: 'T-rd-digest' }, { sessionId: REQ })
     h.emit(WORKER, 'turn/start', 1)
     h.emit(WORKER, 'turn/end', 1, { reason: { kind: 'completed' } })
     assert.ok(
@@ -241,7 +241,7 @@ test('receipt file: an explicit --receipt file dispatch still notifies nobody (T
   const h = await startHarness()
   try {
     const dispatch = await h.tool('mesh_dispatch').execute(
-      { target: 'rd worker', text: 'quiet body', taskId: 'T-rd-quiet', receipt: 'file' },
+      { target: WORKER, text: 'quiet body', taskId: 'T-rd-quiet', receipt: 'file' },
       { sessionId: REQ },
     )
     assert.equal(dispatch.ok, true)

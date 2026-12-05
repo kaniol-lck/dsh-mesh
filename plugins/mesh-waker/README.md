@@ -143,13 +143,6 @@ dsh plugin --profile web add dsh-mesh-waker
 | `throttleWindowMs` | `3600000` | 节流窗口（1 小时） |
 | `minMessageChars` | `24` | 短于该长度的消息不单独起一轮（合并处理） |
 
-### 主题路由
-
-| 键 | 默认 | 说明 |
-|---|---|---|
-| `topics` | `[]` | 主题路由表：每项 `{label, title, allowFrom}`，把远端标签解析到本地会话 |
-| `allowFrom` | `[]` | 允许向该主题/桥发消息的 peer 白名单（空 = 不限制） |
-
 ### 审批桥（approvalBridge）
 
 | 键 | 默认 | 说明 |
@@ -204,7 +197,6 @@ dsh plugin --profile web add dsh-mesh-waker
 | `claimSweepMs` | `15000` | digest claim 扫描间隔（clamp 500–600000ms）；重启后从任务行重新扫描，不依赖进程内定时器 |
 | `receiptDigest` | `'off'` | `'on'` = **回执不再逐条排队**（owner 2026-11-14 要的能力）：`receiptMode='queue'` 的回执照旧写 `receipts.jsonl`，但注入改成 `turn/end` 或空闲（沿用 `digestIdleDebounceMs`）后合并成一条 `[RECEIPT-DIGEST]`；同一 requester 退避 10/30 分钟、最多 2 次，`mesh_ack({ids})` 签收后不再提醒（板标记，不产生新回执）。`file`/`wake` 语义不变，默认 `'off'` |
 | `roleInstructions` | `{}` | B 档角色注入：`{ "<role>": "<文件路径或文本>" }`（role ∈ `waker\|docs\|hub\|ops`）。目标会话 id 命中注册表 `workers[<role>].sessionId` 时，在注入文本**末尾**追加 `## 角色卡（自动注入 · <role>）` + 内容；值为路径时相对**目标会话 cwd** 解析（读不到只记 `role-card missing` 日志，不报错、不阻断）。默认空对象 = 零行为变化 |
-| `allowTitleAddressing` | `false` | 兼容开关：默认**拒绝**按标题投递/定向（标题只做显示）；仅旧客户端或测试显式设 `true`。开启时每次按标题寻址记 `WARN title addressing deprecated` |
 | `maxCoordinatorsPerWorkspace` | `3` | 同一工作区允许同时在线的协调数量上限（1–20）；超过后 claim 返回 409 + 现有列表 |
 | `coordinatorLeaseMs` | `600000` | 协调租约（毫秒，60000–3600000）；执行期间按 `/mesh/coordinator/heartbeat` 续期，过期转 stale |
 | `coordinatorPendingTtlMs` | `1800000` | 待批准认领的存活时间（毫秒，60000–86400000），过期自动失效 |
@@ -335,9 +327,11 @@ curl.exe -X POST http://127.0.0.1:8795/mesh/coordinator/heartbeat -d '{"session"
 `/mesh/inject` 可以带 `meta.taskId`（不污染正文）：插件在该会话的回合结束时写**恰好一条**回执，一个 taskId 只结算一次；配合 `dsh-mesh-dispatch` 使用：
 
 ```bash
-npx dsh-mesh-dispatch --title "<session-title>" --file task.txt --task T-20261029-hub
-npx dsh-mesh-dispatch --title "<session-title>" --file task.txt --task --receipt queue
+npx dsh-mesh-dispatch --target "<session-id>" --file task.txt --task T-20261029-hub
+npx dsh-mesh-dispatch --target "<session-id>" --file task.txt --task --receipt queue
 ```
+
+> `--title` 已移除：标题只做显示，派活只认 session id（或 `--role` / `--coordinator` 这类注册表寻址）。
 
 `--task` 不带值时自动生成 `T-<base36 时间戳>`；`--receipt` 可覆盖全局默认（并隐含开启 task）。
 
@@ -356,18 +350,18 @@ npx dsh-mesh-dispatch --title "<session-title>" --file task.txt --task --receipt
 
 **回执投递给谁（0.7.7 / 0.7.24 收紧 / T-mwwdyc7i 改判据）**：优先投给**派活方**（requester），否则 `receiptTo`，都没有才只写文件。0.7.24 起 file 模式也会在 waker 日志留一行 `receipt <id> <status> → file only (requester=有/无, receiptTo=有/无)`；两者都缺时额外写 `WARN … nobody was notified`。
 
-**磁盘行只有 `requester`，没有 `requesterSessionId`**（T-mwxx12b8）：这是两种形状，别混。内存任务对象（`pendingTasks`，由 `registerPendingTask` 构造）带 `requesterSessionId`；磁盘任务行从来只有 `requester`（实测本机 766 行、750 有 `requester`、**0** 有 `requesterSessionId`）。所以任何拿**行**投递回执的地方都必须 `resolveRequesterSessionId(row.requester)`（该函数同时处理「id」与「标题」，解析不到返回 `null` 不抛），照 `routeForSessions()` 的用法。曾经 `settleRowByDeclaration()` 读 `updated.requesterSessionId` 恒为 null，导致回执跳过 digest、落到 `config.receiptTo`——虾酱 3 条完工回执全部投给了一个不相干的历史会话。
+**磁盘行只有 `requester`，没有 `requesterSessionId`**（T-mwxx12b8）：这是两种形状，别混。内存任务对象（`pendingTasks`，由 `registerPendingTask` 构造）带 `requesterSessionId`；磁盘任务行从来只有 `requester`（实测本机 766 行、750 有 `requester`、**0** 有 `requesterSessionId`）。所以任何拿**行**投递回执的地方都必须 `resolveRequesterSessionId(row.requester)`（**只把 `requester` 当 session id 解析**，解析不到返回 `null` 不抛），照 `routeForSessions()` 的用法。曾经 `settleRowByDeclaration()` 读 `updated.requesterSessionId` 恒为 null，导致回执跳过 digest、落到 `config.receiptTo`——虾酱 3 条完工回执全部投给了一个不相干的历史会话。
 
-requester 缺失时按**目标会话的 cwd** 推断，判据分两层（T-mwwdyc7i）：
+requester 缺失时按**目标会话的 cwd** 推断，只有一个判据（owner 2026-12-05 之后不再有标题兜底）：
 
-1. **注册表真源**（首选）：`workspaces.json` 里该 cwd 条目的 `coordinators[]`，取 `status=approved` 且（`permanent=true` 或 `leaseUntil > now`）的成员。恰好一个 → 用它，日志 `requester inferred from workspace: <title> (<id>) source=registry why=primary|sole-approved|legacy-scalar`；**多个都合格 → 不猜**，保持 `ambiguous` + file-only（`source=registry why=multiple-primaries|no-primary`）。活跃时间不再用来挑赢家。
-2. **标题退化**（仅当注册表没有任何有效声明）：同 cwd 下未归档、标题以 `· 协调`/`· coordinator` 结尾的会话，恰好 1 个才用；**且必定打 `WARN … by TITLE (deprecated, source=title-fallback)`**，日志里写明「titles are not identity」。0 个或多个 → `requester inference ambiguous (source=title-fallback)`，不猜。
+1. **注册表真源**：`workspaces.json` 里该 cwd 条目的 `coordinators[]`，取 `status=approved` 且（`permanent=true` 或 `leaseUntil > now`）的成员。恰好一个 → 用它，日志 `requester inferred from workspace: <title> (<id>) source=registry why=primary|sole-approved|legacy-scalar`；**多个都合格或一个都没有 → 不猜**，保持 `ambiguous` + file-only（`source=registry why=multiple-primaries|no-primary`）。活跃时间从不用来挑赢家。
+2. 注册表没有活认领 → **如实返回 `none`**：回执只落文件并记 `receipt … lost/completed → file only (requester=无 …)`。**不会**退化成「找标题像协调者的会话」——那条路径已删除。
 
-**为什么**：标题是用户随时可改的显示文本，不是身份。`.worklog/WORKLOG.md:594`（2026-11-19）记过一次同类事故（`coord-scope` 按标题选会话，改名后恒报 0 越界），当时只修了那一个脚本；4 天后同一个正则在这里发作——旧会话 `session-7fa21aa4`（标题 `mesh · 协调`、未归档）成了仓库根下唯一「协调」标题会话，所有未署名回执全推给它。门禁 `scripts/check-no-title-identity.mjs` 就是为此加的：把标题变成判断的调用点必须在**调用行本身或紧邻上一行**写 `// title-identity-allowed: <理由>`，否则 CI 红。
+**为什么**：标题是用户随时可改的显示文本，不是身份。`.worklog/WORKLOG.md:594`（2026-11-19）记过一次同类事故（`coord-scope` 按标题选会话，改名后恒报 0 越界），当时只修了那一个脚本；4 天后同一个正则在这里发作——旧会话 `session-7fa21aa4`（标题 `mesh · 协调`、未归档）成了仓库根下唯一「协调」标题会话，所有未署名回执全推给它。**2026-12-05 的结论是把它根除**：标题不再参与寻址与任何判断，于是「退化路径」本身被删除，不再需要靠 WARN 提醒它的存在。门禁 `scripts/check-no-title-identity.mjs` 保留：把标题变成判断的调用点必须在**调用行本身或紧邻上一行**写 `// title-identity-allowed: <理由>`，否则 CI 红。
 
-判据是**行级**的（T-mwwfvvzw 返工）：定义行（`export function isCoordinatorTitle(`）与 `export { … }` 列表自动放行，其余调用点没有就近理由就红——**没有**文件级豁免，也**不**再「函数体内任意位置出现 fallback 就放行」（首版正是这两条导致 `index.js` 从未被扫描、三种插针全部漏报）。行号漂移会红，逼人维护。门禁自带 11 例测试 `test/check-no-title-identity.test.mjs`。
+判据是**行级**的（T-mwwfvvzw 返工）：定义行与 `export { … }` 列表自动放行，其余调用点没有就近理由就红——**没有**文件级豁免，也**不**再「函数体内任意位置出现 fallback 就放行」（首版正是这两条导致 `index.js` 从未被扫描、三种插针全部漏报）。行号漂移会红，逼人维护。门禁自带 11 例测试 `test/check-no-title-identity.test.mjs`。
 
-`roles` 与 `GET /mesh/session/identity` 的 `role` 同理降级为显示/兼容：条目已有显式 `roles` 时以它为准，标题推导只进 `rolesUnrecognized`；`role` 优先读 `workers[role].sessionId`，并带 `roleSource`（`registry`/`registry-ambiguous`/`title-fallback`/`none`）说明来源。
+`roles` 与 `GET /mesh/session/identity` 的 `role` 只来自注册表：`workers[role].sessionId` 是**唯一**来源，`roleSource` 取 `registry` / `registry-ambiguous` / `none`（**没有** `title-fallback`）。条目里手写的 `roles[]` 原样保留；`rolesUnrecognized` 只读兼容、不再写入（没有任何东西能再产生标题片段）。
 
 1. `requester`（`/mesh/inject` 的 body 字段或 `mesh_dispatch` 的工具参数，CLI `--requester` 会带）解析成功 → 只投给该会话；`mesh_dispatch` 被模型调用时若宿主把调用方 session 传给 handler（`_extra`/第二参数），自动用它；
 2. requester 解析失败 → 记录 `lastError`（`requester not resolved … falling back to receiptTo`）后回退 `receiptTo`；
@@ -537,8 +531,8 @@ pending ──turn/start──▶ started ──turn/end / mesh_complete──�
 **batch**：一次派 N 单，全部结束才通知一次。`dsh-mesh-dispatch` 加 `--batch [id]`（同 id 的多次调用归同一批，不带值自动生成 `B-<base36>`）与 `--deadline 2h|90m|600s`：
 
 ```bash
-npx dsh-mesh-dispatch --title "<session-title>"  --file t1.txt --batch B-20261029 --deadline 90m
-npx dsh-mesh-dispatch --title "<session-title>" --file t2.txt --batch B-20261029
+npx dsh-mesh-dispatch --target "<session-id-a>" --file t1.txt --batch B-20261029 --deadline 90m
+npx dsh-mesh-dispatch --target "<session-id-b>" --file t2.txt --batch B-20261029
 ```
 
 批次内单任务**不单独打扰**（回执按 `file` 处理），只有聚合回执走 `barrierMode`：
@@ -585,10 +579,10 @@ HTTP（loopback）：`GET /mesh/batches`、`GET /mesh/batches/<id>`（含每个�
 | 端点 | 作用 |
 |---|---|
 | `GET /mesh/sessions` | 列出本机会话（按最后活动排序）：`id` / `title` / `titleSource` / `cwd` / `workspace` / `last_active` / `live` / `archived`。**`title` 以 DSH 实际标题为准**（`titleSource: "dsh"`，读 `~/.dsh/storages/session_projcache/sessions/<id>.json` 的 `record.rows.title.val`），读不到才退回本地索引快照（`titleSource: "cached"`）；两者不一致时该条另带 `titleStale: true`。分页参数 `limit`（默认 80，夹取到 1–500）、`offset`（默认 0）、`archived`（`1`/`0`/省略）、`cwd`（精确匹配）、`q`（标题子串，大小写不敏感）；响应含 `{ ok, total, limit, offset, sessions }`，`total` 是过滤后总数。`?live=1` 仍只返回未归档会话 |
-| `POST /mesh/inject` | 向已有会话投一轮任务：按 `session`（完整 id）→ 精确标题 → 标题唯一子串寻址；歧义或找不到返回 400。**标题已过期（`titleStale`）的会话拒绝按标题投递**：返回 400 并列出对应 session id，请改用 id。`mode` 为 `queue`（默认，等当前回合）或 `steer`（打断当前回合） |
-| `POST /mesh/sessions/create` | 新建会话并绑定工作区，可选首轮 `prompt`；返回 `sessionId` / `workspaceId` / `workspacePath` / `prompted` |
-| `POST /mesh/sessions/archive` | 归档会话：日志保留、侧栏隐藏；存活的会话会被宿主拒绝（`workspace/session-active`） |
-| `POST /mesh/sessions/delete` | 删除会话：支持 `session`（id，可省略 `session-` 前缀）或 `title`（精确/唯一子串）寻址，标题歧义返回 400 并列出候选；先停掉在跑的 agent（`sessionController.cancel` + 宿主 dispose 钩子），摘掉 `conversations.json` 里指向它的绑定，再删会话目录；停不下来的返回 **409**，不会假报成功 |
+| `POST /mesh/inject` | 向已有会话投一轮任务：**只按 `session`（完整 id）寻址**（可省略 `session-` 前缀）。带 `title` 而没有 session id 的请求返回 **400** 并说明「标题只做显示，请传 session id」——不猜、不模糊匹配。`mode` 为 `queue`（默认，等当前回合）或 `steer`（打断当前回合） |
+| `POST /mesh/sessions/create` | 新建会话并绑定工作区，可选首轮 `prompt`；`title` 是**新建会话的名字**（不是寻址）；返回 `sessionId` / `workspaceId` / `workspacePath` / `prompted` |
+| `POST /mesh/sessions/archive` | 归档会话：按 `session`（id）寻址；日志保留、侧栏隐藏；存活的会话会被宿主拒绝（`workspace/session-active`） |
+| `POST /mesh/sessions/delete` | 删除会话：**只按 `session`（id，可省略 `session-` 前缀）寻址**；按标题请求返回 400。先停掉在跑的 agent（`sessionController.cancel` + 宿主 dispose 钩子），摘掉 `conversations.json` 里指向它的绑定，再删会话目录；停不下来的返回 **409**，不会假报成功 |
 
 可直接复制：
 
@@ -596,8 +590,8 @@ HTTP（loopback）：`GET /mesh/batches`、`GET /mesh/batches/<id>`（含每个�
 # 1. 看看有哪些会话
 curl.exe -s http://127.0.0.1:8795/mesh/sessions
 
-# 2. 给某个会话派活（按标题寻址；同名会 400 而不是随便挑一个）
-curl.exe -s -X POST http://127.0.0.1:8795/mesh/inject -H 'content-type: application/json' -d '{"title":"hub 文档维护","text":"列出 README 与实现不一致处，只列不改"}'
+# 2. 给某个会话派活（只认 session id；标题会 400，因为它可被随时改名）
+curl.exe -s -X POST http://127.0.0.1:8795/mesh/inject -H 'content-type: application/json' -d '{"session":"session-…","text":"列出 README 与实现不一致处，只列不改"}'
 
 # 3. 新建执行会话并立刻投首轮任务（cwd 指向具体仓库根）
 curl.exe -s -X POST http://127.0.0.1:8795/mesh/sessions/create -H 'content-type: application/json' -d '{"title":"<session-title>","cwd":"<workspace>","prompt":"先读 hub/README.md，列出与 docs 不一致处"}'
@@ -607,7 +601,7 @@ curl.exe -s -X POST http://127.0.0.1:8795/mesh/sessions/archive -H 'content-type
 curl.exe -s -X POST http://127.0.0.1:8795/mesh/sessions/delete -H 'content-type: application/json' -d '{"session":"session-…"}'
 ```
 
-`delete` 只删 waker 能发现的会话（目标必须出现在 `GET /mesh/sessions` 里），不接受路径；`inject`、`archive`、`delete` 都支持 `session`（id）或 `title`（精确 / 唯一子串）寻址，歧义时返回 400 并列出候选。
+`delete` 只删 waker 能发现的会话（目标必须出现在 `GET /mesh/sessions` 里），不接受路径；`inject`、`archive`、`delete` **一律只按 session id 寻址**，带 `title` 没有 id 的请求返回 400 并说明「标题不能用来定位会话」。
 
 细节与约定见 [docs/local-sessions.md](https://github.com/kaniol-lck/dsh-mesh/blob/main/docs/local-sessions.md)；端点验收：`node test/waker-endpoints.test.js`。
 
@@ -696,33 +690,17 @@ dsh-mesh-dispatch --target "worker-a" --create --text "先读 README，列出与
 
 CLI 只依赖 Node 内置 `fetch`，通过 `--waker` 指向本机 waker（默认 `http://127.0.0.1:8795`）；连不上时退出码 2。
 
-## 主题路由（topics，0.5.7）
+## 主题路由（`topics`，已移除）
 
-远程不掌握本机的会话 id，也不该掌握：**用稳定标签投递**，由 waker 在本机解析成当前匹配的会话。
+`topics` 曾把远端的一个稳定标签解析成「标题匹配的本地会话」。它**已被删除**，原因与本仓
+2026-12-05 的收敛同一条：它靠 `session.title` 选址，而标题是用户随时可改的显示文本。
 
-```yaml
-# cordis.patch.yml / 插件配置
-topics:
-  - label: "ops/frontend"       # 对外的稳定标签，也用作 conversation
-    titlePattern: "web 运维"     # 本地解析：标题唯一子串（也接受精确标题）
-    allowFrom: ["dsh-kaniol-pc"] # 可选：只允许这些 peer 投递；空/缺省=不限制
-    mode: "queue"                # 可选，默认 queue；steer 插当前轮
-```
-
-远端（跨机）发消息时把 `conversation` 写成标签即可：
-
-```json
-POST /api/send { "to": "<本机 agent 名>", "conversation": "ops/frontend", "body": "…" }
-```
-
-行为与边界：
-
-- **自动绑定/重绑**：启动时和每次投递前按 `titlePattern` 找未归档会话（精确或唯一子串）；绑定的会话被归档/删除后，下次投递自动改绑到新会话。解析不到只记 `topic unresolved label=… pattern=…`，不报错，落回原有「收件箱 / 按 conversation 新建」兜底。
-- **不覆盖手工绑定**：`/mesh/bind` 绑到仍存活会话时，topic 不会改动它。
-- **allowFrom**：非空时只允许名单里的 sender；其他人投递**不注入**、消息留在收件箱未读，本地日志记 `topic denied label=… peer=…`。这是投递闸门，不是收件箱规则——agent 仍能在收件箱看到它。
-- **标签校验**：`^[a-z0-9][a-z0-9/_-]{1,40}$`；非法或重复的 label 启动时 WARN 并忽略该条。
-- **对外最少暴露**：`GET /mesh/status` 只给 `topics: [{ label, bound, lastDeliveredAt }]`，**不含会话 id/标题**（本地细节看 `/mesh/admin/bindings`）。会话 id 是内部句柄且易失，运维会话能执行 shell，暴露 id 等于开放提权面。
-- **零配置兼容**：不配 `topics` 时行为与 0.5.6 完全一致。
+- 配置里的 `topics` / `titlePattern` 现在**被忽略**（不再解析、不再告警），`/mesh/status`
+  也不再输出 `topics` 字段。
+- 该功能自引入起**从未被配置过**（本机与发布模板里都没有条目），所以删除它不改变任何在用的
+  行为。
+- 需要「远端投给本机某个会话」时，走 `/mesh/bind`（把 conversation 绑定到 **session id**）
+  或 `/mesh/admin/bindings` 查看当前绑定；按标签自动解析不再提供。
 
 ## 远程审批（approvalBridge，0.6.0）
 
@@ -812,12 +790,19 @@ grep -c "pull failed" ~/.dsh/mesh-waker/waker.log     # 同类错误出现次数
 tail -n 50 ~/.dsh/mesh-waker/waker.log                # 最近上下文
 ```
 
-## 会话标题来源（未发布）
+## 会话标题的用途（只做显示）
 
-`title` 是 DSH 实际标题（`titleSource: "dsh"`），不是 waker 索引里的创建时快照：DSH UI 改名后索引不会更新，按旧标题选目标会**投错会话**（实测把 `xiajiang/audit` 投给了 `虾酱 · worker` 而非 `虾酱 · 协调`）。因此：
+标题是**显示文本**，用户随时可以改名，因此它**从不参与寻址或任何判断**（owner 2026-12-05）。
 
-- `GET /mesh/sessions` 每条带 `titleSource`（`dsh`/`cached`），索引与 DSH 不一致时带 `titleStale: true`，并在 `waker.log` 记一行 `title stale <sessionId> index=<a> dsh=<b>`；
-- 按标题投递（`/mesh/inject`、`mesh_dispatch` 的标题目标、topic 的 `titlePattern`）遇到 `titleStale` **拒绝**并提示改用 session id；按 id 投递不受影响。
+- `GET /mesh/sessions` 每条带 `titleSource`（`dsh`/`cached`）：`title` 以 DSH 实际标题为准
+  （`titleSource: "dsh"`，读 `~/.dsh/storages/session_projcache/sessions/<id>.json` 的
+  `record.rows.title.val`），读不到才退回本地索引快照（`titleSource: "cached"`）。两者不一致时该条另带
+  `titleStale: true` 并在 `waker.log` 记一行 `title stale <sessionId> index=<a> dsh=<b>`——这是**显示层的
+  提示**，不再有任何投递闸门挂在它上面（按标题投递这条路已经不存在）。
+- 唯一的取标题时机是「**已知 session id、准备展示给人看**」：会话列表、回执/日志里的「给谁」、
+  审批通知里的会话名、工作区锁的 owner 标签。这些路径统一走一个 `sessionId → 显示名` 的辅助函数，
+  按需读这一个会话的标题，读不到就回落显示 **session id**（不显示空串或 `null`）。
+- 启动路径（`apply()` 里的工作区识别与注册）**不读标题**：建会话、更新注册表都只看 cwd 与 id。
 
 ## 面板操作（0.7.6）
 
@@ -827,7 +812,7 @@ tail -n 50 ~/.dsh/mesh-waker/waker.log                # 最近上下文
 - **归档操作**：活跃会话行有「归档」按钮，调 `POST /mesh/sessions/archive`，成功后刷新列表；
 - **删除只走 CLI**：面板**不提供删除**，避免误删会话目录。需要删除时用
   `curl.exe -s -X POST http://127.0.0.1:8795/mesh/sessions/delete -H 'content-type: application/json' -d '{"session":"session-…"}'`
-  （标题寻址也支持，歧义会 400 并列候选）。
+  （**只认 session id**；带 `title` 会被 400 拒绝，标题是显示文本、用户可随时改名）。
 
 **已知限制（宿主无归档移除 API）**：插件可见的 `ctx.workspaceRegistry` 只有 `archiveSession` / `deleteKnown` / `archivedSessionIds`，没有 unarchive 或从归档集合删除 id 的接口（`unarchiveSession` 只在 workspace-controller 的命令/远程面，插件拿不到）。因此删除一个**已归档**会话后，宿主归档集合里会永久留着那个 id；waker 用本地 tombstone（`~/.dsh/mesh-waker/archived-tombstones.json`，0600）在 `/mesh/sessions` 输出里把它减掉——删除后归档视图不再显示该 id；若同一 id 被重新归档，tombstone 自动清除。
 
@@ -874,7 +859,7 @@ MIT
 
 **改绑**：`mesh_rebind({conversation, to?, replay?})`。不传 `to` 绑到调用方会话（自动建出来的会话可以自己说「这不该投我」）；传 `to` 绑到指定会话，解析不到报错。改绑已绑定到活会话的对话允许，但一定记 `old→new` 与调用方。
 
-> **本机会话之间不要用这套。** 同机派活走 `/mesh/inject`（命令行：`npx dsh-mesh-dispatch --title "<session-title>" --file task.txt`，需要唤醒时加 `--wake`）——毫秒级、离线可用，不必让消息绕中枢一圈。
+> **本机会话之间不要用这套。** 同机派活走 `/mesh/inject`（命令行：`npx dsh-mesh-dispatch --target "<session-id>" --file task.txt`，需要唤醒时加 `--wake`）——毫秒级、离线可用，不必让消息绕中枢一圈。
 
 ### `POST /mesh/bind`
 

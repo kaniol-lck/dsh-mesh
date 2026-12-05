@@ -176,7 +176,23 @@ async function startHarness({ digestDelivery = 'on', digestIdleDebounceMs = 5000
   return { base, home, logFile, state, emit, tool, close, request }
 }
 
-const dispatch = (h, args) => h.tool('mesh_dispatch').execute(args, { sessionId: 'session-digest' })
+const dispatch = (h, args) => h.tool('mesh_dispatch').execute({ ...args, target: idOf(args.target) }, { sessionId: 'session-digest' })
+
+/**
+ * These fixtures name the target by its seeded TITLE; a title is display text (owner 2026-12-05)
+ * and the plugin only addresses sessions by id, so the mapping happens once, here.
+ */
+const TITLES = new Map([
+  ['digest worker', 'session-digest'],
+  ['other worker', 'session-other'],
+  ['claim worker', 'session-digest'],
+])
+function idOf(name) {
+  if (/^session-/.test(String(name))) return String(name)
+  const id = TITLES.get(name)
+  if (!id) throw new Error(`unmapped title ${JSON.stringify(name)}; add it to TITLES`)
+  return id
+}
 
 test('digest off: a dispatch still injects the body immediately', async () => {
   const h = await startHarness({ digestDelivery: 'off' })

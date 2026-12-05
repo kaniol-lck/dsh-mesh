@@ -4,6 +4,29 @@
 
 > 最新发布：`0.10.1`。
 
+## [未发布]
+
+### Changed
+
+- **标题不再参与寻址或任何判断，只在展示时按需读取**（owner 2026-12-05：「title 可以只在向用户汇报的时候进行 session id 对 title 的查询，其余的选址、逻辑上的功能一律移除」）。根因是一条：**标题是用户可以随时改名的显示文本，拿它当判据等于把展示字段当主键**——DSH UI 改名后索引里的旧值仍在，于是同一个名字能指向死会话，也能让活会话投不进去。逐项落实：
+  - `resolveLocalSession` 只按 **session id** 解析（`session-` 前缀可省略）。按标题投递的请求得到**明确报错**并指向 session id，不再有精确/唯一子串匹配、不再有歧义候选列表。
+  - `/mesh/inject` 与 `/mesh/sessions/delete`、`/mesh/sessions/archive`、`/mesh/sessions/rename` 一律不接受标题寻址：`title` 在 create/rename 里只是**要写入的新名字**，不是地址。
+  - `mesh_dispatch` / `mesh_cancel` / `mesh_thread` / `mesh_rebind` 的目标只认 session id（thread 的落点同样只认 id，旧的 `targetTitle` 仅作展示保留）。
+  - 删除配置项 `allowTitleAddressing` 及 `/mesh/inject` 的那道门禁——开关本身已经没有意义了。
+  - 删除按标题判定的**过期标题门禁**（`titleStale` 拒绝投递）：标题寻址没有了，闸门也就没有存在理由。`titleStale` 字段保留在 `GET /mesh/sessions` 上作为**显示提示**（索引值与 DSH 实际标题不一致），并在日志里记一行 `title stale`。
+- **`topics`（主题路由）整套删除**：它唯一的解析方式就是 `titlePattern` 匹配会话标题（`matchTopicSession`），与本单同一条原理。**该功能自引入起从未被配置过**（本机与发布模板都没有条目），属于死代码，因此这不是「移除一个在用的功能」。配置里的 `topics` / `titlePattern` 现在被忽略，`/mesh/status` 不再输出 `topics`，README 的对应章节改为说明它已移除。
+- **角色不再从标题推导**：`classifyRoleCandidates([session.title])` 的两处调用（`/mesh/session/identity` 的 `role`、工作区注册表刷新时的 `roles` 推导）都已删除，`lib/session.mjs` 里的 `classifyRoleCandidates` / `titleRoleCandidate` / `isCoordinatorTitle` 三个纯函数随之移除。角色归属的**唯一来源**是 `.worklog/team.json` 与 `workspaces.json`（`members[].mode` 决定常驻还是按单派生），`identity.roleSource` 只剩 `registry` / `registry-ambiguous` / `none` 三种取值，不再有 `title-fallback`。历史条目里的 `rolesUnrecognized` 只读保留、不再写入。
+- **回执的 requester 推断只剩注册表**：`lib/receipt-flow.mjs` 的 `inferRequesterFromWorkspace` 删掉了「注册表没有活认领时按 `mesh · 协调` 标题找协调者」这条最后兜底。它正是 WORKLOG:594 记录的形态——一个早已死掉的会话因为标题还写着「协调」而收到所有无主回执。现在注册表没有活认领就如实返回 `none`，回执落 file-only 并记日志，不猜收件人。
+- **「一次性工作区」的判据改成路径结构**：`isEphemeralGroup` 原先会 OR 上「所有会话的标题都像测试」，于是**工作区是否存在取决于可改名的展示文本**——一个真项目只要会话名叫 `test-…` 就会被丢掉，被改名的 throwaway 又会复活。现在只看 cwd 的路径段（`selftest-…` / `test-…` / `tooltest` / `dshtest`）与任务历史，与标题无关。
+- **统一的「session id → 显示名」辅助函数**：新增 `sessionDisplayName(id)`，按需读取该会话的标题（`readDshTitle` 按文件 mtime 缓存），**读不到就回落 session id**，不显示空串或 `null`。所有给人看的路径改走它——审批通知里的会话名、工作区锁的 `ownerLabel`、`mesh_tasks` 的 `requesterTitle`、轮换提醒、cwd 失效报错——不再各自 `listLocalSessions().find(...)`（原先 8 处以上各扫一遍会话目录）。
+- `GET /mesh/sessions` 仍是**唯一**会为一批会话读取标题的地方（它本来就是给人看的列表）；它之外不再有「扫一遍会话目录只为拿标题」的调用。
+
+### Removed
+
+- 配置键 `topics`（含 `titlePattern` / `allowFrom` 子项）与 `allowTitleAddressing`。
+- `lib/session.mjs` 的导出 `classifyRoleCandidates`、`titleRoleCandidate`、`isCoordinatorTitle`（`ROLE_NAMES` / `ROLE_UNRECOGNIZED_MAX` 保留）。
+- `/mesh/status` 的 `topics` 字段。
+
 ## [0.11.0] - 2026-12-04
 
 ### Fixed

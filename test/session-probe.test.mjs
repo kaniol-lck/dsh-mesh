@@ -254,7 +254,7 @@ test('session probe (c): the sessions list exposes turnOpen and lastActivityAt (
 test('session probe (d): mesh_cancel({dryRun:true}) reports the open turn and leaves it running (T-488)', async () => {
   const h = await startHarness()
   try {
-    const dispatch = await h.tool('mesh_dispatch').execute({ target: 'sp worker', text: 'long job', taskId: 'T-dry' }, { sessionId: REQ })
+    const dispatch = await h.tool('mesh_dispatch').execute({ target: WORKER, text: 'long job', taskId: 'T-dry' }, { sessionId: REQ })
     assert.equal(dispatch.ok, true)
     h.emit(WORKER, 'turn/start', 1)
 
@@ -283,7 +283,7 @@ test('session probe (d): mesh_cancel({dryRun:true}) reports the open turn and le
 test('session probe (e): mesh_cancel without dryRun still stops the turn and settles the task (T-488)', async () => {
   const h = await startHarness()
   try {
-    await h.tool('mesh_dispatch').execute({ target: 'sp worker', text: 'long job', taskId: 'T-real' }, { sessionId: REQ })
+    await h.tool('mesh_dispatch').execute({ target: WORKER, text: 'long job', taskId: 'T-real' }, { sessionId: REQ })
     h.emit(WORKER, 'turn/start', 1)
 
     const result = await h.tool('mesh_cancel').execute({ task: 'T-real', reason: 'test' }, { sessionId: REQ })

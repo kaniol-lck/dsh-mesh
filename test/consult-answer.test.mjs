@@ -183,7 +183,7 @@ const ANSWER = [
 
 const complete = (h, args) => h.tool('mesh_complete').execute(args, { sessionId: WORKER })
 const dispatch = (h, taskId) =>
-  h.tool('mesh_dispatch').execute({ target: 'ca worker', text: `consult ${taskId}`, taskId }, { sessionId: REQ })
+  h.tool('mesh_dispatch').execute({ target: WORKER, text: `consult ${taskId}`, taskId }, { sessionId: REQ })
 
 // ── a. a long answer reaches the receipt and the dispatcher is pointed at it ──
 test('consult answer: mesh_complete({answer}) stores the full text and tells the dispatcher where to read it (T-487)', async () => {

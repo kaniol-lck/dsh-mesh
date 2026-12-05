@@ -197,7 +197,7 @@ const staleRow = (overrides = {}) => ({
   mode: 'queue',
   targetSessionId: WORKER,
   requesterSessionId: REQ,
-  requester: 'claim requester',
+  requester: REQ,
   receiptMode: 'queue',
   notifiedAt: Date.now() - WINDOW - 1000,
   notifyCount: 1,
@@ -750,7 +750,7 @@ async function startHarness({ sweepMs = 500 } = {}) {
 }
 
 const dispatchTask = (h, id) =>
-  h.tool('mesh_dispatch').execute({ target: 'claim worker', text: `body ${id}`, taskId: id }, { sessionId: REQ })
+  h.tool('mesh_dispatch').execute({ target: WORKER, text: `body ${id}`, taskId: id }, { sessionId: REQ })
 
 test('advisory notice: writes status unclaimed to receipts.jsonl and delivers through the receipt channel', () => {
   const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'waker-unclaimed-'))

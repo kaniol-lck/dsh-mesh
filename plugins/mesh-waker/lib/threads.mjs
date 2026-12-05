@@ -16,6 +16,7 @@ import { normalizeThread } from './session.mjs'
  *   taskRows             任务库内存索引：describeThread 用它列出线程承载过的 taskIds
  *   fileLog              写 waker 日志
  *   resolveLocalSession  按 id 解析本机会话（sessionForId；拿不到标题时返回 id）
+ *   displayName          可选：sessionId → 展示名（标题只是显示文本，读不到回落 id）
  */
 export function createThreads(deps) {
   function loadThreads() {
@@ -54,7 +55,12 @@ export function createThreads(deps) {
     }
   }
 
-  /** Bind (or re-bind) a thread after a successful delivery and persist it. */
+  /**
+   * Bind (or re-bind) a thread after a successful delivery and persist it.
+   *
+   * `targetTitle` is stored for display only and is never used to resolve the thread's target:
+   * a rename would otherwise silently redirect a follow-up dispatch. The id is the binding.
+   */
   function bindThread(thread, target, taskId, source = 'dispatch') {
     const previous = deps.threadRows.get(thread)
     const rebound = Boolean(previous && previous.targetSessionId && previous.targetSessionId !== target.id)
@@ -67,22 +73,29 @@ export function createThreads(deps) {
       subscribedBy: previous?.subscribedBy && source === 'dispatch' ? previous.subscribedBy : source,
     })
     saveThreads()
+    const label = target.title ?? target.id
     if (rebound) {
-      deps.fileLog(`thread ${thread} rebound: ${previous.targetSessionId} -> ${target.id} (${target.title ?? 'no title'}) task=${taskId ?? '-'} by=${source}`)
+      deps.fileLog(`thread ${thread} rebound: ${previous.targetSessionId} -> ${target.id} (${label}) task=${taskId ?? '-'} by=${source}`)
     } else {
-      deps.fileLog(`thread ${thread} bound to ${target.id} (${target.title ?? 'no title'}) count=${deps.threadRows.get(thread).count} task=${taskId ?? '-'} by=${source}`)
+      deps.fileLog(`thread ${thread} bound to ${target.id} (${label}) count=${deps.threadRows.get(thread).count} task=${taskId ?? '-'} by=${source}`)
     }
   }
 
-  /** Resolve a title for an arbitrary session id; null when it is unknown to this host. */
+  /**
+   * Resolve a session id to `{ id, title }` for display. The title is read on demand through
+   * the injected helper (never by matching text) and falls back to null: the id is the binding,
+   * the title only decorates a list or an error message.
+   */
   function sessionForId(sessionId) {
     const id = String(sessionId ?? '').trim()
     if (!id) throw new Error('sessionId is required')
     try {
       const session = deps.resolveLocalSession({ session: id })
-      return { id: session.id, title: session.title ?? null }
+      const title = typeof deps.displayName === 'function' ? deps.displayName(session.id) : session.title ?? null
+      return { id: session.id, title: title ?? null }
     } catch {
-      return { id, title: null }
+      const title = typeof deps.displayName === 'function' ? deps.displayName(id) : null
+      return { id, title: title && title !== id ? title : null }
     }
   }
 
