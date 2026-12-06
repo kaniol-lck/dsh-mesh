@@ -8269,15 +8269,21 @@ async function main() {
     }
   })
 
-  await runCase('role card: without configuration the prompt is byte-for-byte unchanged', async (boot) => {
+  await runCase('role card: without configuration no card is appended (only the role line)', async (boot) => {
     const h = await boot({
       config: { injectHeader: false },
       seedSessions: [{ id: 'session-role-plain', title: 'mesh · docs', cwd: roleCwd('plain') }],
     })
     const res = await request(h.base, '/mesh/inject', { method: 'POST', body: { session: 'session-role-plain', text: 'exact body' } })
     const text = h.state.prompts[0]?.content?.[0]?.text ?? ''
-    const ok = res.status === 200 && text === 'exact body'
-    report('role card: without configuration the prompt is byte-for-byte unchanged', ok, `status=${res.status} text=${JSON.stringify(text).slice(0, 80)}`)
+    // The body still arrives verbatim; what precedes it is the role line, which every dispatch
+    // carries now, and nothing else — no role card without `roleInstructions`.
+    const ok =
+      res.status === 200 &&
+      text.startsWith('[角色] ') &&
+      text.endsWith('\nexact body') &&
+      !text.includes('## 角色卡')
+    report('role card: without configuration no card is appended (only the role line)', ok, `status=${res.status} text=${JSON.stringify(text).slice(0, 120)}`)
   })
 
   await runCase('role card: a missing file is logged and never fails the injection', async (boot) => {
@@ -8292,9 +8298,12 @@ async function main() {
       const res = await request(h.base, '/mesh/inject', { method: 'POST', body: { session: 'session-role-missing', text: 'still delivered' } })
       const text = h.state.prompts[0]?.content?.[0]?.text ?? ''
       const log = fs.readFileSync(logFile, 'utf8')
+      // The body is never lost or truncated by a missing role file. The role line may or may not
+      // precede it: the seeded cwd belongs to two workspace entries, and an ambiguous workspace
+      // means "no layer stated" rather than a guess.
       const ok =
         res.status === 200 &&
-        text === 'still delivered' &&
+        text.endsWith('still delivered') &&
         /role-card missing role=docs path=/.test(log) &&
         !/角色卡（自动注入/.test(text)
       report('role card: a missing file is logged and never fails the injection', ok, `status=${res.status} missingLog=${/role-card missing/.test(log)}`)

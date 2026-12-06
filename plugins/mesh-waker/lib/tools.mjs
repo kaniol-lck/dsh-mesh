@@ -140,6 +140,9 @@ export const DISPATCH_OUTPUT = {
         ],
       },
       warnings: { type: 'array', items: { type: 'string' } },
+      // Always present: what the caller does right after dispatching. The receipt is a new turn,
+      // so the correct next step is to end this one — not to wait for a subagent that does not exist.
+      nextStep: { type: 'string' },
     },
     required: ['ok', 'sessionId', 'taskId', 'mode', 'created'],
   },

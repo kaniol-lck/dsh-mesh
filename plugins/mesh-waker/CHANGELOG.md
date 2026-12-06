@@ -6,7 +6,14 @@
 
 ## [未发布]
 
+### Added
+
+- **每次注入的任务正文开头带一行 `[角色]`（`lib/role-line.mjs`）**：`mesh_dispatch` 与 `POST /mesh/inject` 两条注入路径都按同一实现拼装 `[角色] workspace=<slug> role=primary|worker(<role>)|member primary=<id|unknown>。…`，位置在任务头与角色卡之前。**为什么**：每个 DSH 会话的系统提示都是「你是 root agent」，而注入正文原先不带任何层级或边界，于是被派的 worker 会自行扩大范围、自行派活、自行验收；同时派单方以为回执会像 subagent 一样当轮返回，用 `wait_agent` 干等（它只接收本会话自己派生的 subagent 输入）。角色只来自工作区注册表，标题永不参与；工作区解析不出来时返回空串并且不猜（记一条 `role-line skipped` 日志）。
+- **`mesh_dispatch` 返回体新增 `nextStep`**：正常投递为「回执会以新回合到达本会话，本回合到此即可结束——不要用 wait_agent 等它，也不要轮询」；被工作区锁挂起时为「任务已排进锁队列，轮到你时会以新回合投递——不要用 wait_agent 等它」。工具输出 schema 同步声明该字段（始终存在）。
+
 ### Changed
+
+- **唤醒提示补一句回执机制**：`buildPromptText()` 的收尾句从「处理完立即停止，不要轮询。」改为「处理完立即停止，不要轮询；mesh 的回执会作为下一个回合进来——不要用 wait_agent 等它（它只等本会话自己派生的 subagent）。」
 
 - **唤醒提示教了一个会被静默忽略的用法，导致跨机误唤醒**：每轮提示原先只写「收尾那条带 `no_reply: true`」，却没说 hub 要求它**必须与 `reply_to` 同时给**；而 `renderMessages()` 从来不渲染消息 id，agent 无从填 `reply_to`。实测后果：某工作区自行给 `dsh-nas` 发信（那台机器上并没有这个工作区），对方回信带 `no_reply` 被 hub 判 `no_reply_ignored`，于是再次唤醒、来回三轮全是空转。现改为：
   - `renderMessages()` 在每条消息前带上 `[<message id>]`（仅展示层新增，正文裁剪与既有排版不变），agent 有办法填 `reply_to`；
