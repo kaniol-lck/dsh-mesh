@@ -339,7 +339,7 @@ npx dsh-mesh-dispatch --target "<session-id>" --file task.txt --task --receipt q
 |---|---|---|
 | `receiptMode` | `queue` | **默认 `queue`（T-483）**：不传 `receipt` 的派单，回执会投给派单方（开启 `receiptDigest` 时走合并通知）。`file` 改为**显式 opt-in**：只写 JSONL、不通知（脚本里写死 `--receipt file` 的仍安静）；`wake` 额外唤醒（需 `wakeSecret`，否则降级 queue 并记 WARN） |
 | `receiptFile` | `~/.dsh/mesh-waker/receipts.jsonl` | 追加写，一行一条 JSON（0600） |
-| `receiptTo` | 空 | 接收回执的会话：标题（如 `<session-title>`）或 `session-…`；为空则只写文件 |
+| `receiptTo` | 空 | 兜底回执会话（**只认 session id**，标题不是地址）；为空则不兜底，只写文件 |
 | `receiptSummaryChars` | `300` | 摘要按**码点**截断，不会切出半个字符 |
 | `receiptStallMs` | `600000` | 注入后这么久仍无 `turn/start`，判 `not-started` |
 | `startedClaimWindowMs` | `30000` | `baselineTurn=null`（注入时还没有回合信息）时，`turn/start` 距注入不超过此窗口才认领 `started`；超窗保持 pending（不造进度） |
@@ -348,7 +348,14 @@ npx dsh-mesh-dispatch --target "<session-id>" --file task.txt --task --receipt q
 
 回执字段：`taskId / sessionId / turn / status / reasonKind / reasonDetail / injectedAt / endedAt / durationMs / summary / receiptMode / baselineTurn / settledTurn / injectedDuringTurn`（声明式结算另可带 `answer` / `answerChars` / `answerTruncated`，T-487 咨询答复）；派活时另可带 `git`（结算时刻快照 `{cwd, branch, head, dirty}`，非 git 工作区为 `null`）、`artifacts`（派生产物清单，见上）与 `warnings`（例如 `expectBranch` 不一致）；`mesh_dispatch` 的**返回体**带派发时刻的 `git` 快照与 `warnings`，便于在任务开跑前就发现分支不对。`status` ∈ `completed | aborted | blocked | error | max-tokens | interrupted | forked | not-started`；`reasonDetail` 放 `error.code` 或 abort 原因。`baselineTurn`/`settledTurn` 是结算诊断：`queue` 注入发生在回合进行中时 `baselineTurn` 等于该回合，只有更晚回合的 `turn/end` 才会结算（`settledTurn > baselineTurn`），`steer` 则同一回合即可。注入给接收方的通知首行是 `[RECEIPT] <taskId> <status> <durationMs>ms`；**0.7.28 起默认只有这一行**（摘要留在文件/面板/API，避免回执被当成回信对刷）。`status ∈ {error, lost}` 时附一行 `reasonDetail`（≤120 字）。**要摘要有两个开关（0.8.1 起）**：全局配置 `receiptNoticeSummary: true`，或单次派活 `receiptSummary: true`（工具参数 / `meta.receiptSummary` / CLI `--receipt-summary`）——后者让跨工作区的派活方不必改对端配置也能索要摘要。批次聚合通知同样尊重这两个开关：任一成员 opt-in 即整批带摘要，成员摘要缩进两格、失败项仍带 `← 失败`；**批次 body 总长上限 = min(`maxInlineBytes`, 8 KiB)**，超限按顺序截断并在末尾追加 `…（摘要已截断，详见 GET /mesh/tasks/<id>）`；单条摘要与批次成员摘要都按 `receiptSummaryChars`（默认 300）截断。**取详情的三条现成途径**：`GET /mesh/tasks/<id>` 的 `receiptSummary`、`receipts.jsonl` 的 `summary`（批次记录在 `tasks[].summary`）、面板「派活任务」右栏。
 
-**回执投递给谁（0.7.7 / 0.7.24 收紧 / T-mwwdyc7i 改判据）**：优先投给**派活方**（requester），否则 `receiptTo`，都没有才只写文件。0.7.24 起 file 模式也会在 waker 日志留一行 `receipt <id> <status> → file only (requester=有/无, receiptTo=有/无)`；两者都缺时额外写 `WARN … nobody was notified`。
+**回执投递给谁（0.7.7 / 0.7.24 收紧 / T-mwwdyc7i 改判据 / T-MXB81Y0Q 定继任规则）**：优先投给**派活方**（requester），且以投递时刻的事实为准——
+
+1. requester 仍是本机会话且**未归档** → 投它（现状不变）；
+2. requester **已归档/已删除** → 查它所属工作区（`workspaces.json` 的 cwd 匹配，取不到时按任务行所在工作区）的 `.worklog/team.json`：同一成员（`sessions[]` 里确实含该 requester id）的**唯一** `active` 会话即继任会话，投给它，日志写 `receipt rerouted task=… requester=… → successor=… member=…`；
+3. 没有 `team.json`、requester 不在任何成员名下、或该成员有多个 `active`（多命中）→ **不猜**：回执只留文件，`/mesh/status.lastError` 写明 `taskId + requester + 原因`，`mesh_dispatch` 的返回值用 `receiptNotice` 当场说明；
+4. **不投给「当前 primary 路由位」碰运气**：路由位解决接活，不解决回执归属。
+
+`receiptTo` 只兜底「从未解析出 requester」的老路径（例如历史行里 requester 是标题/标签）；file 模式始终只写文件。`mesh_dispatch` 在可判定「本次不会有通知」时（file 模式，或 requester 已归档且无继任）返回 `receiptNotice`，一句话说明并指向 `mesh_tasks` / `receipts.jsonl`。file 模式也会在 waker 日志留一行 `receipt <id> <status> → file only (requester=有/无, receiptTo=有/无)`。
 
 **磁盘行只有 `requester`，没有 `requesterSessionId`**（T-mwxx12b8）：这是两种形状，别混。内存任务对象（`pendingTasks`，由 `registerPendingTask` 构造）带 `requesterSessionId`；磁盘任务行从来只有 `requester`（实测本机 766 行、750 有 `requester`、**0** 有 `requesterSessionId`）。所以任何拿**行**投递回执的地方都必须 `resolveRequesterSessionId(row.requester)`（**只把 `requester` 当 session id 解析**，解析不到返回 `null` 不抛），照 `routeForSessions()` 的用法。曾经 `settleRowByDeclaration()` 读 `updated.requesterSessionId` 恒为 null，导致回执跳过 digest、落到 `config.receiptTo`——虾酱 3 条完工回执全部投给了一个不相干的历史会话。
 
@@ -363,9 +370,10 @@ requester 缺失时按**目标会话的 cwd** 推断，只有一个判据（owne
 
 `roles` 与 `GET /mesh/session/identity` 的 `role` 只来自注册表：`workers[role].sessionId` 是**唯一**来源，`roleSource` 取 `registry` / `registry-ambiguous` / `none`（**没有** `title-fallback`）。条目里手写的 `roles[]` 原样保留；`rolesUnrecognized` 只读兼容、不再写入（没有任何东西能再产生标题片段）。
 
-1. `requester`（`/mesh/inject` 的 body 字段或 `mesh_dispatch` 的工具参数，CLI `--requester` 会带）解析成功 → 只投给该会话；`mesh_dispatch` 被模型调用时若宿主把调用方 session 传给 handler（`_extra`/第二参数），自动用它；
-2. requester 解析失败 → 记录 `lastError`（`requester not resolved … falling back to receiptTo`）后回退 `receiptTo`；
-3. 都没有 → 只写文件，`lastError` 说明原因。
+1. `requester`（`/mesh/inject` 的 body 字段或 `mesh_dispatch` 的工具参数，CLI `--requester` 会带）解析成功且未归档 → 只投给该会话；`mesh_dispatch` 被模型调用时若宿主把调用方 session 传给 handler（`_extra`/第二参数），自动用它；
+2. requester 已归档/已删除 → 按上面的继任规则改投同一成员的 active 会话；没有唯一继任 → 只写文件（**不回退 `receiptTo`**，也不猜）；
+3. requester 从未解析成功（标题/标签等历史行）→ 记录 `lastError`（`requester not resolved … falling back to receiptTo`）后回退 `receiptTo`；
+4. 都没有 → 只写文件，`lastError` 说明原因。
 
 batch 聚合通知（以及 batch alert）投给该 batch 的**第一个 requester**；batch 内混有多个 requester 时，其余记日志与回执行（`batch … mixed requesters`）。`/mesh/status` 的 `pendingTaskList` 每行带 `requester`/`requesterSessionId`、`injectedAtTurn`/`sameTurnInjected`/`baselineTurn`，`lastReceipt.deliveredTo` 是实际投到的会话 id。
 

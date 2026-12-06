@@ -10,9 +10,15 @@
 
 - **每次注入的任务正文开头带一行 `[角色]`（`lib/role-line.mjs`）**：`mesh_dispatch` 与 `POST /mesh/inject` 两条注入路径都按同一实现拼装 `[角色] workspace=<slug> role=primary|worker(<role>)|member primary=<id|unknown>。…`，位置在任务头与角色卡之前。**为什么**：每个 DSH 会话的系统提示都是「你是 root agent」，而注入正文原先不带任何层级或边界，于是被派的 worker 会自行扩大范围、自行派活、自行验收；同时派单方以为回执会像 subagent 一样当轮返回，用 `wait_agent` 干等（它只接收本会话自己派生的 subagent 输入）。角色只来自工作区注册表，标题永不参与；工作区解析不出来时返回空串并且不猜（记一条 `role-line skipped` 日志）。
 - **`mesh_dispatch` 返回体新增 `nextStep`**：正常投递为「回执会以新回合到达本会话，本回合到此即可结束——不要用 wait_agent 等它，也不要轮询」；被工作区锁挂起时为「任务已排进锁队列，轮到你时会以新回合投递——不要用 wait_agent 等它」。工具输出 schema 同步声明该字段（始终存在）。
+### Fixed
+
+- **requester 被轮换后，回执静默丢失**（T-MXB81Y0Q，虾酱工作区实测：派单 20 秒后 requester 归档，`T-mxb598k3` 的回执无处投递，任务被判 `unfulfilled`）：投递时刻重新判定收件人 —— requester 仍在 → 投它；已归档/已删除 → 读它所属工作区的 `.worklog/team.json`，找**同一成员**的**唯一** `active` 会话作继任，投给它并记 `receipt rerouted task=… requester=… → successor=… member=…`；没有 `team.json` 或找不到唯一继任 → **不猜**：回执只留文件，`/mesh/status.lastError` 写明 `taskId + requester + 原因`。**不会**回退到 `receiptTo`，也**不会**投给「当前 primary 路由位」碰运气（路由位解决接活，不解决回执归属）。文件读取只读，绝不写别的工作区。
+- **回执 FILE 模式的自曝**：`mesh_dispatch` 返回值新增 `receiptNotice`，在可判定「本次不会有通知」时（显式/配置为 `file`，或 requester 已归档且无继任）用一句话说明并指向 `mesh_tasks` / `receipts.jsonl`；两种原因合并为同一字段，不会出现两句互相矛盾的文案。batch 成员不报（聚合通知仍会发出）。
 
 ### Changed
 
+- **`mesh_dispatch` 派单入口校验 requester（标题已弃用）**：`requester` 不再是「先存盘、投递时才失败」的字段 —— 传标题或本机不存在的 id 会**当场报错**，错误信息给出可执行提示（传完整 session id，或省略 requester 用调用方会话）。`/mesh/inject` 的历史行兼容路径不变（标题仍按「未解析」回退 `receiptTo`），避免老任务在补发时被拒。
+- `--requester` 的帮助文案与 `resolveRequesterSessionId()` 的注释同步改为「只认 session id」（原文写的是 id 或标题，实现早已只认 id）。
 - **唤醒提示补一句回执机制**：`buildPromptText()` 的收尾句从「处理完立即停止，不要轮询。」改为「处理完立即停止，不要轮询；mesh 的回执会作为下一个回合进来——不要用 wait_agent 等它（它只等本会话自己派生的 subagent）。」
 
 - **唤醒提示教了一个会被静默忽略的用法，导致跨机误唤醒**：每轮提示原先只写「收尾那条带 `no_reply: true`」，却没说 hub 要求它**必须与 `reply_to` 同时给**；而 `renderMessages()` 从来不渲染消息 id，agent 无从填 `reply_to`。实测后果：某工作区自行给 `dsh-nas` 发信（那台机器上并没有这个工作区），对方回信带 `no_reply` 被 hub 判 `no_reply_ignored`，于是再次唤醒、来回三轮全是空转。现改为：

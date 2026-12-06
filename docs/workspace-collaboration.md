@@ -75,7 +75,7 @@ node scripts/init-project.mjs --check-drift --dir <项目根> [--json]
 - **会话标题用 `<项目> · <角色>`**（例：`util4freesub · docs`），否则 `/mesh/inject` 按标题寻址会歧义（同名会 **400 并列出候选**，不会错投）；
 - 台账各自在项目内（`.worklog/` 不入库），跨项目只通过消息/黑板交换结论；
 - 本机派活用 `scripts/mesh-dispatch.mjs`（可选；没有 waker 时走 mesh 消息或直接开会话）。
-- 派活加 `--requester "<项目> · <协调角色>"`：回执投给派活方；不传则走 waker 的 `receiptTo` 兜底（容易投给已退休的会话，建议总是显式传）。
+- 派活加 `--requester "<派活方 session id>"`（完整 session id；标题是显示文本，不是地址）：回执投给派活方。派活方被轮换归档时，waker 按它工作区 `.worklog/team.json` 里**同一成员**的 `active` 会话改投继任；没有唯一继任则只落文件，并在 `/mesh/status.lastError` 写明原因，不会猜一个会话。
 
 ## 最小日常
 

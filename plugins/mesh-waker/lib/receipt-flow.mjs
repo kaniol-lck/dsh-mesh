@@ -25,6 +25,9 @@ import { buildReceipt } from './receipt.mjs'
  *   dirForRow             任务行 → 分层目录
  *   updateTaskRow         任务库追加 / 更新行
  *   taskRows              任务库内存索引（重启补发扫描）
+ *   getWorkspaceEntry      该 cwd 所属工作区（requester 推断 / team.json 定位）
+ *   workspaceCwdOf         workspace slug → 注册表里的 cwd（team.json 回退定位）
+ *   readTeamRegistry       只读读取 <cwd>/.worklog/team.json；缺失或坏损返回 null
  *   getLastReceipt        读 apply() 的 lastReceipt 镜像
  *   setLastReceipt        写回 apply() 的 lastReceipt 镜像
  */
@@ -81,6 +84,173 @@ export function createReceiptFlow(deps) {
     return { kind: 'none', cwd, source: 'registry', why: entry ? 'no live coordinator claim' : 'workspace not registered' }
   }
 
+  // A requester id that is archived or gone must not swallow the receipt (T-MXB81Y0Q):
+  // owner 2026-12-06 confirmed the only allowed fallback is the SAME MEMBER's active session
+  // found in the requester's workspace `.worklog/team.json` — a provable mapping, never "whoever
+  // is coordinator now". No registry / no successor means do not guess: keep the receipt on
+  // disk and say so in /mesh/status.
+  const SESSION_ID_SHAPE = /^session-[A-Za-z0-9-]+$/
+
+  /** Local session rows, or null when the probe itself failed (a failed probe proves nothing). */
+  function sessionRows() {
+    try {
+      const rows = deps.listLocalSessions()
+      return Array.isArray(rows) ? rows : []
+    } catch {
+      return null
+    }
+  }
+
+  /** Cwds whose `.worklog/team.json` may prove which session replaced the requester. */
+  function teamCandidateCwds(task, requesterRow) {
+    const out = []
+    const push = (value) => {
+      const cwd = String(value ?? '').trim()
+      if (cwd && !out.includes(cwd)) out.push(cwd)
+    }
+    push(requesterRow?.cwd)
+    push(task?.cwd)
+    try {
+      push(deps.workspaceCwdOf?.(task?.workspace))
+    } catch {
+      /* registry unavailable: the other candidates still apply */
+    }
+    return out
+  }
+
+  /**
+   * Find the same member's active session for an archived/gone requester.
+   *
+   * Only `.worklog/team.json` counts (owner 2026-12-06): a member whose `sessions[]` contains
+   * the requester id, with exactly one `active: true` session left. Everything else (no file,
+   * requester under no member, several active sessions, the successor not being a live local
+   * session) is "no successor" — the caller keeps the receipt file-only rather than guessing.
+   */
+  function findSuccessor(requesterId, { task, requesterRow, cwds } = {}) {
+    const candidates = Array.isArray(cwds) ? cwds : teamCandidateCwds(task, requesterRow)
+    if (!candidates.length) return { kind: 'none', reason: 'no workspace cwd could be located' }
+    const rows = sessionRows()
+    if (!rows) return { kind: 'none', reason: 'session probe failed' }
+    const hits = []
+    for (const candidate of candidates) {
+      let root = candidate
+      try {
+        const entry = deps.getWorkspaceEntry?.(candidate) ?? null
+        if (entry?.cwd) root = String(entry.cwd)
+      } catch {
+        /* registry lookup is advisory: fall back to the cwd itself */
+      }
+      let team = null
+      try {
+        team = deps.readTeamRegistry?.(root) ?? null
+      } catch {
+        team = null
+      }
+      if (!team) continue
+      const members = Array.isArray(team.members) ? team.members : []
+      for (const member of members) {
+        const sessions = Array.isArray(member?.sessions) ? member.sessions : []
+        if (!sessions.some((session) => String(session?.sessionId ?? '') === requesterId)) continue
+        const active = sessions.filter(
+          (session) => session?.active === true && String(session.sessionId) !== requesterId,
+        )
+        hits.push({ memberId: String(member?.id ?? ''), active: active.map((session) => String(session.sessionId)), root })
+      }
+    }
+    if (!hits.length) {
+      return { kind: 'none', reason: 'requester is not listed in any workspace team.json' }
+    }
+    const membersSeen = [...new Set(hits.map((hit) => hit.memberId))]
+    if (membersSeen.length > 1) {
+      return { kind: 'none', reason: `requester is listed under several members (${membersSeen.join(', ')})` }
+    }
+    const actives = [...new Set(hits.flatMap((hit) => hit.active))]
+    if (!actives.length) {
+      return { kind: 'none', reason: `member ${membersSeen[0]} has no active session` }
+    }
+    if (actives.length > 1) {
+      return { kind: 'none', reason: `member ${membersSeen[0]} has ${actives.length} active sessions` }
+    }
+    const successorId = actives[0]
+    const successorRow = rows.find((session) => session.id === successorId) ?? null
+    if (!successorRow) {
+      return { kind: 'none', reason: `successor ${successorId} is not a local session` }
+    }
+    if (successorRow.archived === true) {
+      return { kind: 'none', reason: `successor ${successorId} is archived too` }
+    }
+    const hit = hits.find((entry) => entry.active.includes(successorId))
+    return { kind: 'one', sessionId: successorId, memberId: membersSeen[0], root: hit?.root ?? null }
+  }
+
+  /**
+   * Where should this receipt actually go?
+   *
+   *   requester       — named requester still exists and is not archived (status quo)
+   *   successor       — requester archived/gone, team.json proves the same member's active session
+   *   undeliverable   — requester archived/gone and no successor: do NOT guess, do NOT fall back
+   *                    to receiptTo (owner 2026-12-06)
+   *   no-requester    — nobody was named / the label is not a session id: legacy receiptTo fallback
+   *   unverified      — an id was named but the probe failed or cannot locate its workspace; keep
+   *                    the old delivery attempt so a transient probe failure never drops a receipt
+   */
+  function resolveDeliveryTarget(task) {
+    const explicit = String(task?.requesterSessionId ?? '').trim()
+    const label = String(task?.requester ?? '').trim()
+    const requesterId = explicit || (SESSION_ID_SHAPE.test(label) ? label : '')
+    if (!requesterId) return { kind: 'no-requester', sessionId: null }
+    const rows = sessionRows()
+    if (!rows) return { kind: 'unverified', sessionId: requesterId, requesterId, reason: 'session probe failed' }
+    const requesterRow = rows.find((session) => session.id === requesterId) ?? null
+    const cwds = teamCandidateCwds(task, requesterRow)
+    if (requesterRow && requesterRow.archived !== true) {
+      return { kind: 'requester', sessionId: requesterId }
+    }
+    const successor = findSuccessor(requesterId, { task, requesterRow, cwds })
+    if (successor.kind === 'one') {
+      return {
+        kind: 'successor',
+        sessionId: successor.sessionId,
+        requesterId,
+        memberId: successor.memberId,
+        requesterState: requesterRow ? 'archived' : 'missing',
+      }
+    }
+    const requesterState = requesterRow ? 'archived' : 'missing'
+    if (!requesterRow && !cwds.length) {
+      // The id is not on this machine AND no workspace cwd is known, so not even the requester's
+      // `team.json` can be read. Treating that as "gone, nobody will ever hear this" would turn
+      // an incomplete picture into a verdict, so keep the legacy attempt: a failed prompt sets
+      // lastError, which is still loud, and a transient index gap does not drop the receipt.
+      return { kind: 'unverified', sessionId: requesterId, requesterId, reason: successor.reason }
+    }
+    return { kind: 'undeliverable', sessionId: null, requesterId, requesterState, reason: successor.reason }
+  }
+
+  /**
+   * Read-only view of the routing decision, used by `mesh_dispatch` to tell the caller up front
+   * whether anyone will be notified. Never logs: dispatch calls this for every task.
+   *
+   * Returns { kind: 'requester'|'successor'|'none'|'fallback'|'unverified', ... }. `fallback`
+   * means the legacy receiptTo path (nobody was named); it may or may not notify.
+   */
+  function describeDelivery(task) {
+    const target = resolveDeliveryTarget(task)
+    if (target.kind === 'undeliverable') {
+      return {
+        kind: 'none',
+        requesterId: target.requesterId,
+        reason: `requester ${target.requesterId} is ${target.requesterState}${target.reason ? ` (${target.reason})` : ''}`,
+      }
+    }
+    if (target.kind === 'successor') {
+      return { kind: 'successor', sessionId: target.sessionId, memberId: target.memberId, requesterId: target.requesterId }
+    }
+    if (target.kind === 'no-requester') return { kind: 'fallback' }
+    if (target.kind === 'unverified') return { kind: 'unverified', sessionId: target.sessionId, requesterId: target.requesterId, reason: target.reason }
+    return { kind: 'requester', sessionId: target.sessionId }
+  }
+
   function resolveRequester(raw, target = null) {
     const requester = String(raw ?? '').trim()
     if (!requester) {
@@ -102,6 +272,17 @@ export function createReceiptFlow(deps) {
     }
     try {
       const target = deps.resolveLocalSession({ session: requester })
+      // T-MXB81Y0Q: record the id that actually dispatched (the archived one), but say out loud
+      // that the receipt will be rerouted at delivery. Resolving the successor here would lose
+      // the dispatcher's identity from the row and route the ledger by the wrong cwd.
+      if (target.archived === true) {
+        const successor = findSuccessor(target.id, { requesterRow: target })
+        deps.fileLog(
+          successor.kind === 'one'
+            ? `requester ${target.id} is archived; delivery will reroute its receipt to successor ${successor.sessionId} (member ${successor.memberId})`
+            : `requester ${target.id} is archived and no successor was found (${successor.reason}); the receipt will stay file-only`,
+        )
+      }
       return { requester, sessionId: target.id, inferred: false }
     } catch (error) {
       deps.state.lastError = `requester not resolved (${requester}): ${error.message}; falling back to receiptTo`
@@ -163,7 +344,28 @@ export function createReceiptFlow(deps) {
       }
       return
     }
-    const digestTarget = task?.requesterSessionId ? String(task.requesterSessionId) : ''
+    // T-MXB81Y0Q: the requester may have rotated away between dispatch and settlement. Decide
+    // the real recipient NOW (same-member successor, or nobody), never "some other session".
+    const delivery = resolveDeliveryTarget(task)
+    if (delivery.kind === 'undeliverable') {
+      const message =
+        `receipt ${receipt.taskId} not delivered: requester ${delivery.requesterId} is ` +
+        `${delivery.requesterState}${delivery.reason ? ` (${delivery.reason})` : ''}; no successor was found, ` +
+        'so the receipt is file-only and nobody was notified'
+      deps.state.lastError = message
+      deps.fileLog(`WARN ${message}`)
+      return
+    }
+    let targetSessionId = task?.requesterSessionId ? String(task.requesterSessionId) : ''
+    if (delivery.kind === 'successor') {
+      targetSessionId = String(delivery.sessionId)
+      deps.fileLog(
+        `receipt rerouted task=${receipt.taskId} requester=${delivery.requesterId} → successor=${delivery.sessionId} member=${delivery.memberId} (requester ${delivery.requesterState})`,
+      )
+    } else if (delivery.kind === 'requester') {
+      targetSessionId = String(delivery.sessionId)
+    }
+    const digestTarget = targetSessionId
     // T-467: queue-mode receipts are merged into one notice when receiptDigest is on. file and
     // wake keep their existing semantics (wake still steers immediately).
     if (deps.receiptDigest?.enabled && receipt.receiptMode === 'queue' && digestTarget) {
@@ -175,15 +377,11 @@ export function createReceiptFlow(deps) {
         deps.fileLog(`receipt-digest enqueue failed for ${receipt.taskId}: ${error.message}; delivering normally`)
       }
     }
-    const deliveredTo = await deliverNotice(
-      receipt.receiptMode,
-      deps.receiptBody(receipt),
-      `receipt ${receipt.taskId}`,
-      task?.requesterSessionId ?? '',
-    )
+    const deliveredTo = await deliverNotice(receipt.receiptMode, deps.receiptBody(receipt), `receipt ${receipt.taskId}`, digestTarget)
     const current = deps.getLastReceipt()
     if (deliveredTo && current && current.taskId === receipt.taskId) {
       current.deliveredTo = deliveredTo
+      if (delivery.kind === 'successor') current.reroutedFrom = delivery.requesterId
       deps.setLastReceipt(current)
       deps.state.lastReceipt = current
     }
@@ -311,7 +509,15 @@ export function createReceiptFlow(deps) {
     })
     deps.writeReceiptFile(receipt, deps.dirForRow(row))
     deps.fileLog(`task ${row.taskId} marked lost after restart (requester=${requester ? '有' : '无'})`)
-    await deliverReceipt(receipt, { requester, requesterSessionId, requesterInferred: inferred })
+    await deliverReceipt(receipt, {
+      requester,
+      requesterSessionId,
+      requesterInferred: inferred,
+      // T-MXB81Y0Q: the requester may be archived by now; the row's workspace is the fallback
+      // location for its `.worklog/team.json`.
+      cwd: row.cwd ?? null,
+      workspace: row.workspace ?? null,
+    })
   }
 
   /**
@@ -487,6 +693,9 @@ export function createReceiptFlow(deps) {
   return {
     inferRequesterFromWorkspace,
     resolveRequester,
+    resolveDeliveryTarget,
+    describeDelivery,
+    findSuccessor,
     deliverNotice,
     deliverReceipt,
     reconcileOrphanTasks,

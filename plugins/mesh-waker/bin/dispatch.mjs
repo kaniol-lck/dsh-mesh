@@ -50,11 +50,11 @@ Options:
   --mode <m>         queue (default) or steer
   --thread <id>      follow-up thread id (at most 128 UTF-8 bytes); a known thread lets
                      you omit --target and keeps the binding on the same session
-  --requester <s>    session id or title that should receive the receipt; an explicit value
-                     wins, otherwise DSH_SESSION_ID is used when set (a session-invoked CLI
-                     names itself instead of showing FROM unknown), then the waker infers the
-                     target workspace's coordinator, then falls back to its receiptTo
-                     (queue/wake); file mode only writes receipts.jsonl
+  --requester <s>    session id that should receive the receipt; an explicit value wins,
+                     otherwise DSH_SESSION_ID is used when set (a session-invoked CLI names
+                     itself instead of showing FROM unknown), then the waker infers the target
+                     workspace's coordinator, then falls back to its receiptTo (queue/wake).
+                     A title is display text and never resolves; file mode only writes receipts.jsonl
   --task [id]        receipt task id; "--task" alone generates T-<base36 timestamp>
                      (--transport hub: must be <PREFIX>-<YYYYMMDD>-<SEQ>; a bare T-NNN is
                      rejected because the hub refuses it and would silently duplicate)

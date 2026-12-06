@@ -5552,7 +5552,12 @@ export function apply(ctx, config) {
     }
   }
 
-  /** Resolve a requester label/id to a local session id, or null when only a name is known. */
+  /**
+   * Resolve a requester **session id** to a local session id, or null when it is not a session
+   * this machine knows. A title is display text and never resolves (owner 2026-12-05), so a
+   * caller that passes one gets null here rather than a fuzzy match; dispatch entry rejects it
+   * up front (T-MXB81Y0Q).
+   */
   function resolveRequesterSessionId(value) {
     const raw = String(value ?? '').trim()
     if (!raw) return null
@@ -6057,6 +6062,29 @@ export function apply(ctx, config) {
       refreshWorkspacesFromDisk()
       const hit = Object.entries(workspaces.workspaces).find(([, entry]) => workspaceKeyPath(entry.cwd) === wanted)
       return hit ? { slug: hit[0], ...hit[1] } : null
+    },
+    // T-MXB81Y0Q: routing an archived requester's receipt to the same member's active session
+    // needs the workspace cwd (by slug) and its `.worklog/team.json`. Read-only on purpose: the
+    // waker must never write into another workspace, and a missing registry is "do not guess".
+    workspaceCwdOf: (slug) => {
+      const key = String(slug ?? '').trim()
+      if (!key) return null
+      refreshWorkspacesFromDisk()
+      const entry = workspaces.workspaces[key]
+      return entry?.cwd ? String(entry.cwd) : null
+    },
+    readTeamRegistry: (cwd) => {
+      const root = String(cwd ?? '').trim()
+      if (!root) return null
+      const file = join(root, '.worklog', 'team.json')
+      try {
+        if (!existsSync(file)) return null
+        const parsed = JSON.parse(readFileSync(file, 'utf8'))
+        return parsed && typeof parsed === 'object' ? parsed : null
+      } catch (error) {
+        fileLog(`team registry unreadable for ${root}: ${error.message}`)
+        return null
+      }
     },
     // 按 id / 标题解析本机会话
     resolveLocalSession,
@@ -7220,7 +7248,21 @@ export function apply(ctx, config) {
       fileLog('tool extra keys: ' + Object.keys(extra).join(','))
     }
     const callerSession = callerSessionFrom(extra)
-    const requester = callerSession || String(args.requester ?? '').trim()
+    const explicitRequester = String(args.requester ?? '').trim()
+    const requester = callerSession || explicitRequester
+    // T-MXB81Y0Q: a requester is a receipt ADDRESS, so it must be a session id. A title is
+    // display text that the user can rename at any moment; accepting one here only defers the
+    // failure to receipt time, where the task is already on disk and already ran. Reject it now
+    // with an executable hint instead of storing a task whose receipt can never be addressed.
+    // (The host-provided caller session is trusted as-is; only the caller-passed value is checked.)
+    if (explicitRequester && !resolveRequesterSessionId(explicitRequester)) {
+      throw new Error(
+        `requester "${explicitRequester.slice(0, 80)}" is not a session id on this machine — a title is ` +
+          'display text and never addresses a session. Pass requester as a full session id ' +
+          '(GET /mesh/sessions or list_local_sessions shows them, archived ones included), or omit ' +
+          'requester to let the tool use the calling session.',
+      )
+    }
     const thread = normalizeThread(args.thread)
     const explicitTarget = String(args.target ?? '').trim()
     let target = explicitTarget
@@ -7412,6 +7454,27 @@ export function apply(ctx, config) {
         : []),
       ...(taskId && pendingTasks.get(taskId)?.idWarning ? [pendingTasks.get(taskId).idWarning] : []),
     ]
+    // T-MXB81Y0Q (C): a silent outcome must be stated up front, with ONE sentence. Two ways this
+    // dispatch ends without a notification: file mode by request, or a requester that is already
+    // archived/gone with no same-member successor in team.json (口径 3). They are merged into the
+    // same field instead of emitting two messages that could contradict each other.
+    const receiptNotice = (() => {
+      if (!taskId || landedRow?.batchId) return null // a batch still sends its aggregate notice
+      const mode = landedRow?.receiptMode ?? null
+      if (mode === 'file') {
+        return 'no notification will be sent (receipt: file); poll mesh_tasks / receipts.jsonl'
+      }
+      const delivery = receiptFlow.describeDelivery({
+        requester: landedRow?.requester ?? requester,
+        requesterSessionId: landedRow?.requesterSessionId ?? null,
+        cwd: landedRow?.cwd ?? targetCwd ?? null,
+        workspace: landedRow?.workspace ?? null,
+      })
+      if (delivery.kind === 'none') {
+        return `no notification will be sent: ${delivery.reason}; poll mesh_tasks / receipts.jsonl`
+      }
+      return null
+    })()
     return {
       ok: true,
       sessionId: session.id,
@@ -7433,6 +7496,8 @@ export function apply(ctx, config) {
       // Dispatch-time git snapshot (T-416): null when the cwd is not a git repo or git is
       // unavailable. The receipt carries the settled-time snapshot for comparison.
       git: dispatchGit,
+      // T-MXB81Y0Q: set only when this dispatch provably cannot notify anyone.
+      ...(receiptNotice ? { receiptNotice } : {}),
       // digestQueued 只在**真的走 digest 调度**时出现；被锁挂起时它是 false（任务没进
       // digest，而是等在锁队列里），否则调用方会同时看到「排队等锁」与「已进 digest」两个矛盾的承诺。
       ...(digestQueue && !waitForLock ? { digestQueued: true } : {}),
@@ -7694,10 +7759,14 @@ export function apply(ctx, config) {
         // deliverReceipt() skipped the digest branch and deliverNotice() fell back to
         // config.receiptTo. Three xiajiang receipts went to a stale `mesh · 协调` session
         // (session-7fa21aa4) instead of their dispatcher (session-9127441f…) that way.
-        // resolveRequesterSessionId() already handles "id or title" and returns null on failure,
+        // resolveRequesterSessionId() resolves a session ID only and returns null otherwise,
         // exactly as routeForSessions() uses it (index.js:4798).
         requesterSessionId: resolveRequesterSessionId(updated.requester),
         requesterInferred: false,
+        // T-MXB81Y0Q: the row's own workspace/cwd is the fallback place to look for the
+        // requester's `.worklog/team.json` when its session was rotated away.
+        cwd: updated.cwd ?? null,
+        workspace: updated.workspace ?? null,
       })
       .catch((error) => {
         fileLog(`recovered receipt delivery failed task=${row.taskId}: ${error?.message ?? error}`)
