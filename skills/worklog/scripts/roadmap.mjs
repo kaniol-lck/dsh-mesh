@@ -35,6 +35,7 @@ import { createHash } from 'node:crypto'
 import { mkdir, readFile, readdir, rename, stat, unlink, writeFile } from 'node:fs/promises'
 import path from 'node:path'
 import process from 'node:process'
+import { fileURLToPath } from 'node:url'
 
 const PRIORITIES = ['P0', 'P1', 'P2']
 const STATUSES = ['未开始', '进行中', '已完成']
@@ -702,6 +703,39 @@ function buildSegment(entries, generatedAt, hash, version, gates, sourceLabel, f
   return lines.join('\n')
 }
 
+/**
+ * Clock-dependent fragments the renderer can emit, mapped to a stable placeholder.
+ *
+ * Why: `--check` compares the ROADMAP auto block against a freshly rendered block
+ * line by line. The renderer prints how long a 「进行中」 entry has been stale
+ * (`进展已过期 <N> 天`，see `isLiveInProgress` / `formatItem`), so an untouched todo set
+ * turns the gate red overnight — the calendar moved, the content did not. That is
+ * "elapsed time mistaken for content drift": the check must compare *content*.
+ *
+ * Flattened fields (and only these):
+ *   - `进展已过期 19 天` → `进展已过期 <N> 天`（把 N 抹成字面量 `<N>`）
+ *
+ * This is comparison-only: `--write` still writes the real numbers, because humans
+ * reading the artifact want "过期 19 天", not "<N>". If the renderer ever emits another
+ * clock-dependent quantity (e.g. `还有 N 天` / `N 天前`), add it HERE; do not widen the
+ * regexes to whatever sits next to a number in todo text, or real edits to titles would
+ * stop being drift.
+ */
+const RELATIVE_TIME_PATTERNS = [
+  [/过期\s*\d+\s*天/g, '过期 <N> 天'],
+]
+
+export function normalizeRelativeTime(text) {
+  let out = String(text)
+  for (const [pattern, replacement] of RELATIVE_TIME_PATTERNS) out = out.replace(pattern, replacement)
+  return out
+}
+
+/** Normalize a whole rendered block (one line at a time) for comparison only. */
+function normalizeForCompare(text) {
+  return text.split('\n').map((line) => normalizeRelativeTime(line)).join('\n')
+}
+
 function stripGenerated(text) {
   const lines = text.split('\n').map((line) => line.replace(/\s+$/, ''))
   return lines.filter((line) => !line.startsWith(GENERATED_PREFIX)).join('\n').trim()
@@ -1112,7 +1146,7 @@ async function checkRoadmap(roadmapPath, htmlPath, entries, generatedAt, hash, v
   if (!markers.ok) fail(2, `missing marker ${markers.missing} in ${roadmapPath}`)
   const actual = stripGenerated(original.slice(markers.start + MARK_START.length, markers.end))
   const expected = stripGenerated(buildSegment(entries, generatedAt, hash, version, gates, sourceLabel, features, checkResults))
-  if (actual === expected) {
+  if (normalizeForCompare(actual) === normalizeForCompare(expected)) {
     console.log(`OK: ROADMAP auto section matches todo (${entries.length} items)`)
     if (!skipHtmlCheck) await warnIfHtmlStale(htmlPath, hash)
     warnIfDemotedInProgress(entries)
@@ -1125,10 +1159,13 @@ async function checkRoadmap(roadmapPath, htmlPath, entries, generatedAt, hash, v
   }
   const actualLines = actual.split('\n')
   const expectedLines = expected.split('\n')
-  const limit = Math.max(actualLines.length, expectedLines.length)
+  const actualCompare = actualLines.map((line) => normalizeRelativeTime(line))
+  const expectedCompare = expectedLines.map((line) => normalizeRelativeTime(line))
+  const limit = Math.max(actualCompare.length, expectedCompare.length)
   let difference = null
   for (let index = 0; index < limit; index += 1) {
-    if (actualLines[index] !== expectedLines[index]) {
+    if (actualCompare[index] !== expectedCompare[index]) {
+      // Report the raw lines: the reader needs to see the real day numbers, not `<N>`.
       difference = { line: index + 1, actual: actualLines[index] ?? '(missing)', expected: expectedLines[index] ?? '(missing)' }
       break
     }
@@ -1258,4 +1295,15 @@ async function main() {
   }
 }
 
-main().catch((error) => fail(1, `roadmap: ${error?.message ?? error}`))
+// CLI entry — skipped when imported (tests import `normalizeRelativeTime` directly).
+const invokedDirectly = (() => {
+  const entry = process.argv[1]
+  if (!entry) return false
+  try {
+    return path.resolve(entry) === path.resolve(fileURLToPath(import.meta.url))
+  } catch {
+    return false
+  }
+})()
+
+if (invokedDirectly) main().catch((error) => fail(1, `roadmap: ${error?.message ?? error}`))
