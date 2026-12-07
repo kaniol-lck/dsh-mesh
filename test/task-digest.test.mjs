@@ -559,6 +559,34 @@ test('digest on: a second digest is delivered after the first one ended its turn
   }
 })
 
+test('digest on: an injected digest stays "queued" until the turn that carries it starts (T-MXDGXPDW)', async () => {
+  // The production duplicate needed an 18-minute backoff window, which no test can wait for, so
+  // this case pins the two observable facts the policy rests on: the batch is recorded as queued
+  // at injection, and the next turn/start consumes it exactly once. The selection rule itself is
+  // covered with a fake clock in digest-queue.test.mjs.
+  const logFile = path.join(os.tmpdir(), `waker-digest-queue-${process.pid}-${Date.now()}.log`)
+  const h = await startHarness({ digestDelivery: 'on', logFile })
+  try {
+    await dispatch(h, { target: 'digest worker', text: 'queued body', taskId: 'T-q1' })
+    h.emit('turn/start', 1)
+    h.emit('turn/end', 1, { reason: { kind: 'completed' } })
+    await sleep(120)
+    assert.equal(h.state.prompts.length, 1)
+    const queued = fs.readFileSync(logFile, 'utf8')
+    assert.match(queued, /digest-queue queued session=session-digest kind=task ids=T-q1/)
+    assert.doesNotMatch(queued, /digest-queue consumed session=session-digest kind=task ids=T-q1/)
+
+    // The turn that actually carries the queued notice starts: only now is the id listable again
+    // (which is what turns a second notice into a marked reminder instead of a duplicate).
+    h.emit('turn/start', 2)
+    await sleep(60)
+    const consumed = fs.readFileSync(logFile, 'utf8')
+    assert.match(consumed, /digest-queue consumed session=session-digest kind=task ids=T-q1 waited=\d+ms/)
+  } finally {
+    h.close()
+  }
+})
+
 test('digest on: a task that never gets notified trips a WARN watchdog', async () => {
   const logFile = path.join(os.tmpdir(), `waker-digest-watchdog-${process.pid}-${Date.now()}.log`)
   const h = await startHarness({

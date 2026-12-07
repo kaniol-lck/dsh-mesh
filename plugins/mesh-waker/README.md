@@ -308,6 +308,19 @@ curl.exe -X POST http://127.0.0.1:8795/mesh/coordinator/heartbeat -d '{"session"
 - 静默返回现在都有日志：`digest deferred session=… reason=turn-open`（idle 触发撞上回合中，改由 `turn/end` 补投）、`digest skipped … reason=in-flight`（同会话已有在飞 digest）、`digest not-notified …`（超过 `digestNotifyWarnMs` 仍未投出，WARN + 重排一次）。
 - digest 任务正文从不注入（只落 `texts/`），所以 `mesh_cancel` 无需「撤回正文」；非 digest 的 queue 投递一旦 prompt 进了宿主队列，cancel 只能停 turn、不能撤回已入队文本（已知限制）。
 
+### digest 不重复排队：排队 ≠ 已送达（未发布）
+
+`queue` 模式的 digest 只是被**追加到宿主队列**，要到当前回合结束才真正变成一个回合。此前记账只按 `notifyCount < 2` 判断候选，注入返回就 `notifyCount+1`，于是「已排队、还没被读到」与「已送达」在账本上不可区分：退避重试、`turn/end` 快路径、watchdog 的 last-resort 任何一条到期，都会把同一批任务再拼一次。实测（虾酱 `session-cf796d04`）：15:45 排入一条，16:03 同一任务又被排一次（`notifyCount` 1→2），GUI 里出现两条排队消息。
+
+现在注入时把该批 `taskIds` 记进插件内存（`lib/digest-queue.mjs`，每会话每类保留最近 `DIGEST_QUEUE_CAP` 批）：
+
+- **候选筛选排除「未消费」批次**：`digestCandidates()` / `receiptDigestCandidates()` 接受 `unconsumedIds`，只要任务在这批里就**不**再进 digest —— 退避重试与 watchdog last-resort 走同一筛选，所以没有任何一条路径能造出副本；没有可投的新任务时不生成 digest。
+- **消费判定**：该会话出现 `turn/start`（时间晚于该批注入时刻）→ 这批被那一回合承载、标记已消费。`queue` 模式必然开新回合，所以**正在跑的回合不算消费**；注入途中宿主就开了回合（T-470 那类竞争）也算已消费，不会卡到永远。
+- **已消费但未签收**：仍按 `MAX_NOTIFY=2` 允许一次提醒，但文案带 `[REMINDER]` 且多一行「重提：…不是新任务」（receipt 侧同样处理），避免看起来像同一内容的第二条队列消息。
+- 日志：`digest-queue queued session=… kind=task|receipt ids=… turn=…`（入队）、`digest-queue consumed … waited=…ms`（被回合承载）、`digest-queue expired … waited=…ms`（超过 `DIGEST_QUEUE_STALE_MS` 仍无人消费，释放 id）、`digest skipped … reason=queued-unconsumed ids=…`（因为还在队列里而不重发）。
+- **过期释放**：一批超过 `DIGEST_QUEUE_STALE_MS`（60 分钟）仍没有 `turn/start`（排队消息被删、宿主丢弃）就**不再占着**这些 id —— 否则「等待消费」会变成「永远不再提醒」，比重复更糟。代价是最坏多一次提醒（仍带 `[REMINDER]`，且 `MAX_NOTIFY=2` 封顶）。
+- **已知边界**：这份台账只在进程内存里（它描述的是「本宿主队列里还有什么」）。插件重启后，重启前已入队的批次不再被追踪，其 id 会按退避重新变成候选——但没有 `turn/start` 就不会有第二个副本进队列，最坏是多一次提醒。
+
 ## 信任与权限
 
 **信任档只在本机设置，中枢与对端都不能提升它**（代码注释原话：a remote message can never turn this machine into an unapproved execution surface）。远端能做的只有：在本机允许的档位内发消息。

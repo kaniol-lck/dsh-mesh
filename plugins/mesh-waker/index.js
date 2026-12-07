@@ -46,8 +46,9 @@ import { createWorkspaceLocks } from './lib/workspace-locks.mjs'
 import { createDshTitleReader, applyDshTitles } from './lib/session-titles.mjs'
 import { createSettleHook } from './lib/settle-hook.mjs'
 import { createUnclaimedNotice } from './lib/unclaimed-notice.mjs'
-import { digestCandidates, buildDigestText, keepOpenRows } from './lib/task-digest.mjs'
-import { buildReceiptDigestText, receiptDigestCandidates } from './lib/receipt-digest.mjs'
+import { digestCandidates, buildDigestText, keepOpenRows, isReminderDigest } from './lib/task-digest.mjs'
+import { buildReceiptDigestText, receiptDigestCandidates, isReminderReceiptDigest } from './lib/receipt-digest.mjs'
+import { createDigestQueue } from './lib/digest-queue.mjs'
 import { normalizeCoordinators, coordinatorsView, expireCoordinators, syncPrimary, primaryOf, isOwnerTokenValid, recordAudit } from './lib/coordinators.mjs'
 
 // Re-export the same symbols from lib/ so `import ... from index.js` keeps working.
@@ -6173,6 +6174,13 @@ export function apply(ctx, config) {
 
   const digestInFlight = new Map()
   const receiptDigestInFlight = new Map()
+  // T-MXDGXPDW: batches already handed to the host's queue but not yet carried by a turn.
+  // Candidate selection excludes their ids, so a backoff retry or the watchdog cannot queue the
+  // same tasks twice while the first notice is still waiting (2026-12-07: notifyCount 1 -> 2 for
+  // one task, two queued copies visible in the GUI).
+  const digestQueue = createDigestQueue()
+  // Newest `turn/start` per session: the consumption clock for digestQueue (and only that).
+  const lastTurnStartAt = new Map()
   let digestWatchdogTimers = new Map()
   let receiptWatchdogTimers = new Map()
 
@@ -6283,6 +6291,36 @@ export function apply(ctx, config) {
     receiptWatchdogTimers = new Map()
   }
 
+  /**
+   * A turn began at `at`: every queued batch injected before it is now carried by that turn, so
+   * its ids are listable again (T-MXDGXPDW). Logged per batch — a latch nobody can observe is a
+   * latch nobody can audit when the duplicate comes back.
+   */
+  function consumeDigestQueue(sessionId, at) {
+    const consumed = digestQueue.markConsumed(sessionId, at)
+    for (const batch of consumed) {
+      fileLog(
+        `digest-queue consumed session=${sessionId} kind=${batch.kind} ids=${batch.ids.join(',')} waited=${Math.max(0, Number(at) - batch.injectedAt)}ms`,
+      )
+    }
+    return consumed.length
+  }
+
+  /**
+   * Release batches that waited past `DIGEST_QUEUE_STALE_MS` without ever becoming a turn (the
+   * queued copy was deleted, or the host dropped it). Their ids must become listable again:
+   * "waiting forever" would silence the notice instead of de-duplicating it.
+   */
+  function dropStaleDigestBatches() {
+    const expired = digestQueue.dropStale()
+    for (const batch of expired) {
+      fileLog(
+        `digest-queue expired session=${batch.sessionId} kind=${batch.kind} ids=${batch.ids.join(',')} waited=${Date.now() - batch.injectedAt}ms`,
+      )
+    }
+    return expired.length
+  }
+
   async function maybeInjectDigest(sessionId, { requireIdle = false } = {}) {
     if (c.digestDelivery !== 'on' || !sessionId) return null
     if (inFlight(digestInFlight, sessionId)) {
@@ -6300,18 +6338,28 @@ export function apply(ctx, config) {
       (task) => task.sessionId === sessionId && !task.settled && !task.declaredOnly && task.mode === 'queue',
     )
     if (ahead) return null
-    const candidates = digestCandidates([...taskRows.values()], { sessionId, now: Date.now() })
+    const selectedAt = Date.now()
+    const boardRows = [...taskRows.values()]
+    dropStaleDigestBatches()
+    const unconsumed = digestQueue.unconsumedIds(sessionId, 'task', selectedAt)
+    const candidates = digestCandidates(boardRows, { sessionId, now: selectedAt, unconsumedIds: unconsumed })
     // Re-read the registry right before injecting: selection and injection are separated by an
     // await, and a task that settles in that window must not be announced as outstanding.
     const rows = keepOpenRows(candidates, (taskId) => taskRows.get(taskId) ?? null)
     if (!rows.length) {
       if (candidates.length) fileLog(`digest skipped session=${sessionId} reason=all-settled`)
+      // Only claim the "queued" reason when the queue is actually what emptied the list;
+      // otherwise the log line would hide the real cause (backoff, all settled, ...).
+      else if (unconsumed.size && digestCandidates(boardRows, { sessionId, now: selectedAt }).length) {
+        fileLog(`digest skipped session=${sessionId} reason=queued-unconsumed ids=${[...unconsumed].join(',')}`)
+      }
       return null
     }
-    const text = buildDigestText(rows)
+    const text = buildDigestText(rows, { reminder: isReminderDigest(rows) })
     // Claim the session BEFORE the await: the host may start the digest turn (and emit
     // turn/start) while promptWithResume is still resolving (T-470).
-    digestInFlight.set(sessionId, Date.now())
+    const injectedAt = Date.now()
+    digestInFlight.set(sessionId, injectedAt)
     try {
       await promptWithResume(sessionId, text, 'queue')
     } catch (error) {
@@ -6320,6 +6368,22 @@ export function apply(ctx, config) {
       return null
     }
     const now = Date.now()
+    // T-MXDGXPDW: the batch is now in the host's queue, not in the model's context. Record it so
+    // no trigger can list these ids again until a turn starts on top of it.
+    const batch = digestQueue.record(sessionId, 'task', rows.map((row) => row.taskId), {
+      injectedAt,
+      turn: liveness.get(sessionId)?.openTurn ?? null,
+    })
+    if (batch) {
+      fileLog(
+        `digest-queue queued session=${sessionId} kind=task ids=${batch.ids.join(',')} turn=${batch.turn ?? '-'}`,
+      )
+      // The host may already have started the digest turn during the await (the T-470 race):
+      // that turn/start arrived before the batch existed, so consume it now instead of waiting
+      // for a turn that will never come.
+      const startedAt = lastTurnStartAt.get(sessionId) ?? 0
+      if (startedAt > batch.injectedAt) consumeDigestQueue(sessionId, startedAt)
+    }
     for (const row of rows) {
       taskRegistry.updateTaskRow(row.taskId, {
         notifiedAt: Number(row.notifiedAt) || now,
@@ -6345,16 +6409,39 @@ export function apply(ctx, config) {
       return null
     }
     const now = Date.now()
-    const rows = receiptDigestCandidates([...taskRows.values()], { sessionId, now })
-    if (!rows.length) return null
-    const text = buildReceiptDigestText(rows)
-    receiptDigestInFlight.set(sessionId, Date.now())
+    const boardRows = [...taskRows.values()]
+    dropStaleDigestBatches()
+    const unconsumed = digestQueue.unconsumedIds(sessionId, 'receipt', now)
+    const rows = receiptDigestCandidates(boardRows, { sessionId, now, unconsumedIds: unconsumed })
+    if (!rows.length) {
+      // Same diagnostic as the task digest: name the queue only when it is the reason.
+      if (unconsumed.size && receiptDigestCandidates(boardRows, { sessionId, now }).length) {
+        fileLog(`receipt-digest skipped session=${sessionId} reason=queued-unconsumed ids=${[...unconsumed].join(',')}`)
+      }
+      return null
+    }
+    const text = buildReceiptDigestText(rows, { reminder: isReminderReceiptDigest(rows) })
+    const injectedAt = Date.now()
+    receiptDigestInFlight.set(sessionId, injectedAt)
     try {
       await promptWithResume(sessionId, text, 'queue')
     } catch (error) {
       receiptDigestInFlight.delete(sessionId)
       fileLog(`receipt-digest injection failed session=${sessionId}: ${error?.message ?? error}`)
       return null
+    }
+    // T-MXDGXPDW: queued, not yet carried by a turn — keep its ids out of the next selection
+    // (including the watchdog's last resort and the backoff retry).
+    const batch = digestQueue.record(sessionId, 'receipt', rows.map((row) => row.taskId), {
+      injectedAt,
+      turn: liveness.get(sessionId)?.openTurn ?? null,
+    })
+    if (batch) {
+      fileLog(
+        `digest-queue queued session=${sessionId} kind=receipt ids=${batch.ids.join(',')} turn=${batch.turn ?? '-'}`,
+      )
+      const startedAt = lastTurnStartAt.get(sessionId) ?? 0
+      if (startedAt > batch.injectedAt) consumeDigestQueue(sessionId, startedAt)
     }
     for (const row of rows) {
       // 每次都刷新 receiptNotifiedAt：它必须表示**最近一次**投递时间。
@@ -6943,6 +7030,9 @@ export function apply(ctx, config) {
     lockSweepTimer = null
     settleHook.dispose()
     clearIdleDigestTimers()
+    // T-MXDGXPDW: the tracked batches describe THIS host's queue; a disposed plugin keeps no claim.
+    digestQueue.clear()
+    lastTurnStartAt.clear()
     state.pendingTasks = 0
   }
 
@@ -6958,6 +7048,11 @@ export function apply(ctx, config) {
         if (type === 'turn/start' && eventSessionId) {
           digestInFlight.delete(eventSessionId)
           receiptDigestInFlight.delete(eventSessionId)
+          // T-MXDGXPDW: this turn is the one carrying whatever we queued before it, so those
+          // batches stop blocking their ids (a later notice for them is a [REMINDER]).
+          const startedAt = Date.now()
+          lastTurnStartAt.set(eventSessionId, startedAt)
+          consumeDigestQueue(eventSessionId, startedAt)
         }
         lifecycle.handleSessionEvent(session, event)
         if (type === 'turn/end' && eventSessionId) {

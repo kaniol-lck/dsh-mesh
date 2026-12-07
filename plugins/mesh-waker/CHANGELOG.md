@@ -6,7 +6,16 @@
 
 ## [未发布]
 
-暂无变更。
+### Fixed
+
+- **digest 把同一批任务重复排进队列（「排队」与「已送达」不可区分）**（T-MXDGXPDW，虾酱 `session-cf796d04` 实测：15:45 排入一条 digest，16:03 同一任务又被排一次，`notifyCount` 1→2，GUI 里出现两条排队消息）：根因是候选筛选只看 `notifyCount < 2`，而 `notifyCount` 在 `promptWithResume(…, 'queue')` **返回时就**加一 —— queue 模式只是把消息排到宿主队尾，回合结束后才真正进入会话，于是「已排队、未消费」与「已消费」在账本上完全一样，退避重试 / `turn/end` 快路径 / watchdog last-resort 都会再拼一次。现在：
+  - 新增 `lib/digest-queue.mjs`：注入 digest / receipt-digest 时把该批 taskIds + 注入时刻 + 当时的回合号记进插件内存（每会话每类保留最近 `DIGEST_QUEUE_CAP` 批）；`turn/start` 晚于该批注入时刻即视为那一回合承载、标记已消费（正在跑的回合不算，注入途中宿主就开回合的竞争也算，T-470）。
+  - `digestCandidates()` / `receiptDigestCandidates()` 新增 `unconsumedIds`：任务若还在未消费批次里就**不**成为候选，因此退避重试与 watchdog last-resort 都造不出副本；没有可投的新任务时不生成 digest，日志写 `reason=queued-unconsumed`。
+  - 已消费仍未签收的任务按 `MAX_NOTIFY=2` 允许一次提醒，但文案带 `[REMINDER]` 并多一行「重提：…不是新任务」（receipt 侧同样），首轮文案逐字不变。
+  - 可观测性：`digest-queue queued …` / `digest-queue consumed … waited=…ms` 两行日志让这条闩可审计。
+  - 过期释放：一批超过 `DIGEST_QUEUE_STALE_MS`（60 分钟）仍无 `turn/start`（排队消息被删/宿主丢弃）就释放其 id 并记 `digest-queue expired …`，避免「等待消费」退化成「永远不再提醒」；代价是最坏多一次 `[REMINDER]`。
+  - 边界（已知限制）：台账仅在进程内存；重启前已入队的批次不再被追踪，但无 `turn/start` 就不会有第二个副本入队，最坏多一次提醒。
+- `test/digest-queue.test.mjs`：纯函数覆盖「18 分钟后仍在队列 → 不再入选」「消费后允许 `[REMINDER]`」「`notifyCount` 封顶仍为 2」「新任务不被旧批次挡住」「过期释放」「receipt 侧同规则」（单测里 10 分钟退避用假时钟，不等真实时间）。`test/task-digest.test.mjs` 增一条集成用例：注入即 `digest-queue queued`，`turn/start` 后 `digest-queue consumed`。
 
 ## [0.11.1] - 2026-12-06
 

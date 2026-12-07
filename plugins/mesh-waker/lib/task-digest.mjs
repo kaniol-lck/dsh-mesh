@@ -5,6 +5,8 @@
  * a task and never produces a receipt.
  */
 
+import { isQueuedTaskId } from './digest-queue.mjs'
+
 export const DIGEST_MAX_NOTIFY = 2
 /** Backoff before the *next* digest: after the 1st = 10 min, after the 2nd = 30 min. */
 export const DIGEST_BACKOFF_MS = [10 * 60 * 1000, 30 * 60 * 1000]
@@ -18,7 +20,7 @@ export function digestBackoffMs(notifyCount) {
 }
 
 /** True when this row is a digest candidate for the given session and moment. */
-export function isDigestCandidate(row, { sessionId, now = Date.now() } = {}) {
+export function isDigestCandidate(row, { sessionId, now = Date.now(), unconsumedIds = null } = {}) {
   if (!row || typeof row !== 'object') return false
   if (!sessionId || row.targetSessionId !== sessionId) return false
   if (row.settledAt) return false
@@ -32,15 +34,20 @@ export function isDigestCandidate(row, { sessionId, now = Date.now() } = {}) {
   // never be listed again (rows written before the field existed default to queue).
   if (row.mode && String(row.mode) !== 'queue') return false
   if (row.ackedAt) return false
+  // T-MXDGXPDW: this row is already sitting in the host's queue from an earlier injection.
+  // Queue mode only becomes a turn later, so `notifiedAt` cannot mean "read" — listing it again
+  // is exactly how one digest ended up queued twice (notifyCount 1 -> 2 while the first copy
+  // still waited). Wait for the turn that carries it, then a reminder is allowed.
+  if (unconsumedIds && isQueuedTaskId(unconsumedIds, row.taskId)) return false
   const count = Number(row.notifyCount) || 0
   if (count >= DIGEST_MAX_NOTIFY) return false
   const lastNotified = Number(row.notifiedAt) || 0
   return now - lastNotified >= digestBackoffMs(count)
 }
 
-export function digestCandidates(rows, { sessionId, now = Date.now(), limit = 20 } = {}) {
+export function digestCandidates(rows, { sessionId, now = Date.now(), limit = 20, unconsumedIds = null } = {}) {
   return (Array.isArray(rows) ? rows : [])
-    .filter((row) => isDigestCandidate(row, { sessionId, now }))
+    .filter((row) => isDigestCandidate(row, { sessionId, now, unconsumedIds }))
     .sort((left, right) => Number(left.createdAt ?? 0) - Number(right.createdAt ?? 0))
     .slice(0, limit)
 }
@@ -53,12 +60,20 @@ function oneLine(value, max = SUBJECT_MAX_CHARS) {
   return Array.from(text).slice(0, max).join('')
 }
 
+/** A reminder is a second notice for tasks that were already announced once (and read). */
+export function isReminderDigest(rows) {
+  return (Array.isArray(rows) ? rows : []).some((row) => Number(row?.notifyCount) > 0)
+}
+
 /** The exact injected text; the ids are what `mesh_ack({ids})` expects. */
-export function buildDigestText(rows) {
+export function buildDigestText(rows, { reminder = false } = {}) {
   const list = Array.isArray(rows) ? rows : []
   const lines = list.map((row) => `- ${row.taskId} ${oneLine(row.subject ?? row.taskId)}`)
   return [
-    `[TASK-DIGEST] ${list.length} 条待办（未签收）`,
+    // A reminder must not read like a second, independent notice: same ids, different round
+    // (T-MXDGXPDW). The `[REMINDER]` tag is the machine-readable part of that.
+    `[TASK-DIGEST] ${list.length} 条待办（未签收）${reminder ? ' [REMINDER]' : ''}`,
+    ...(reminder ? ['（重提：下面这些已在上一轮通知里列出、仍未被签收；不是新任务。）'] : []),
     ...lines,
     "取正文并签收：mesh_tasks({include:'text'}) → mesh_ack({ids:[...]})",
     // A digest is a queued message: it can sit behind a long turn for hours, and the rows it
