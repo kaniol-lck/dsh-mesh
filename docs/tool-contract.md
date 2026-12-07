@@ -2,7 +2,7 @@
 # 工具契约（高频失败的对策）
 
 > 技能讲**流程**，本页讲**契约**：每次写文件、跑命令、调工具都要守的硬规则。
-> 维护：2026-11-30 · 复查周期 120 天 · 由 `node scripts/check-tool-contract.mjs` 检查（章节、时效、失败台账覆盖）。
+> 维护：2026-12-07 · 复查周期 120 天 · 由 `node scripts/check-tool-contract.mjs` 检查（章节、时效、失败台账覆盖）。
 > 判据：失败台账的 top 签名必须在本页 §4 有对应行；出现新的高频失败 → 先补本页，再改习惯。
 
 ## 1. 写文件（edit / write）
@@ -43,7 +43,7 @@
 | `old_string was not found` / `old_string matched N times` | 重新 `read` 逐字复制；仍不唯一就扩大上下文或 `replace_all: true` |
 | `old_string and new_string must differ` | 内容已一致，不要再调 |
 | `without reading it first` | 先 `read` 再 `write` |
-| `invalid arguments: missing required property "content"` | `write` 必带 `file_path` + `content`；连续调用时每个 `write` 都要重写 `content`，别只改 `file_path` |
+| `invalid arguments: missing required property "X"` | 必填参数别省：`write` 要 `content`（+`file_path`），`pwsh` 要 `description`；连续调用时每个调用都要重写，别沿用上一个的参数 |
 | `cannot resolve ... parent path segment is not a directory` | 检查父目录；别写到文件路径下 |
 | `file changed since it was read` | 重新 `read` 再改 |
 | `cannot read ... not found` / `binary file` | 先确认路径（`glob`/`ls`）；二进制别用文本工具 |
