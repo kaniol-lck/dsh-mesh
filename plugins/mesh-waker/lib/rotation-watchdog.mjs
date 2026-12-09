@@ -17,6 +17,8 @@
  * nothing being wired) and always firing (noise that gets ignored). Both are pinned by tests.
  */
 
+import { WAIT_AGENT_HINT } from './role-line.mjs'
+
 /** Unit conversion kept explicit so the threshold is never mistaken for bytes or KB. */
 export const BYTES_PER_MB = 1024 * 1024
 
@@ -128,7 +130,10 @@ export function describeRotationNotice({
     ? '下一步：评估安全点 → 征求 owner 批准 → 执行轮换脚本（批准是唯一的人工环节）。'
     : '下一步：评估安全点 → 征求 owner 批准 → 执行下面的命令；若本机未安装该技能，先装 dsh-mesh-skills，装不上再报告 owner。不要假装已轮换。'
 
-  return `[轮换提醒] ${label}（${sessionId}${rolePart}）日志 ${logMB}MB ≥ 阈值 ${thresholdMB}MB${agePart}${repeat}。${evidence}${nextStep}${adviceLine}`
+  // The last line is the same hint every notice carries: the receipt of whatever this reminder makes
+  // the reader start arrives as its own turn, and `wait_agent` cannot see it. The command line above
+  // it stays the tail the reader is meant to execute, so the hint goes after it, not before.
+  return `[轮换提醒] ${label}（${sessionId}${rolePart}）日志 ${logMB}MB ≥ 阈值 ${thresholdMB}MB${agePart}${repeat}。${evidence}${nextStep}${adviceLine}\n${WAIT_AGENT_HINT}`
 }
 
 function round1(value) {

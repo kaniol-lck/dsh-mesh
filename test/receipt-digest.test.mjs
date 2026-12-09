@@ -9,6 +9,7 @@ import { test } from 'node:test'
 import assert from 'node:assert/strict'
 
 import { buildReceiptDigestText, isReceiptDigestCandidate, receiptBackoffMs } from '../plugins/mesh-waker/lib/receipt-digest.mjs'
+import { WAIT_AGENT_HINT } from '../plugins/mesh-waker/lib/role-line.mjs'
 
 const REPO = path.join(import.meta.dirname, '..')
 const ENTRY = path.join(REPO, 'plugins', 'mesh-waker', 'index.js')
@@ -210,7 +211,11 @@ test('receiptDigest on: an idle requester gets one merged notice for three recei
     const prompts = h.requesterPrompts()
     assert.equal(prompts.length, 1)
     const text = prompts[0].content[0].text
-    assert.match(text, /^\[RECEIPT-DIGEST\] 3 条任务已完成（未签收）/)
+    // The notice is injected like any other delivery, so it opens with the role line and only then
+    // the digest body (the workspace resolves in this harness, so the line is present).
+    assert.match(text, /^\[角色\] workspace=inbox role=member primary=unknown。/)
+    assert.match(text, /\n\[RECEIPT-DIGEST\] 3 条任务已完成（未签收）/)
+    assert.ok(text.endsWith(WAIT_AGENT_HINT), 'the notice closes with the wait hint')
     for (const id of ['T-d1', 'T-d2', 'T-d3']) assert.match(text, new RegExp(`- ${id} `))
     for (const id of ['T-d1', 'T-d2', 'T-d3']) {
       const row = await h.request(h.base, `/mesh/tasks/${id}`)
@@ -441,6 +446,9 @@ test('buildReceiptDigestText contract', () => {
       '- T-1 completed（mesh · ops）22s',
       '- T-2 error（mesh · ops）500ms',
       "明细/正文：mesh_tasks({status:'unacked'}) → 看完用 mesh_ack({ids:[...]})",
+      // Same closing hint as the task digest (lib/role-line.mjs): the rest of a batch arrives as its
+      // own turn, and `wait_agent` cannot see it.
+      WAIT_AGENT_HINT,
     ].join('\n'),
   )
 })

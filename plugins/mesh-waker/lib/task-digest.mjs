@@ -6,6 +6,7 @@
  */
 
 import { isQueuedTaskId } from './digest-queue.mjs'
+import { WAIT_AGENT_HINT } from './role-line.mjs'
 
 export const DIGEST_MAX_NOTIFY = 2
 /** Backoff before the *next* digest: after the 1st = 10 min, after the 2nd = 30 min. */
@@ -82,6 +83,9 @@ export function buildDigestText(rows, { reminder = false } = {}) {
     // waker cannot retract a message already in the host queue, so the text must invalidate
     // itself: verify, do not trust the list.
     '先核对再动作：上面每一条都以 mesh_tasks 的当前状态为准；已结算/已取消的直接忽略并说明，不要签收已不存在的任务。',
+    // A digest reads like "work is coming": the next thing a reader is tempted to do is wait for it
+    // in this turn. The receipts arrive as their own turns, and `wait_agent` cannot see them.
+    WAIT_AGENT_HINT,
   ].join('\n')
 }
 

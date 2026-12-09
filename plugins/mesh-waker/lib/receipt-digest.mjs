@@ -9,6 +9,7 @@
  */
 
 import { isQueuedTaskId } from './digest-queue.mjs'
+import { WAIT_AGENT_HINT } from './role-line.mjs'
 
 export const RECEIPT_DIGEST_MAX_NOTIFY = 2
 /** Backoff before the *next* reminder: after the 1st = 10 min, after the 2nd = 30 min. */
@@ -75,5 +76,8 @@ export function buildReceiptDigestText(rows, { reminder = false } = {}) {
     ...(reminder ? ['（重提：下面这些回执已在上一轮通知里列出、仍未被签收；不是新的完成事件。）'] : []),
     ...lines,
     "明细/正文：mesh_tasks({status:'unacked'}) → 看完用 mesh_ack({ids:[...]})",
+    // Same reason as the task digest: a merged receipt notice is the moment a dispatcher is most
+    // tempted to wait for the rest of its batch inside this turn.
+    WAIT_AGENT_HINT,
   ].join('\n')
 }

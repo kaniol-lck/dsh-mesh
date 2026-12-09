@@ -26,6 +26,7 @@ import { test } from 'node:test'
 import assert from 'node:assert/strict'
 
 import { CANONICAL_ROTATION_COMMAND } from '../plugins/mesh-waker/lib/rotation-watchdog.mjs'
+import { WAIT_AGENT_HINT } from '../plugins/mesh-waker/lib/role-line.mjs'
 
 const REPO = path.join(import.meta.dirname, '..')
 const ENTRY = path.join(REPO, 'plugins', 'mesh-waker', 'index.js')
@@ -589,7 +590,10 @@ test('rotation: the notice names no repo-internal path or command', async () => 
   // relative path. This is the mechanical version of "one entry, valid in every workspace".
   const commands = [...text.matchAll(/\bnode\s+(\S+)/g)].map((match) => match[1])
   assert.deepEqual(commands, ['~/.dsh/skills/worklog/scripts/rotate-session.mjs'])
-  assert.equal(text.trim().endsWith(CANONICAL_ROTATION_COMMAND), true)
+  // The command is still the executable line; the notice's last line is the wait hint that follows
+  // it (lib/role-line.mjs), which is why this is "the line before the last" rather than "the tail".
+  assert.equal(text.includes(`\n${CANONICAL_ROTATION_COMMAND}\n`), true)
+  assert.equal(text.endsWith(WAIT_AGENT_HINT), true)
 
   // And it still says the two things that make it trustworthy: what it measured, and that it did
   // not rotate anything.
@@ -622,7 +626,8 @@ test('rotation: the notice states the current policy and never the superseded on
   // the branch still ends with an executable entry instead of "report that you cannot rotate".
   assert.match(text, /下一步：评估安全点 → 征求 owner 批准 → 执行下面的命令/)
   assert.match(text, /不要假装已轮换/)
-  assert.equal(text.trim().endsWith(CANONICAL_ROTATION_COMMAND), true)
+  assert.equal(text.includes(`\n${CANONICAL_ROTATION_COMMAND}\n`), true)
+  assert.equal(text.endsWith(WAIT_AGENT_HINT), true)
   // The superseded policy, in the phrasings the old text used.
   assert.doesNotMatch(text, /不自动轮换/)
   assert.doesNotMatch(text, /仍人工执行/)
@@ -639,21 +644,22 @@ test('rotation: the advice line falls back to the installed entry and is appende
   // (it may not exist there), but it must not be silent either — the floor is the installed entry.
   const plain = describeRotationNotice(base)
   assert.equal(plain.includes('rotation-copilot'), false)
-  assert.equal(plain.trim().endsWith(CANONICAL_ROTATION_COMMAND), true, `unexpected tail: ${plain.slice(-60)}`)
+  assert.equal(plain.includes(`\n${CANONICAL_ROTATION_COMMAND}\n`), true, `unexpected tail: ${plain.slice(-60)}`)
 
   // Whitespace-only counts as empty: an accidentally blank config must not add a blank line. The
   // installed entry is the only command line, exactly once.
   const blank = describeRotationNotice({ ...base, advice: '   ' })
   assert.equal(blank, plain)
   assert.equal(describeRotationNotice({ ...base, advice: null }), plain)
-  assert.equal(plain.split('\n').length, 2, 'one command line, no blank ones')
+  assert.equal(plain.split('\n').length, 3, 'one command line, no blank ones, and the closing hint')
 
   // Non-empty: appended on its own line, byte-for-byte as given (no rewriting, no prefixing), and
   // it REPLACES the fallback rather than stacking on top of it.
   const advice = 'node some/local/tool.mjs --apply   # 本机专用'
   const withAdvice = describeRotationNotice({ ...base, advice })
-  assert.equal(withAdvice.endsWith(`\n${advice}`), true, 'the advice must be appended verbatim on its own line')
-  assert.equal(withAdvice.split('\n').length, 2)
+  assert.equal(withAdvice.includes(`\n${advice}\n`), true, 'the advice must be appended verbatim on its own line')
+  assert.equal(withAdvice.split('\n').length, 3)
+  assert.equal(withAdvice.endsWith(WAIT_AGENT_HINT), true, 'the hint always closes the notice')
   assert.match(withAdvice, /本机专用/)
   assert.equal(withAdvice.includes(CANONICAL_ROTATION_COMMAND), false, 'the configured command wins outright')
 })
@@ -677,8 +683,10 @@ test('rotation: the configured advice reaches the delivered notice', async () =>
     const text = notice.text ?? JSON.stringify(notice)
     assert.match(text, /node \.\/run-rotation\.mjs --apply/)
     assert.match(text, /不要假装已轮换/)
-    assert.equal(noticeBody(notice).trim().endsWith('node ./run-rotation.mjs --apply'), true, 'the configured command is the last line')
+    assert.equal(noticeBody(notice).includes('\nnode ./run-rotation.mjs --apply\n'), true, 'the configured command sits on its own line')
     assert.equal(text.includes(CANONICAL_ROTATION_COMMAND), false, 'and it is not stacked on the fallback')
+    // The command is the line to execute; the closing hint is the line after it (lib/role-line.mjs).
+    assert.equal(noticeBody(notice).trim().endsWith(WAIT_AGENT_HINT), true, 'the notice closes with the wait hint')
   } finally {
     h.close()
   }
@@ -699,7 +707,9 @@ test('rotation: with no advice configured the delivered notice carries the insta
     const text = notice.text ?? JSON.stringify(notice)
     // The default deployment supplies no command; waker must not reach for a workspace-local shell
     // (this workspace has none) — it names the installed entry, which is the same file everywhere.
-    assert.equal(noticeBody(notice).trim().endsWith(CANONICAL_ROTATION_COMMAND), true)
+    assert.equal(noticeBody(notice).trim().endsWith(CANONICAL_ROTATION_COMMAND), false, 'the closing line is the wait hint')
+    assert.equal(noticeBody(notice).trim().endsWith(WAIT_AGENT_HINT), true, 'and the installed entry is the line above it')
+    assert.equal(noticeBody(notice).includes(`\n${CANONICAL_ROTATION_COMMAND}\n`), true)
     assert.doesNotMatch(text, /\.worklog/i)
   } finally {
     h.close()

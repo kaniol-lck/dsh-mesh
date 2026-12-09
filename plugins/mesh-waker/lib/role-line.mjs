@@ -11,9 +11,16 @@
 //     comes back as a new turn, so the wait just burns the turn (20 minutes of `{timedOut:true}`
 //     in one session).
 //
-// The fix is a line at the top of every injected task, built from the workspace registry — never
+// The fix is a line at the top of every injection — a dispatched task, a digest, a receipt notice,
+// a rotation reminder, a wake, a session's first prompt — built from the workspace registry, never
 // from a session title (display text, user-renamable). A workspace that cannot be resolved yields
 // the empty string: guessing which layer a session is on is exactly the failure being fixed.
+//
+// "Every" is load-bearing. It was true only of `mesh_dispatch` and `POST /mesh/inject` while seven
+// other delivery points injected bare text; a coordinator received a `[轮换提醒]` with no role line
+// and immediately did the thing the line exists to prevent. So the module no longer offers a formatter
+// each site may or may not call: the transport (`promptWithResume`) has exactly one caller
+// (`deliverText` in index.js), and `test/role-line-coverage.test.mjs` fails on a new bare call.
 
 /**
  * Collapse whitespace so a registry value can never break the one-line format.
@@ -64,9 +71,9 @@ export function buildRoleLine({ role, workspace, isPrimaryRouter, primaryRouterS
 /**
  * Put the role line in front of the task body (and of the optional role card).
  *
- * One implementation for both injection points (`mesh_dispatch` and `POST /mesh/inject`), so a
- * caller cannot end up with a role line that is formatted differently per transport. A missing
- * role line leaves the text byte-for-byte unchanged.
+ * One implementation for every delivery point (dispatch, inject, digest, receipt notice, rotation
+ * reminder, wake, session creation), so a caller cannot end up with a role line that is formatted
+ * differently per transport. A missing role line leaves the text byte-for-byte unchanged.
  *
  * @param {{ roleLine?: string, text?: string, roleCardText?: string }} input
  * @returns {string}
@@ -77,3 +84,38 @@ export function composeTaskText({ roleLine, text, roleCardText = '' } = {}) {
   const line = String(roleLine ?? '').trimEnd()
   return line ? `${line}\n${body}${card}` : `${body}${card}`
 }
+
+/**
+ * Same rule for multi-part content (a text part plus an attachment): the role line rides in front
+ * of the first text part, and a file part can never end up before it.
+ *
+ * The input array is never mutated: the caller keeps the parts it built, and a delivery that is
+ * retried or logged later does not silently grow a second role line.
+ *
+ * @param {{ roleLine?: string, parts?: Array<object> }} input
+ * @returns {Array<object>}
+ */
+export function composePartsWithRoleLine({ roleLine, parts } = {}) {
+  const list = Array.isArray(parts) ? parts : []
+  const line = String(roleLine ?? '').trimEnd()
+  if (!line) return list
+  const index = list.findIndex((part) => part?.type === 'text')
+  if (index < 0) return [{ type: 'text', text: line }, ...list]
+  const copy = list.slice()
+  copy[index] = { ...copy[index], text: `${line}\n${copy[index].text ?? ''}` }
+  return copy
+}
+
+/**
+ * The sentence every *notification* (as opposed to a task) must carry.
+ *
+ * A receipt, a digest or a rotation reminder arrives as its own turn. The dispatcher's own system
+ * prompt says it is a root agent, and `wait_agent` looks like "wait for the work I just dispatched"
+ * — but it only ever receives input from subagents **this** session spawned. So the reader waits
+ * in-turn for something that can only arrive in a new turn, and burns the turn (observed: 20 minutes
+ * of `{timedOut:true}`, and a coordinator doing it right after a rotation reminder that said nothing
+ * about it). The role line already states this for a primary that dispatches; a notice may reach a
+ * worker, a member or a session that never dispatched at all, so it says it too.
+ */
+export const WAIT_AGENT_HINT =
+  '回执/后续会以新回合进来；不要用 wait_agent 等它（它只等本会话自己派生的 subagent）。'

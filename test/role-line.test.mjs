@@ -71,16 +71,16 @@ test('no role line leaves the existing text byte-for-byte unchanged', () => {
   assert.equal(composeTaskText({ text: 'abc' }), 'abc')
 })
 
-test('both injection points compose the line instead of concatenating the body by hand', () => {
+test('both injection points deliver through the single door, and the line still comes first', () => {
   const index = readFileSync(new URL('../plugins/mesh-waker/index.js', import.meta.url), 'utf8')
   assert.match(index, /function roleLineFor\(/, 'the line is built from the workspace registry')
-  assert.match(index, /roleLineFor\(session\.id, targetCwd\)/, 'mesh_dispatch resolves the target workspace')
-  assert.match(index, /roleLineFor\(target\.id, target\.cwd/, '/mesh/inject resolves the target workspace')
+  assert.match(index, /async function deliverText\(/, 'one door composes the line for every delivery')
+  // mesh_dispatch and /mesh/inject hand their body to the same door, so a caller cannot tell which
+  // transport delivered the task by reading the text.
+  assert.equal(index.match(/await deliverText\(session\.id, deliveredText, \{/g)?.length, 1)
+  assert.equal(index.match(/await deliverText\(target\.id, deliveredText, \{/g)?.length, 1)
   // The role line must come FIRST: a body-then-line concatenation is the bug this replaces.
-  assert.equal(
-    index.match(/composeTaskText\(\{ roleLine, text: deliveredText, roleCardText:/g)?.length,
-    2,
-    'both delivery paths (mesh_dispatch and /mesh/inject) must compose role line + body + card',
-  )
   assert.ok(!index.includes('deliveredText + roleCardText'), 'no hand-made concatenation may survive')
+  // Coverage of the other delivery paths (digest, receipt, rotation reminder, wake, ...) is pinned
+  // mechanically in role-line-coverage.test.mjs.
 })

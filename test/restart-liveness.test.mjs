@@ -350,7 +350,7 @@ test('restart: a failing session probe judges nothing and says so', async () => 
       throw new Error('session index unreadable')
     },
     resolveLocalSession: () => ({ id: REQ }),
-    promptWithResume: async () => {},
+    deliverText: async () => {},
     receiptDigest: { enabled: false },
     receiptBody: () => 'body',
     writeReceiptFile: () => {},
@@ -384,7 +384,7 @@ function makeStubFlow({ sessions, rows, logs = [], receipts = [] }) {
         fileLog: (line) => logs.push(line),
         listLocalSessions: () => sessions,
         resolveLocalSession: () => ({ id: REQ }),
-        promptWithResume: async () => {},
+        deliverText: async () => {},
         receiptDigest: { enabled: false },
         receiptBody: () => 'body',
         writeReceiptFile: (receipt) => receipts.push(receipt),

@@ -10,6 +10,7 @@ import { test } from 'node:test'
 import assert from 'node:assert/strict'
 
 import { buildDigestText, digestBackoffMs, isDigestCandidate, keepOpenRows } from '../plugins/mesh-waker/lib/task-digest.mjs'
+import { WAIT_AGENT_HINT } from '../plugins/mesh-waker/lib/role-line.mjs'
 
 const REPO = path.join(import.meta.dirname, '..')
 const ENTRY = path.join(REPO, 'plugins', 'mesh-waker', 'index.js')
@@ -643,6 +644,9 @@ test('buildDigestText contract', () => {
       // say so, because the waker cannot retract it (2026-12-02: a digest arrived asking to ack a
       // task that had been cancelled 8 seconds after the digest was queued).
       '先核对再动作：上面每一条都以 mesh_tasks 的当前状态为准；已结算/已取消的直接忽略并说明，不要签收已不存在的任务。',
+      // The bodies carry the same closing hint as every notice: a receipt is a new turn, and
+      // `wait_agent` only sees subagents this session spawned (lib/role-line.mjs).
+      WAIT_AGENT_HINT,
     ].join('\n'),
   )
 })

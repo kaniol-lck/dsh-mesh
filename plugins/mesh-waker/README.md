@@ -287,6 +287,35 @@ curl.exe -X POST http://127.0.0.1:8795/mesh/coordinator/heartbeat -d '{"session"
 
 - 值为路径时相对**目标会话 cwd** 解析（worker 的 cwd 就是仓库，`.worklog/roles/docs.md` 直接命中）；读不到记 `role-card missing role=… path=…`，**不报错、不阻断投递**。
 - 成功记 `role-card injected role=… session=… source=registry slug=… chars=…`；未配置、目标未登记为 worker、或内容为空时 prompt **逐字不变**（默认 `{}` 零行为变化）。
+- 角色卡永远**排在最后**：前面是 `[角色]` 行、任务头、正文。
+
+### `[角色]` 行覆盖所有投递路径（未发布）
+
+注入正文第一行的 `[角色]` 行（`lib/role-line.mjs`）曾经只覆盖 `mesh_dispatch` 与 `POST /mesh/inject` 两条路径，其余投递点（轮换提醒、task digest、receipt digest、回执通知、wake、会话创建首 prompt、绑定补投、跨机任务投递）都是裸文本。后果不是少一行提示：协调会话收到一条没有角色行的 `[轮换提醒]` 后，当场用 `wait_agent` 等回执（它只接收本会话自己派生的 subagent 输入），把回合耗在等一个永远不会在本回合到达的东西上。
+
+现在是**单一投递入口**：
+
+| 层 | 谁 | 规矩 |
+|---|---|---|
+| 传输 | `promptWithResume(sessionId, content, mode)` | 只允许被 `deliverText()` 调用（唯一例外见下） |
+| 投递 | `deliverText(sessionId, text, { parts, cwd, roleCardText, mode })` | 拼 `roleLineFor()` 的 `[角色]` 行（多段 content 时拼在第一个 text part 之前），再交给传输 |
+| 子系统 | `lib/*.mjs`（如 `receipt-flow.mjs`） | 通过 `deps.deliverText` 投递，**不认识**传输层名字 |
+
+- **唯一豁免**：工作区锁释放后的补投（`flushWaitingTasks`）。那段文本在挂起时已由 `composeTaskText()` 拼好 `[角色]` 行，再走 `deliverText()` 会多出一行；豁免在 `test/role-line-coverage.test.mjs` 的 `TRANSPORT_WHITELIST` 里带理由登记。
+- **机械校验**：`test/role-line-coverage.test.mjs` 扫 `plugins/mesh-waker/index.js` 源码，任何不在 `deliverText` 内、又不在白名单里的 `promptWithResume(` 调用都会**让测试变红**；白名单里过期的条目同样变红（避免死豁免遮住下一条裸调用）。`lib/*.mjs` 里出现传输层名字同样变红。
+- **实跑校验**：同一测试文件驱动真实路径（`mesh_dispatch`、digest、轮换提醒、会话创建），断言**投递出去的正文以 `[角色] ` 开头**。
+- **为什么不是「记得加」**：这个保证曾经是一句记忆，而记忆是错的。现在它是「传输层只有一个调用者」这个结构性质 —— 新投递点想绕过它，不是忘记一行文案，而是必须改掉一个会让测试变红的调用。
+- 工作区解析不出来时仍返回空串（记 `role-line skipped … reason=…`），正文逐字不变：一行装饰文案不该有能力阻断投递。
+
+### 通知类正文末尾的「不要 wait_agent」（未发布）
+
+轮换提醒、task digest、receipt digest 的正文末尾统一补一句常量 `WAIT_AGENT_HINT`（`lib/role-line.mjs`）：
+
+```text
+回执/后续会以新回合进来；不要用 wait_agent 等它（它只等本会话自己派生的 subagent）。
+```
+
+判据与投递时机**未变**（轮换冷却、digest 退避、签收标记都照旧），只是把「回执不在本回合」写进了正文末尾 —— 与 `[角色]` 行里 primary 那句是同一件事，因为通知的读者可能是 worker 或 member，也可能从没派过单。
 
 ### 两套签收标记（T-476，未发布）
 

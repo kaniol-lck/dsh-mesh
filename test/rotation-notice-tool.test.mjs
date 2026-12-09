@@ -17,6 +17,7 @@ import { test } from 'node:test'
 import assert from 'node:assert/strict'
 
 import { CANONICAL_ROTATION_COMMAND, describeRotationNotice } from '../plugins/mesh-waker/lib/rotation-watchdog.mjs'
+import { WAIT_AGENT_HINT } from '../plugins/mesh-waker/lib/role-line.mjs'
 
 const BASE = { sessionId: 'session-x', role: 'worker:waker', logMB: 9.3, thresholdMB: 8 }
 
@@ -26,9 +27,10 @@ test('rotation notice: with a tool, it names the command and permits execution',
 
   assert.match(text, /本工作区自带的轮换工具/)
   assert.match(text, /执行轮换脚本（批准是唯一的人工环节）/)
-  // The command itself is present, on its own line.
+  // The command itself is present, on its own line, and the notice closes with the wait hint.
   assert.ok(text.includes(command), 'the detected command must appear in the notice')
-  assert.equal(text.endsWith(`\n${command}`), true)
+  assert.equal(text.includes(`\n${command}\n`), true)
+  assert.equal(text.endsWith(WAIT_AGENT_HINT), true)
   // And the "no script" wording must NOT appear: the two shapes are exclusive.
   assert.doesNotMatch(text, /无轮换脚本|未见.*轮换脚本|无从获取/)
 })
@@ -44,9 +46,11 @@ test('rotation notice: without a workspace tool, it says so and still gives the 
   assert.doesNotMatch(text, /执行轮换脚本/)
   // T-mxg9ksv3: silence was the *other* failure mode. "No shell in this workspace" is not "this
   // machine cannot rotate" — the executor always lives in the skill package once installed, so the
-  // notice ends with that path instead of telling the reader to give up.
-  assert.equal(text.trim().endsWith(CANONICAL_ROTATION_COMMAND), true, `unexpected tail: ${text.slice(-80)}`)
-  assert.equal(text.split('\n').length, 2, 'the fallback command sits on its own line')
+  // notice names that path on its own line instead of telling the reader to give up. The last line
+  // is the closing wait hint every notice carries (lib/role-line.mjs).
+  assert.equal(text.includes(`\n${CANONICAL_ROTATION_COMMAND}\n`), true, `unexpected tail: ${text.slice(-80)}`)
+  assert.equal(text.endsWith(WAIT_AGENT_HINT), true)
+  assert.equal(text.split('\n').length, 3, 'the fallback command and the hint sit on their own lines')
 })
 
 test('rotation notice: a missing `tool` argument behaves like unavailable', () => {
@@ -70,7 +74,7 @@ test('rotation notice: configured advice wins over the detected command', () => 
   })
   assert.ok(text.includes(configured), 'the configured advice must be the one offered')
   assert.equal(text.includes('node .worklog/bin/rotate-session.mjs'), false)
-  assert.equal(text.endsWith(`\n${configured}`), true)
+  assert.equal(text.includes(`\n${configured}\n`), true)
 })
 
 test('rotation notice: evidence and its limitation are always stated', () => {

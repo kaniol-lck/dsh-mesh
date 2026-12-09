@@ -27,7 +27,7 @@ import { zstdDecompressSync } from 'node:zlib'
 
 // ── Pure helpers moved to lib/ (T-292); re-exported below so external imports are stable.
 import { truncateText, truncateUtf8, previewText, inlineBodyText, humanDuration, durationToMs, cleanTaskSubject, resolveTaskSubject, messageText } from './lib/text.mjs'
-import { buildRoleLine, composeTaskText } from './lib/role-line.mjs'
+import { buildRoleLine, composeTaskText, composePartsWithRoleLine } from './lib/role-line.mjs'
 import { classifyTurnEnd, buildReceipt, receiptNoticeText, deriveLivenessState, buildBatchReceipt } from './lib/receipt.mjs'
 import { MESH_DISPATCH_TOOL, MESH_ASK_TOOL, DISPATCH_OUTPUT, ASK_OUTPUT, MESH_COMPLETE_TOOL, COMPLETE_OUTPUT, MESH_THREAD_TOOL, THREAD_OUTPUT, MESH_REBIND_TOOL, REBIND_OUTPUT, MESH_CANCEL_TOOL, CANCEL_OUTPUT, MESH_LOCK_TOOL, LOCK_OUTPUT, MESH_TASKS_TOOL, TASKS_OUTPUT, MESH_ACK_TOOL, ACK_OUTPUT, MESH_SESSIONS_TOOL, SESSIONS_OUTPUT, validateToolSchema, buildDispatchMeta } from './lib/tools.mjs'
 import { hubConsoleUrlFor, SESSION_PAGE_DEFAULT, SESSION_PAGE_MAX, paginateSessions, selectLocalSessions, normalizeThread, withTaskHeader, ROLE_UNRECOGNIZED_MAX } from './lib/session.mjs'
@@ -53,7 +53,7 @@ import { normalizeCoordinators, coordinatorsView, expireCoordinators, syncPrimar
 
 // Re-export the same symbols from lib/ so `import ... from index.js` keeps working.
 export { truncateText, truncateUtf8, previewText, inlineBodyText, humanDuration, durationToMs, cleanTaskSubject, resolveTaskSubject, messageText } from './lib/text.mjs'
-export { buildRoleLine, composeTaskText } from './lib/role-line.mjs'
+export { buildRoleLine, composeTaskText, composePartsWithRoleLine, WAIT_AGENT_HINT } from './lib/role-line.mjs'
 export { classifyTurnEnd, buildReceipt, receiptNoticeText, deriveLivenessState, buildBatchReceipt } from './lib/receipt.mjs'
 export { MESH_DISPATCH_TOOL, MESH_ASK_TOOL, DISPATCH_OUTPUT, ASK_OUTPUT, MESH_COMPLETE_TOOL, COMPLETE_OUTPUT, MESH_THREAD_TOOL, THREAD_OUTPUT, MESH_REBIND_TOOL, REBIND_OUTPUT, MESH_CANCEL_TOOL, CANCEL_OUTPUT, MESH_LOCK_TOOL, LOCK_OUTPUT, MESH_TASKS_TOOL, TASKS_OUTPUT, MESH_ACK_TOOL, ACK_OUTPUT, MESH_SESSIONS_TOOL, SESSIONS_OUTPUT, validateToolSchema, buildDispatchMeta } from './lib/tools.mjs'
 export { hubConsoleUrlFor, SESSION_PAGE_DEFAULT, SESSION_PAGE_MAX, paginateSessions, selectLocalSessions, normalizeThread, withTaskHeader, ROLE_NAMES, ROLE_UNRECOGNIZED_MAX } from './lib/session.mjs'
@@ -3121,6 +3121,37 @@ export function apply(ctx, config) {
     }
   }
 
+  /**
+   * THE delivery door: every human-readable injection goes through here, and `promptWithResume` is
+   * called from nowhere else (pinned by `test/role-line-coverage.test.mjs`).
+   *
+   * Why a single door rather than "remember to prepend the line": the role line was implemented at
+   * the two dispatch transports and forgotten at seven other delivery points — digest, receipt
+   * digest, receipt notice, rotation reminder, wake, conversation backfill, session creation. The
+   * guarantee was a memory, and it was false. Making the transport reachable only from here turns
+   * it into a property of the code: a new delivery point gets the line by existing, and a new bare
+   * `promptWithResume(` call turns a test red instead of shipping.
+   *
+   * The line is still best-effort by design: an unresolvable workspace yields '' and the text goes
+   * out byte-for-byte unchanged (`roleLineFor` logs the reason). A cosmetic line must never be able
+   * to block a delivery.
+   *
+   * @param {string} sessionId recipient
+   * @param {string} text task/notice body (ignored when `parts` is given)
+   * @param {{ parts?: Array<object>|null, cwd?: string|null, roleCardText?: string, mode?: 'queue'|'steer' }} options
+   *   `parts` is multi-part content (text + attachment); the role line still goes in front of the
+   *   first text part. `cwd` is the workspace hint for a session created moments ago. `roleCardText`
+   *   is the role card already rendered by the caller (dispatch paths only).
+   */
+  async function deliverText(sessionId, text, { parts = null, cwd = null, roleCardText: cardText = '', mode = 'queue' } = {}) {
+    const roleLine = roleLineFor(sessionId, cwd)
+    if (Array.isArray(parts)) {
+      await promptWithResume(sessionId, composePartsWithRoleLine({ roleLine, parts }), mode)
+      return
+    }
+    await promptWithResume(sessionId, composeTaskText({ roleLine, text, roleCardText: cardText }), mode)
+  }
+
   /** Apply the local trust tier as a real per-session permission preset. */
   function applyTrustPolicy(sessionId, trust) {
     const name = c.permissionPresetByTrust?.[trust]
@@ -3350,7 +3381,8 @@ export function apply(ctx, config) {
       `请把它们当作本会话已有的上下文，不要重复提问：\n\n` +
       lines.join('\n\n') +
       `\n\n如需回复，按 mesh 约定带 conversation:"${conversation}"。`
-    await promptWithResume(sessionId, text, 'queue')
+    // A backfill is the first thing a freshly bound session reads; it must say which layer it is on.
+    await deliverText(sessionId, text)
     fileLog(`backfilled ${messages.length} message(s) of ${conversation} into ${sessionId}`)
     return messages.length
   }
@@ -3666,7 +3698,7 @@ export function apply(ctx, config) {
         if (wanted === 'branch') {
           const branch = await ensureBranchSession(conversation, entry, meta, target)
           applyTrustPolicy(branch, trustFor(meta.sender))
-          await promptWithResume(branch, built.parts, 'queue')
+          await deliverText(branch, '', { parts: built.parts })
           await markRead(messages)
           entry.wakes = (entry.wakes ?? 0) + 1
           entry.createdAt = entry.createdAt || Date.now()
@@ -3677,7 +3709,7 @@ export function apply(ctx, config) {
           fileLog(`conversation=${conversation} target=${branch} reason=${via} messages=${messages.length} mode=branch`)
           return { outcome: 'delivered', target: branch, mode: 'branch' }
         }
-        await promptWithResume(target, built.parts, mode)
+        await deliverText(target, '', { parts: built.parts, mode })
         await markRead(messages)
         entry.wakes = (entry.wakes ?? 0) + 1
         entry.createdAt = entry.createdAt || Date.now()
@@ -3919,7 +3951,7 @@ export function apply(ctx, config) {
       }
       applyTrustPolicy(sessionId, trustFor(meta.sender))
       const built = await buildContent(meta, messages)
-      await promptWithResume(sessionId, built.parts)
+      await deliverText(sessionId, '', { parts: built.parts })
       await markRead(messages)
       wakes += 1
       state.wakes = wakes
@@ -4565,7 +4597,8 @@ export function apply(ctx, config) {
           tool: detectRotationTool(workspaces.workspaces?.[row.slug]?.cwd ?? c.workspacePath ?? c.sessionCwd),
         })
         try {
-          await promptWithResume(coordinatorId, text, 'queue')
+          // The reminder is a notice, not a task, but it starts a turn like one: same door, same line.
+          await deliverText(coordinatorId, text)
           cooldowns[row.sessionId] = { at: startedAt, role: row.role, logMB: verdict.logMB }
           fired += 1
           firedRows.push({ sessionId: row.sessionId, role: row.role, logMB: verdict.logMB, lastNotifiedAt: startedAt })
@@ -6175,8 +6208,8 @@ export function apply(ctx, config) {
     },
     // 按 id / 标题解析本机会话
     resolveLocalSession,
-    // 真正投递（queue / steer）
-    promptWithResume,
+    // 真正投递（queue / steer）——回执通知同样走单一投递入口，因此也带 `[角色]` 行。
+    deliverText,
     // T-467: queue-mode receipts can be merged into one notice instead of one turn each.
     receiptDigest: {
       enabled: c.receiptDigest === 'on',
@@ -6447,7 +6480,8 @@ export function apply(ctx, config) {
     const injectedAt = Date.now()
     digestInFlight.set(sessionId, injectedAt)
     try {
-      await promptWithResume(sessionId, text, 'queue')
+      // A digest is injected text too: it carries the role line like a dispatched task does.
+      await deliverText(sessionId, text)
     } catch (error) {
       digestInFlight.delete(sessionId)
       fileLog(`digest injection failed session=${sessionId}: ${error?.message ?? error}`)
@@ -6510,7 +6544,8 @@ export function apply(ctx, config) {
     const injectedAt = Date.now()
     receiptDigestInFlight.set(sessionId, injectedAt)
     try {
-      await promptWithResume(sessionId, text, 'queue')
+      // Same door as the task digest: the merged receipt notice is injected text, not a log line.
+      await deliverText(sessionId, text)
     } catch (error) {
       receiptDigestInFlight.delete(sessionId)
       fileLog(`receipt-digest injection failed session=${sessionId}: ${error?.message ?? error}`)
@@ -6735,7 +6770,8 @@ export function apply(ctx, config) {
       : task.text
     hubTaskIds.add(task.taskId)
     lifecycle.registerPendingTask(session, meta, 'queue', task.text)
-    await promptWithResume(session.id, delivered, 'queue')
+    // A hub task is a dispatched task: same body, same line, whichever transport carried it.
+    await deliverText(session.id, delivered, { cwd: session.cwd ?? null })
     fileLog(`hub task ${task.taskId} delivered to ${session.id} intent=${intent}`)
   }
 
@@ -7591,11 +7627,11 @@ export function apply(ctx, config) {
         // busy one after its next turn/end. Nothing is injected right now.
         scheduleIdleDigest(session.id)
       } else {
-        await promptWithResume(
-          session.id,
-          composeTaskText({ roleLine, text: deliveredText, roleCardText: roleCardText(session) }),
-          deliveryMode,
-        )
+        await deliverText(session.id, deliveredText, {
+          cwd: targetCwd,
+          roleCardText: roleCardText(session),
+          mode: deliveryMode,
+        })
       }
     } catch (error) {
       if (taskId) lifecycle.cancelPendingTask(taskId)
@@ -8127,6 +8163,9 @@ export function apply(ctx, config) {
         return Boolean(lock) && lock.ownerSessionId !== task.requesterSessionId
       },
       deliver: async (taskId, task, text, mode) => {
+        // Whitelisted in test/role-line-coverage.test.mjs: `text` was composed by
+        // composeTaskText() when the task was parked for the lock (deferForLock), so the role line
+        // is already the first line. Going through deliverText() here would add a second one.
         await promptWithResume(task.sessionId, text, mode)
       },
     })
@@ -9935,11 +9974,13 @@ export function apply(ctx, config) {
         const prompt = String(draft.prompt ?? '').trim()
         let prompted = false
         if (prompt) {
-          await promptWithResume(
-            sessionId,
-            prompt + roleCardText({ id: sessionId, title, cwd: workspacePath ?? null }),
-            draft.mode === 'steer' ? 'steer' : 'queue',
-          )
+          // A created session's first prompt carries the identity line (added inside
+          // promptWithResume because the host needs the session to exist first) and the role line.
+          await deliverText(sessionId, prompt, {
+            cwd: workspacePath ?? null,
+            roleCardText: roleCardText({ id: sessionId, title, cwd: workspacePath ?? null }),
+            mode: draft.mode === 'steer' ? 'steer' : 'queue',
+          })
           prompted = true
         }
         fileLog(`created local session ${sessionId} title="${title}" workspacePath=${workspacePath ?? '(default)'} prompted=${prompted}`)
@@ -10062,11 +10103,11 @@ export function apply(ctx, config) {
             // T-459/T-462: board only; notify after the debounce (idle) or the next turn/end.
             scheduleIdleDigest(target.id)
           } else {
-            await promptWithResume(
-              target.id,
-              composeTaskText({ roleLine, text: deliveredText, roleCardText: roleCardText(target) }),
+            await deliverText(target.id, deliveredText, {
+              cwd: target.cwd ?? null,
+              roleCardText: roleCardText(target),
               mode,
-            )
+            })
           }
         } catch (error) {
           if (taskId) lifecycle.cancelPendingTask(taskId)

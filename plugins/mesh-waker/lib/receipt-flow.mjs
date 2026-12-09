@@ -19,7 +19,8 @@ import { buildReceipt } from './receipt.mjs'
  *   fileLog               写 waker 日志
  *   listLocalSessions     列举本机会话（requester 推断）
  *   resolveLocalSession   按 id / 标题解析本机会话
- *   promptWithResume      真正投递（queue / steer）
+ *   deliverText           真正投递（queue / steer）；`[角色]` 行由它统一拼在最前面，本模块不碰
+ *                         传输层——回执通知和派单一样是「给人看一段话并让它开回合」
  *   receiptBody           把回执渲染成通知文本
  *   writeReceiptFile      回执落盘
  *   dirForRow             任务行 → 分层目录
@@ -319,7 +320,7 @@ export function createReceiptFlow(deps) {
       else deps.log.warn('[mesh-waker] wake delivery needs wakeSecret; delivering as queue')
     }
     try {
-      await deps.promptWithResume(targetId, text, turnMode)
+      await deps.deliverText(targetId, text, { mode: turnMode })
       deps.fileLog(`${label} delivered to ${targetId} (${mode}, mode=${turnMode})`)
       return targetId
     } catch (error) {

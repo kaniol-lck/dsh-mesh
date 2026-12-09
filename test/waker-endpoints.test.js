@@ -7337,7 +7337,7 @@ async function main() {
       fileLog: (message) => logs.push(String(message)),
       listLocalSessions: () => [],
       resolveLocalSession: () => ({ id: 'session-default' }),
-      promptWithResume: async (...args) => {
+      deliverText: async (...args) => {
         calls.push(args)
       },
       receiptBody: () => 'receipt body',
@@ -7393,7 +7393,7 @@ async function main() {
       { taskId: 'T-RF-QUEUE', status: 'completed', receiptMode: 'queue' },
       { requester: 'x', requesterSessionId: 'session-req' },
     )
-    const queueMode = calls.length === 1 && calls[0][0] === 'session-req' && calls[0][1] === 'receipt body' && calls[0][2] === 'queue'
+    const queueMode = calls.length === 1 && calls[0][0] === 'session-req' && calls[0][1] === 'receipt body' && calls[0][2]?.mode === 'queue'
     report('receipt flow: file mode logs without injecting, queue mode delivers', fileMode && queueMode, `fileMode=${fileMode} queueMode=${queueMode}`)
   })
 
@@ -7403,8 +7403,8 @@ async function main() {
       { taskId: 'T-RF-WAKE', status: 'completed', receiptMode: 'wake' },
       { requesterSessionId: 'session-req' },
     )
-    const ok = calls.length === 1 && calls[0][2] === 'queue' && logs.some((line) => /needs wakeSecret/.test(line))
-    report('receipt flow: wake without wakeSecret warns and delivers as queue', ok, `mode=${calls[0]?.[2] ?? '-'} warned=${logs.some((line) => /needs wakeSecret/.test(line))}`)
+    const ok = calls.length === 1 && calls[0][2]?.mode === 'queue' && logs.some((line) => /needs wakeSecret/.test(line))
+    report('receipt flow: wake without wakeSecret warns and delivers as queue', ok, `mode=${calls[0]?.[2]?.mode ?? '-'} warned=${logs.some((line) => /needs wakeSecret/.test(line))}`)
   })
 
   // Static guard shared by every subsystem factory (T-318). A factory may only reach plugin
@@ -7423,6 +7423,7 @@ async function main() {
     'listLocalSessions',
     'resolveLocalSession',
     'promptWithResume',
+    'deliverText',
     'writeReceiptFile',
     'dirForRow',
     'updateTaskRow',
@@ -7672,7 +7673,7 @@ async function main() {
       fileLog: () => {},
       listLocalSessions: () => [],
       resolveLocalSession: () => ({ id: 'session-direct' }),
-      promptWithResume: async () => {},
+      deliverText: async () => {},
       receiptBody: () => 'body',
       writeReceiptFile: () => true,
       dirForRow: () => 'records',

@@ -20,6 +20,15 @@
   - 持久化走 DSH 的 `configEditor.edit`（保存后插件将重载，卡片提示已改为此文案）；Loader 没有可编辑行时仍按既有回退链落到 `~/.dsh/mesh-waker/config.json`，这三个键已加进回放白名单，重启后仍然生效。
   - `GET /mesh/status.rotationWatchdog` 新增 `mb` / `intervalMs` / `cooldownMs`（当前生效值，第一次巡检之前也有），既有字段语义不变。
   - 启动时读回的三个值会再过一遍 `resolveRotationWatchdog`：手改配置写出越界数字时按 clamp 生效，状态页显示的就是实际用的值。
+### Changed
+
+- **`[角色]` 行覆盖所有投递路径，并用静态检查钉住「不许绕过」**（T-MXGB6MG0，owner 2026-12-09 当场抓到）：此前「每次 mesh 投递的正文第一行都是 `[角色]`」这句话**不成立** —— 只有 `mesh_dispatch` 与 `POST /mesh/inject` 两条路径拼了这一行，轮换提醒、task digest、receipt digest、回执通知、wake、会话创建首 prompt、绑定补投、跨机任务投递都是裸文本。实证：一个协调会话收到没有角色行的 `[轮换提醒]` 后，当场 `wait_agent` 等回执（`Dispatched T-5. Now wait for ha to finish…`），正是角色行本来要劝阻的用法。现在：
+  - 新增 `deliverText(sessionId, text, { parts, cwd, roleCardText, mode })` 作为**唯一投递入口**：内部 `roleLineFor()` → `composeTaskText()` / `composePartsWithRoleLine()` → `promptWithResume()`；多段 content（正文 + 附件）时角色行拼在第一个 text part 之前，输入数组不被改写。
+  - 上述全部投递点改走它；`lib/receipt-flow.mjs` 的依赖名由 `promptWithResume` 改为 `deliverText`（子系统不再认识传输层名字，因此无法绕过角色行）。
+  - 唯一豁免：工作区锁释放后的补投 `flushWaitingTasks` —— 那段文本在 `deferForLock` 时已拼好角色行，再走一遍会多一行；豁免在测试里带理由登记。
+  - 新增 `test/role-line-coverage.test.mjs`：扫 `index.js` 源码，**不在 `deliverText` 内、又不在白名单里的 `promptWithResume(` 调用 → 测试红**；白名单条目失效（对应的调用已不存在）同样红；`lib/*.mjs` 出现传输层名字同样红；另有 4 条实跑用例（dispatch / digest / 轮换提醒 / 会话创建）断言**投递正文以 `[角色] ` 开头**。手工验证：把轮换提醒临时改回裸 `promptWithResume(` → 静态检查与实跑用例各红一条，恢复后全绿。
+- **通知类正文末尾补一句「不要 wait_agent」**：轮换提醒、task digest、receipt digest 的正文末尾统一追加 `WAIT_AGENT_HINT`（`lib/role-line.mjs`）：`回执/后续会以新回合进来；不要用 wait_agent 等它（它只等本会话自己派生的 subagent）。` 判据与投递时机未变（冷却、退避、签收标记照旧）；轮换提醒的「命令在最后一行」改为「命令在倒数第二行，末尾是这句提示」，相关断言同批调整（没有删断言，只改尾行口径）。
+- `plugins/mesh-waker/README.md`：新增「`[角色]` 行覆盖所有投递路径」「通知类正文末尾的『不要 wait_agent』」两节，写明传输层只有一个调用者、豁免与机械校验的入口。
 
 ### Fixed
 
