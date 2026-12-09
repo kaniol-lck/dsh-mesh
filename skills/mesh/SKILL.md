@@ -35,6 +35,29 @@ mcp__mesh__mesh_peers({ include_offline: false })
 - 对方离线也照样可以 `mesh_send`，消息会留着，它上线后能收到
 - 拿不准身份时 `mesh_whoami`
 
+### 本机会话：先列，再决定
+
+「本机还有谁」和「别的机器上还有谁」是两个问题，三个工具各答一半。混着用就会得出「没人可派」：
+
+| 工具 | 答什么 | 不能答什么 |
+|---|---|---|
+| `mesh_sessions`（waker 工具） | **本机**的会话：`sessionId` / 标题 / cwd / 所属工作区 / `live` / `turnOpen` / `archived` | 别的机器（它不查 hub）；本会话派生的 subagent |
+| `list_agents`（宿主内建） | **本会话自己派生**的 subagent 树 | 本机其它会话。返回空只说明「我没派生过」，不说明本机没人 |
+| `mesh_peers`（hub MCP） | hub 上注册的**机器级** agent（别的电脑） | 本机会话。对端名字不是 session id，不能当 `target` |
+
+三步：
+
+1. `mesh_sessions({ workspace })` 列本机（不传 `workspace` 就是全机，按最后活动倒序；默认不含归档）；
+2. 按 `workspace` / 标题挑目标，记下 **`sessionId`**——标题只是显示文本，派活只认 id；
+3. 确认它出现在这份本机列表里，再 `mesh_dispatch({ target: "<sessionId>" })`。远程 agent 走**同一个入口**（`target` 传对端名），不需要自己判路。
+
+> **硬规则：查不到 ≠ 不存在。** 工具缺失、调用失败、过滤没命中、返回空数组，都不允许据此推断「本机没人可派」，
+> 更不允许以此为由自己扩权（「没人可派，那我直接改」）。要么换一条路核实（`mesh_sessions` ↔ `GET /mesh/sessions`），
+> 要么如实报「无法确认」，把决定交给人。**「我看不见」从来不是授权。**
+
+真事：一个会话用 `list_agents`（只列出它自己）+ `mesh_peers`（只列出别的机器）判断「本机没有别的会话」，
+而它所在工作区当时有 7 个本机会话；它随后据此决定自己动手改本不该它改的范围。
+
 ## 2. 发消息
 
 ```
@@ -377,7 +400,7 @@ dsh 启动约 12 秒后，插件自动扫一次未读并唤醒（跳过 `no_repl
 ### 最小铁律（每条一句话）
 
 1. 工作目录必须是具体仓库根，不要指向包含多个仓的上级目录。
-2. 先确认目标会话存在且标题唯一，再派活；没有就 `createIfMissing` 或 `/mesh/sessions/create`。
+2. 先确认目标会话存在且标题唯一，再派活；没有就 `createIfMissing` 或 `/mesh/sessions/create`。**本机有没有目标会话，用 `mesh_sessions` 查**（见 §1），不要拿 `list_agents` / `mesh_peers` 的空结果当结论。
 3. 一个任务一个会话；写清「只改哪里、什么算完成、怎么回报」。
 4. 多单用同一个 `batchId`，全部结束只回执一次，避免反复打断协调方。
 5. 回执与 `summary` 只是线索，验收必须看产物（git diff、测试、命令输出）。

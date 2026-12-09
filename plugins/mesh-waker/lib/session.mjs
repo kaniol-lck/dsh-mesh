@@ -37,6 +37,68 @@ export function paginateSessions(sessions, query = {}) {
   return { total: filtered.length, limit, offset, sessions: filtered.slice(offset, offset + limit) }
 }
 
+export const SESSIONS_QUERY_LIMIT_DEFAULT = 50
+
+export const SESSIONS_QUERY_LIMIT_MAX = 200
+
+/**
+ * Path identity for "is this the same workspace?" comparisons.
+ *
+ * Plain string comparison is wrong in both directions: the backslash and the forward-slash
+ * spelling name the same directory, a trailing separator is meaningless, and Windows is
+ * case-insensitive. Session cwds come from DSH logs and the query comes from a model, so the two
+ * spellings rarely agree — comparing them raw makes `mesh_sessions({workspace: '…'})` report
+ * "no sessions" while the sessions are right there. Lower-cased, slash-normalised,
+ * separator-stripped keys compare the way a person means them. (Symlinked spellings are NOT
+ * folded here: that needs a realpath call per row, and this function has to stay pure and cheap.)
+ */
+export function sessionCwdKey(value, platform = process.platform) {
+  const raw = String(value ?? '').trim()
+  if (!raw) return ''
+  const slashed = raw.replace(/[\\/]+$/, '').replace(/\\/g, '/')
+  return platform === 'win32' ? slashed.toLowerCase() : slashed
+}
+
+/**
+ * Filter + cap the local session list for the `mesh_sessions` tool (T-MXGB0XOY).
+ *
+ * Pure on purpose: the bug this tool exists for was an inference ("I cannot see any other
+ * session, so there is none, so I will do the work myself"), and the answer to an inference bug
+ * is a function that can be tested without booting a host — fixtures in, rows out.
+ *
+ * `workspace` accepts the three names a caller can actually have in hand: the registered
+ * workspace slug, an absolute cwd, or the DSH storage folder name that a previous listing
+ * showed. Anything else filters to nothing, which is reported as `total: 0` — an empty result
+ * stays visibly "this query matched nothing", never a silent "no sessions on this machine".
+ *
+ * Ordering is the caller's: the local listing already arrives newest-activity-first, and
+ * re-sorting here would hide that the cap is honest.
+ */
+export function selectLocalSessions(sessions, query = {}) {
+  const rows = Array.isArray(sessions) ? sessions : []
+  const rawLimit = query.limit === undefined || query.limit === null || query.limit === '' ? NaN : Number(query.limit)
+  const limit = Number.isFinite(rawLimit)
+    ? Math.min(SESSIONS_QUERY_LIMIT_MAX, Math.max(1, Math.trunc(rawLimit)))
+    : SESSIONS_QUERY_LIMIT_DEFAULT
+  const includeArchived = query.includeArchived === true
+  const liveFilter = typeof query.live === 'boolean' ? query.live : null
+  const wanted = String(query.workspace ?? '').trim()
+  const wantedKey = sessionCwdKey(wanted)
+  const wantedLower = wanted.toLowerCase()
+  let filtered = rows
+  if (!includeArchived) filtered = filtered.filter((session) => session?.archived !== true)
+  if (liveFilter !== null) filtered = filtered.filter((session) => Boolean(session?.live) === liveFilter)
+  if (wanted) {
+    filtered = filtered.filter((session) => {
+      const storage = String(session?.workspace ?? '').toLowerCase()
+      const slug = String(session?.workspaceSlug ?? '').toLowerCase()
+      if (storage === wantedLower || slug === wantedLower) return true
+      return Boolean(wantedKey) && sessionCwdKey(session?.cwd) === wantedKey
+    })
+  }
+  return { total: filtered.length, limit, sessions: filtered.slice(0, limit) }
+}
+
 /**
  * Thread ids group follow-up dispatches. Trimmed; max 128 UTF-8 bytes; null when empty.
  * A malformed value throws instead of silently dropping the identity.

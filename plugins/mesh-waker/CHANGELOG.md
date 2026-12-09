@@ -6,6 +6,15 @@
 
 ## [未发布]
 
+### Added
+
+- **`mesh_sessions`：让会话能「看见本机还有谁」，并堵住「查不到 = 不存在」的推论**（T-MXGB0XOY）：一个会话查 `list_agents`（只列自己派生的 subagent）与 `mesh_peers`（只列 hub 上的机器级 agent），两边都没看到同工作区的另外 6 个本机会话，于是得出「没有别人可派 → 我直接改」。两个工具都没撒谎，缺的是回答**本机**这个问题的那一个，而「看不见」被当成了「不存在」，进而被用来给自己扩权。现在：
+  - 新增工具 `mesh_sessions({workspace?, live?, includeArchived?, limit?})`：数据源是 `listLocalSessions()`（与 `GET /mesh/sessions` 同源），每行 `sessionId`/`title`/`cwd`/`workspace`/`workspaceSlug`/`live`/`turnOpen`/`archived`/`lastActivityAt`；`workspace` 同时接受注册表 slug、绝对 cwd 与 `workspace` 字段里的存储目录名（路径比较走 `sessionCwdKey()`，大小写/斜杠/尾分隔符不参与判定）；`total` 是过滤后总数、`count` 是返回行数。**永远不返回远端 agent**。
+  - **探针失败就报错，返回空列表被明确禁止**：`cachedLocalSessions()` 在异常时答 `[]`，那正是「看不见」的形状，所以这里直接 `throw`，并写明「不能据此认为本机没有别的会话」。
+  - **空结果带 `note`**：一句话说清「本次查询无结果 ≠ 本机没有别的会话」，并给出下一步（放宽过滤 / 读 REST）。
+  - `mesh_dispatch` 三条报错/提示里的 `list_local_sessions`（本机并不存在这个工具）改为指向 `mesh_sessions`。
+  - `test/mesh-sessions.test.mjs`：`selectLocalSessions()` 纯函数覆盖空过滤 / workspace 过滤（slug、cwd、存储目录名三种写法）/ live 过滤 / 含归档 / limit 夹取，另断言 `mesh_sessions` 的**输入参数与输出 schema** 都通过宿主的 JSON Schema 子集校验（T-236 那类「注册静默失败」的守卫）。
+
 ### Fixed
 
 - **digest 把同一批任务重复排进队列（「排队」与「已送达」不可区分）**（T-MXDGXPDW，虾酱 `session-cf796d04` 实测：15:45 排入一条 digest，16:03 同一任务又被排一次，`notifyCount` 1→2，GUI 里出现两条排队消息）：根因是候选筛选只看 `notifyCount < 2`，而 `notifyCount` 在 `promptWithResume(…, 'queue')` **返回时就**加一 —— queue 模式只是把消息排到宿主队尾，回合结束后才真正进入会话，于是「已排队、未消费」与「已消费」在账本上完全一样，退避重试 / `turn/end` 快路径 / watchdog last-resort 都会再拼一次。现在：

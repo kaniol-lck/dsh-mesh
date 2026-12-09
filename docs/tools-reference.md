@@ -97,6 +97,17 @@
 | `replay` | boolean |  | After binding, deliver the parked backlog for this conversation into the target and clear it. |
 | `deliverRole` | string |  | Role this conversation follows when its session dies (e.g. waker). Empty string clears it. |
 
+## `mesh_sessions`
+
+> List the sessions that live on THIS machine — the waker’s own local session list, the same source as GET /mesh/sessions. Read it before dispatching: a dispatch target is a session id, and the ids of the sessions on this box are here. The three "who is there?" tools are NOT interchangeable: mesh_sessions = local sessions on this machine (this tool); list_agents = only the subagents THIS session spawned (no subagents means "I spawned none", never "this machine has no other session"); mesh_peers = machine-level agents registered on the hub, i.e. other boxes (a peer name is not a session id). An empty result means "no session matched this query" — NOT "this machine has no other sessions" and NOT "the tool is broken": widen the filter (drop workspace/live, raise limit, includeArchived) or read GET /mesh/sessions before concluding anything. Never treat "I could not see a session" as permission to do the work yourself; if you still cannot confirm, say so instead of guessing. Rows are ordered by last activity. Remote agents are never returned.
+
+| 参数 | 类型 / 取值 | 必填 | 说明 |
+|---|---|---|---|
+| `workspace` | string |  | Filter to one workspace: a registered workspace slug, an absolute cwd, or the DSH storage folder name shown in a row’s `workspace` field (a previous listing is the easy way to get it). Omit to list every workspace on this machine. |
+| `live` | boolean |  | true = only sessions whose agent is loaded and live; false = only sessions that are not live (idle/closed). Omit for both. Archived sessions are excluded unless includeArchived is true. |
+| `includeArchived` | boolean |  | Include archived sessions (default false). |
+| `limit` | number |  | Maximum rows (1–200, default 50). `total` reports how many matched before the cap. |
+
 ## `mesh_tasks`
 
 > List tasks dispatched to this session (or an explicit session). status=unacked (default) lists tasks that are unacked and not closed, so it is the board a digest points at: open tasks plus settled tasks whose receipt is still unacked (receiptDigest); status=all lists every task of the session. Every row carries requester (the dispatcher session id — the address to reply to), requesterTitle (null when that session is gone or archived) and targetSessionId, so "who sent me this?" is answered here instead of by asking a human. include=text adds each task body, and a body whose file is gone comes back with textMissing:true instead of failing. count is the number of returned rows and unackedCount is how many of those rows are unacked — both computed from the same list.

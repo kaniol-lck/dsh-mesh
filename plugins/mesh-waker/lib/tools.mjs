@@ -514,6 +514,82 @@ export const ACK_OUTPUT = {
 }
 
 /**
+ * "Who else is on THIS machine?" (T-MXGB0XOY).
+ *
+ * The failure being fixed: a session checked `list_agents` (only its own subagents) and
+ * `mesh_peers` (machine-level hub agents), saw neither the six sibling sessions in its own
+ * workspace, and concluded "there is nobody to dispatch to, so I will just make the change
+ * myself". Both tools were honest; the gap was that nothing answered the local question, and
+ * "I could not see one" silently became "there is none" — which then justified expanding its
+ * own scope. So the boundary of all three tools is stated here, in the one place a model reads
+ * before choosing, and a filtered-empty result says what it does and does not mean.
+ */
+export const MESH_SESSIONS_TOOL = {
+  name: 'mesh_sessions',
+  description:
+    'List the sessions that live on THIS machine — the waker\u2019s own local session list, the same source as GET /mesh/sessions. ' +
+    'Read it before dispatching: a dispatch target is a session id, and the ids of the sessions on this box are here. ' +
+    'The three "who is there?" tools are NOT interchangeable: mesh_sessions = local sessions on this machine (this tool); ' +
+    'list_agents = only the subagents THIS session spawned (no subagents means "I spawned none", never "this machine has no other session"); ' +
+    'mesh_peers = machine-level agents registered on the hub, i.e. other boxes (a peer name is not a session id). ' +
+    'An empty result means "no session matched this query" — NOT "this machine has no other sessions" and NOT "the tool is broken": ' +
+    'widen the filter (drop workspace/live, raise limit, includeArchived) or read GET /mesh/sessions before concluding anything. ' +
+    'Never treat "I could not see a session" as permission to do the work yourself; if you still cannot confirm, say so instead of guessing. ' +
+    'Rows are ordered by last activity. Remote agents are never returned.',
+  parameters: {
+    workspace: {
+      type: 'string',
+      description:
+        'Filter to one workspace: a registered workspace slug, an absolute cwd, or the DSH storage folder name shown in a row\u2019s `workspace` field (a previous listing is the easy way to get it). Omit to list every workspace on this machine.',
+    },
+    live: {
+      type: 'boolean',
+      description: 'true = only sessions whose agent is loaded and live; false = only sessions that are not live (idle/closed). Omit for both. Archived sessions are excluded unless includeArchived is true.',
+    },
+    includeArchived: { type: 'boolean', description: 'Include archived sessions (default false).' },
+    limit: { type: 'number', description: 'Maximum rows (1\u2013200, default 50). `total` reports how many matched before the cap.' },
+  },
+  required: [],
+}
+
+export const SESSIONS_OUTPUT = {
+  schema: {
+    type: 'object',
+    properties: {
+      ok: { type: 'boolean' },
+      total: { type: 'number' },
+      count: { type: 'number' },
+      limit: { type: 'number' },
+      // Present only when nothing matched; it is the sentence that keeps a caller from reading
+      // an empty array as "there is nobody on this machine".
+      note: { type: 'string' },
+      sessions: {
+        type: 'array',
+        items: {
+          type: 'object',
+          properties: {
+            sessionId: { type: 'string' },
+            title: { oneOf: [{ type: 'string' }, { type: 'null' }] },
+            cwd: { oneOf: [{ type: 'string' }, { type: 'null' }] },
+            // The DSH storage folder name, exactly as GET /mesh/sessions reports it.
+            workspace: { oneOf: [{ type: 'string' }, { type: 'null' }] },
+            // The mesh registry slug for that cwd, null when the cwd is not registered.
+            workspaceSlug: { oneOf: [{ type: 'string' }, { type: 'null' }] },
+            live: { type: 'boolean' },
+            turnOpen: { type: 'boolean' },
+            archived: { type: 'boolean' },
+            lastActivityAt: { oneOf: [{ type: 'number' }, { type: 'null' }] },
+          },
+          required: ['sessionId', 'live', 'turnOpen', 'archived'],
+        },
+      },
+    },
+    required: ['ok', 'total', 'count', 'limit', 'sessions'],
+  },
+  render: (_args, value) => [{ type: 'text', text: JSON.stringify(value) }],
+}
+
+/**
  * Validate a tool output definition against the host's enforced JSON Schema subset.
  * Returns `{ ok, issues }`; this is the guard test that would have caught T-236
  * (`type: ['string','null']` is rejected by the host, not by JSON Schema).

@@ -1486,7 +1486,9 @@ async function main() {
     } catch (error) {
       message = error.message
     }
-    const ok = /createIfMissing/.test(message) && /list_local_sessions/.test(message)
+    // T-MXGB0XOY: this hint used to name `list_local_sessions`, which does not exist on this
+    // machine (and never did); it names the real tool now, so the caller can act on it.
+    const ok = /createIfMissing/.test(message) && /mesh_sessions/.test(message) && !/list_local_sessions/.test(message)
     report('mesh_dispatch: createIfMissing=false reports the option name', ok, `message=${message.slice(0, 100)}`)
   })
 
@@ -3229,6 +3231,62 @@ async function main() {
     }, 8000)
     const ok = status.json?.tools?.dispatch === true && status.json?.tools?.ask === true && status.json?.toolsError === null
     report('tools: both tools report registered on a normal host', ok, `tools=${JSON.stringify(status?.json?.tools)} toolsError=${JSON.stringify(status?.json?.toolsError)}`)
+  })
+
+  // T-MXGB0XOY: "who else is on this machine?" The incident behind this case is an inference —
+  // `list_agents` (own subagents) and `mesh_peers` (other boxes) both came back empty, so the
+  // session concluded "nobody to dispatch to, I will do it myself" while its own workspace had
+  // live siblings. This case pins the third answer end to end: the registered tool lists the
+  // local sessions, a workspace filter reaches them through the separator spelling, and an
+  // empty *match* is reported as an empty match (with a note), never as a broken tool.
+  await runCase('tools: mesh_sessions lists local sessions and marks an empty match as empty', async (boot) => {
+    const hiCwd = path.join(os.tmpdir(), 'ms-ws', 'home-intelligence')
+    const dshCwd = path.join(os.tmpdir(), 'ms-ws', 'dsh-mesh')
+    const h = await boot({
+      seedSessions: [
+        { id: 'session-ms-ha', title: 'home-intelligence · ha', workspace: 'ws-hi', cwd: hiCwd },
+        { id: 'session-ms-coord', title: 'home-intelligence · 协调', workspace: 'ws-hi', cwd: hiCwd },
+        { id: 'session-ms-dsh', title: 'L1 综合管理', workspace: 'ws-dsh', cwd: dshCwd },
+        { id: 'session-ms-gone', title: 'archived one', workspace: 'ws-hi', cwd: hiCwd },
+      ],
+      archivedIds: ['session-ms-gone'],
+    })
+    await waitFor(() => h.state.tools.some((candidate) => candidate.name === 'mesh_sessions'), 8000)
+    const tool = h.state.tools.find((candidate) => candidate.name === 'mesh_sessions')
+    const all = tool ? await tool.execute({}) : null
+    // Forward slashes on purpose: the log spells the cwd with backslashes on Windows, and a
+    // caller echoing "the path I was given" must still match.
+    const byCwd = await tool.execute({ workspace: hiCwd.replaceAll('\\', '/') })
+    const empty = await tool.execute({ workspace: 'no-such-workspace' })
+    const withArchived = await tool.execute({ includeArchived: true })
+    const listed = (all?.sessions ?? []).map((session) => session.sessionId)
+    const ok =
+      Boolean(tool) &&
+      all?.ok === true &&
+      all.total === 3 &&
+      all.count === 3 &&
+      listed.includes('session-ms-ha') &&
+      listed.includes('session-ms-dsh') &&
+      !listed.includes('session-ms-gone') &&
+      byCwd?.total === 2 &&
+      byCwd.sessions.every((session) => session.cwd === hiCwd) &&
+      empty?.total === 0 &&
+      empty.count === 0 &&
+      typeof empty.note === 'string' &&
+      empty.note.length > 0 &&
+      withArchived?.total === 4 &&
+      (all.sessions ?? []).every(
+        (session) =>
+          typeof session.sessionId === 'string' &&
+          typeof session.live === 'boolean' &&
+          typeof session.turnOpen === 'boolean' &&
+          typeof session.archived === 'boolean',
+      )
+    report(
+      'tools: mesh_sessions lists local sessions and marks an empty match as empty',
+      ok,
+      `total=${all?.total} ids=${listed.join(',')} cwdTotal=${byCwd?.total} emptyTotal=${empty?.total} note=${JSON.stringify((empty?.note ?? '').slice(0, 24))} archivedTotal=${withArchived?.total}`,
+    )
   })
 
   // 94-97. maxInlineBytes is real (safe truncation + note), and seams/limits are observable.

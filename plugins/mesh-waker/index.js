@@ -29,8 +29,8 @@ import { zstdDecompressSync } from 'node:zlib'
 import { truncateText, truncateUtf8, previewText, inlineBodyText, humanDuration, durationToMs, cleanTaskSubject, resolveTaskSubject, messageText } from './lib/text.mjs'
 import { buildRoleLine, composeTaskText } from './lib/role-line.mjs'
 import { classifyTurnEnd, buildReceipt, receiptNoticeText, deriveLivenessState, buildBatchReceipt } from './lib/receipt.mjs'
-import { MESH_DISPATCH_TOOL, MESH_ASK_TOOL, DISPATCH_OUTPUT, ASK_OUTPUT, MESH_COMPLETE_TOOL, COMPLETE_OUTPUT, MESH_THREAD_TOOL, THREAD_OUTPUT, MESH_REBIND_TOOL, REBIND_OUTPUT, MESH_CANCEL_TOOL, CANCEL_OUTPUT, MESH_LOCK_TOOL, LOCK_OUTPUT, MESH_TASKS_TOOL, TASKS_OUTPUT, MESH_ACK_TOOL, ACK_OUTPUT, validateToolSchema, buildDispatchMeta } from './lib/tools.mjs'
-import { hubConsoleUrlFor, SESSION_PAGE_DEFAULT, SESSION_PAGE_MAX, paginateSessions, normalizeThread, withTaskHeader, ROLE_UNRECOGNIZED_MAX } from './lib/session.mjs'
+import { MESH_DISPATCH_TOOL, MESH_ASK_TOOL, DISPATCH_OUTPUT, ASK_OUTPUT, MESH_COMPLETE_TOOL, COMPLETE_OUTPUT, MESH_THREAD_TOOL, THREAD_OUTPUT, MESH_REBIND_TOOL, REBIND_OUTPUT, MESH_CANCEL_TOOL, CANCEL_OUTPUT, MESH_LOCK_TOOL, LOCK_OUTPUT, MESH_TASKS_TOOL, TASKS_OUTPUT, MESH_ACK_TOOL, ACK_OUTPUT, MESH_SESSIONS_TOOL, SESSIONS_OUTPUT, validateToolSchema, buildDispatchMeta } from './lib/tools.mjs'
+import { hubConsoleUrlFor, SESSION_PAGE_DEFAULT, SESSION_PAGE_MAX, paginateSessions, selectLocalSessions, normalizeThread, withTaskHeader, ROLE_UNRECOGNIZED_MAX } from './lib/session.mjs'
 import { resolveTaskText, storeTaskText, compactTaskRows } from './lib/tasks.mjs'
 import { LOG_MAX_BYTES_DEFAULT, clampInterval, resolveUnreadWatchdog, resolveRotationWatchdog, normalizeSha } from './lib/settings.mjs'
 import { classifyRotationCandidate, describeRotationNotice, pruneCooldownLedger } from './lib/rotation-watchdog.mjs'
@@ -55,8 +55,8 @@ import { normalizeCoordinators, coordinatorsView, expireCoordinators, syncPrimar
 export { truncateText, truncateUtf8, previewText, inlineBodyText, humanDuration, durationToMs, cleanTaskSubject, resolveTaskSubject, messageText } from './lib/text.mjs'
 export { buildRoleLine, composeTaskText } from './lib/role-line.mjs'
 export { classifyTurnEnd, buildReceipt, receiptNoticeText, deriveLivenessState, buildBatchReceipt } from './lib/receipt.mjs'
-export { MESH_DISPATCH_TOOL, MESH_ASK_TOOL, DISPATCH_OUTPUT, ASK_OUTPUT, MESH_COMPLETE_TOOL, COMPLETE_OUTPUT, MESH_THREAD_TOOL, THREAD_OUTPUT, MESH_REBIND_TOOL, REBIND_OUTPUT, MESH_CANCEL_TOOL, CANCEL_OUTPUT, MESH_LOCK_TOOL, LOCK_OUTPUT, MESH_TASKS_TOOL, TASKS_OUTPUT, MESH_ACK_TOOL, ACK_OUTPUT, validateToolSchema, buildDispatchMeta } from './lib/tools.mjs'
-export { hubConsoleUrlFor, SESSION_PAGE_DEFAULT, SESSION_PAGE_MAX, paginateSessions, normalizeThread, withTaskHeader, ROLE_NAMES, ROLE_UNRECOGNIZED_MAX } from './lib/session.mjs'
+export { MESH_DISPATCH_TOOL, MESH_ASK_TOOL, DISPATCH_OUTPUT, ASK_OUTPUT, MESH_COMPLETE_TOOL, COMPLETE_OUTPUT, MESH_THREAD_TOOL, THREAD_OUTPUT, MESH_REBIND_TOOL, REBIND_OUTPUT, MESH_CANCEL_TOOL, CANCEL_OUTPUT, MESH_LOCK_TOOL, LOCK_OUTPUT, MESH_TASKS_TOOL, TASKS_OUTPUT, MESH_ACK_TOOL, ACK_OUTPUT, MESH_SESSIONS_TOOL, SESSIONS_OUTPUT, validateToolSchema, buildDispatchMeta } from './lib/tools.mjs'
+export { hubConsoleUrlFor, SESSION_PAGE_DEFAULT, SESSION_PAGE_MAX, paginateSessions, selectLocalSessions, normalizeThread, withTaskHeader, ROLE_NAMES, ROLE_UNRECOGNIZED_MAX } from './lib/session.mjs'
 export { createReceiptFlow } from './lib/receipt-flow.mjs'
 export { createThreads } from './lib/threads.mjs'
 export { createTaskRegistry } from './lib/task-registry.mjs'
@@ -2406,6 +2406,69 @@ export function apply(ctx, config) {
     }
     if (typeof row?.text === 'string') return { text: row.text, missing: false }
     return { text: '', missing: false }
+  }
+
+  /**
+   * mesh_sessions (T-MXGB0XOY): "who else is on this machine?"
+   *
+   * Answers from the local session list — the same source as `GET /mesh/sessions` — and never
+   * from the hub, so a caller cannot mistake another machine's agent for a local session.
+   *
+   * The failure this tool exists for was an inference, so two choices here are deliberate:
+   * a probe error **throws** instead of returning an empty list (`cachedLocalSessions()` answers
+   * `[]` on failure, which is exactly the shape that produced "there is nobody, so I will do it
+   * myself"), and an empty match carries a `note` saying what it does not mean.
+   */
+  function meshSessions(args = {}) {
+    let sessions
+    try {
+      sessions = listLocalSessions()
+    } catch (error) {
+      throw new Error(
+        `本机会话列表读取失败，因此不能据此认为「本机没有别的会话」：${error.message}。` +
+          '换一条路核实（GET /mesh/sessions），或如实报「无法确认」，不要自己接手本该派出去的活。',
+      )
+    }
+    // One registry read for the whole page: workspaceSlugForPath() refreshes the file per call.
+    // The slug is what a caller hands back as `workspace`, so each row has to show a reusable one.
+    const slugByCwd = new Map()
+    try {
+      refreshWorkspacesFromDisk()
+      for (const [slug, entry] of Object.entries(workspaces.workspaces ?? {})) {
+        if (!entry?.cwd) continue
+        const key = workspaceKeyPathMemo(entry.cwd)
+        if (key && !slugByCwd.has(key)) slugByCwd.set(key, slug)
+      }
+    } catch (error) {
+      fileLog(`mesh_sessions: workspace registry unavailable (${error.message}); workspaceSlug will be null`)
+    }
+    const rows = sessions.map((session) => {
+      const key = session.cwd ? workspaceKeyPathMemo(session.cwd) : ''
+      return { ...session, workspaceSlug: (key && slugByCwd.get(key)) || null }
+    })
+    const page = selectLocalSessions(rows, args)
+    const list = page.sessions.map((session) => ({
+      sessionId: session.id,
+      title: session.title ?? null,
+      cwd: session.cwd ?? null,
+      workspace: session.workspace ?? null,
+      workspaceSlug: session.workspaceSlug ?? null,
+      live: Boolean(session.live),
+      turnOpen: Boolean(session.turnOpen),
+      archived: Boolean(session.archived),
+      lastActivityAt: session.lastActivityAt ?? null,
+    }))
+    const out = { ok: true, total: page.total, count: list.length, limit: page.limit, sessions: list }
+    if (!page.total) {
+      out.note =
+        '本机没有匹配的会话——这是「本次查询无结果」，不是「本机没有别的会话」：' +
+        '去掉 workspace/live 过滤或调大 limit 再试，或直接读 GET /mesh/sessions；' +
+        '不要因为看不到会话就自己接手本该派出去的活。'
+    }
+    fileLog(
+      `mesh_sessions workspace=${String(args.workspace ?? '').trim() || '-'} live=${args.live === undefined ? '-' : Boolean(args.live)} total=${page.total} shown=${list.length}`,
+    )
+    return out
   }
 
   /** mesh_tasks: the board a digest points at (T-459). */
@@ -7354,7 +7417,7 @@ export function apply(ctx, config) {
       throw new Error(
         `requester "${explicitRequester.slice(0, 80)}" is not a session id on this machine — a title is ` +
           'display text and never addresses a session. Pass requester as a full session id ' +
-          '(GET /mesh/sessions or list_local_sessions shows them, archived ones included), or omit ' +
+          '(mesh_sessions lists the local ones, archived included, or GET /mesh/sessions), or omit ' +
           'requester to let the tool use the calling session.',
       )
     }
@@ -7387,7 +7450,7 @@ export function apply(ctx, config) {
     if (!thread && target && selfName && target === selfName) {
       throw new Error(
         `"${target}" is this machine's own agent id — every session here shares it, so it is not a ` +
-          'dispatch target. Name the session instead: target = a session id (list_local_sessions ' +
+          'dispatch target. Name the session instead: target = a session id (mesh_sessions ' +
           'shows them); a title is display text and never addresses a session.',
       )
     }
@@ -7410,7 +7473,7 @@ export function apply(ctx, config) {
           if (remote) return await dispatchOverHub(explicitTarget, args, text, requester, remote, callerSession)
         }
         throw new Error(
-          `找不到会话 "${target}"；可用 list_local_sessions 查看，或设 createIfMissing:true 新建（${error.message}）`,
+          `找不到会话 "${target}"；可用 mesh_sessions 查看本机会话，或设 createIfMissing:true 新建（${error.message}）`,
         )
       }
       // T-402: a new session belongs to the caller's workspace. The inbox workspace
@@ -8056,6 +8119,7 @@ export function apply(ctx, config) {
     lock: { ok: false, error: null },
     tasks: { ok: false, error: null },
     ack: { ok: false, error: null },
+    sessions: { ok: false, error: null },
   }
 
   // ══ 子系统：工具注册与代码自检 ══════════════════════════════════════════════════
@@ -8213,6 +8277,16 @@ export function apply(ctx, config) {
       execute: (args, extra) => meshAck(args, extra),
     })
     installModelTool(ackDefinition, 'ack')
+
+    const sessionsDefinition = await buildToolDefinition({
+      name: MESH_SESSIONS_TOOL.name,
+      description: MESH_SESSIONS_TOOL.description,
+      parameters: MESH_SESSIONS_TOOL.parameters,
+      required: MESH_SESSIONS_TOOL.required,
+      output: SESSIONS_OUTPUT,
+      execute: (args) => meshSessions(args),
+    })
+    installModelTool(sessionsDefinition, 'sessions')
 
     const completeDefinition = await buildToolDefinition({
       name: MESH_COMPLETE_TOOL.name,
@@ -10160,6 +10234,7 @@ export function apply(ctx, config) {
                 lock: toolState.lock.ok,
                 tasks: toolState.tasks.ok,
                 ack: toolState.ack.ok,
+                sessions: toolState.sessions.ok,
               },
               toolsError:
                 toolState.dispatch.error ??
@@ -10171,6 +10246,7 @@ export function apply(ctx, config) {
                 toolState.lock.error ??
                 toolState.tasks.error ??
                 toolState.ack.error ??
+                toolState.sessions.error ??
                 null,
               // T-418: advisory workspace locks are in-memory; this is the live view.
               workspaceLocks: { count: workspaceLocks.count(), locks: workspaceLocks.list() },
