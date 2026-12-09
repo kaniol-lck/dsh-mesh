@@ -52,7 +52,7 @@ whenToUse: 多个 agent 会话并行做一个项目；需要可审计的任务�
 校验口径：默认 `--check` 对缺 `功能：` 只 WARN；`--check --strict` 把「缺 `功能：`」与
 「未分类」都判 error（存量条目多时别一刀切，先对新目录/新条目开）。任何解析错误都会打印
 `file:line: …` 并以「✗ … 未写入（产物保持旧版本）」结尾——看到它就说明 ROADMAP/HTML 没更新。
-要本地强制，跑 `node scripts/install-hooks.mjs --apply` 装 pre-commit hook（默认 dry-run，
+要本地强制，跑 `node ~/.dsh/skills/worklog/scripts/install-hooks.mjs --apply` 装 pre-commit hook（默认 dry-run，
 `--force` 覆盖他人 hook 前先备份，`--uninstall` 卸载；每个 worktree 各装一次，不联网）。
 
 ## 4. 三条硬规则（都来自真实事故）
@@ -98,20 +98,23 @@ whenToUse: 多个 agent 会话并行做一个项目；需要可审计的任务�
 
 ```bash
 # 生成/检查（默认 ./.worklog、../ROADMAP.md、<worklog-dir>/gates.json）
-node scripts/roadmap.mjs --write
-node scripts/roadmap.mjs --check          # 0 一致 / 1 漂移 / 2 配置问题
+node ~/.dsh/skills/worklog/scripts/roadmap.mjs --write
+node ~/.dsh/skills/worklog/scripts/roadmap.mjs --check   # 0 一致 / 1 漂移 / 2 配置问题
 
 # 自定义路径
-node scripts/roadmap.mjs --write \
+node ~/.dsh/skills/worklog/scripts/roadmap.mjs --write \
   --worklog-dir ./.worklog --out ../ROADMAP.md --gates ./.worklog/gates.json
 
 # 可选：版本一致性（源码常量 vs package.json）
-node scripts/roadmap.mjs --check \
+node ~/.dsh/skills/worklog/scripts/roadmap.mjs --check \
   --version-file src/version.ts --version-key APP_VERSION --version-package package.json
 
 # 缺陷台账
-node scripts/defects.mjs --scan --worklog-dir ./.worklog
+node ~/.dsh/skills/worklog/scripts/defects.mjs --scan --worklog-dir ./.worklog
 ```
+
+本节命令一律写**安装后的入口**（`~/.dsh/skills/worklog/scripts/`）：它在任何目录都成立，
+不依赖当前工作区里有没有壳。工作区的 `.worklog/bin/<tool>.mjs` 是可选转发壳，见 §9「入口在哪」。
 
 `--write` 对并发安全（临时文件 + rename，`<worklog-dir>/.roadmap.lock` 互斥；拿不到锁只 WARN 并退出 0）。
 
@@ -145,7 +148,24 @@ node scripts/roadmap.mjs --worklog-dir examples --out examples/ROADMAP.md \
 
 - `--workspace <slug>` → 用 `~/.dsh/mesh-waker/workspaces.json[slug].cwd` 当仓库根；
 - 不给 `--workspace` → 从**当前目录向上**找第一个含 `.worklog/` 的目录；
-- 各工作区的 `.worklog/bin/rotate.mjs`（或 `rotate-session.mjs`）只是转发壳，实现永远在本技能包里。
+- 规范入口是**安装后的绝对路径** `node ~/.dsh/skills/worklog/scripts/rotate-session.mjs`；
+  工作区的 `.worklog/bin/rotate-session.mjs`（历史上也叫 `rotate.mjs`）只是**可选转发壳**。
+
+**入口在哪**（同一能力只有一份实现，入口可以有壳）：
+
+- **规范入口**：`node ~/.dsh/skills/worklog/scripts/rotate-session.mjs …`——装好技能就存在，**跨工作区都成立**；
+- **可选别名**：`<工作区>/.worklog/bin/<tool>.mjs`，正文带 `// MESH-TOOL-SHELL` 标记，把参数原样转发到上面那份实现。
+  **有壳可以用，但壳不是前提**——它可能根本不存在，别把「本工作区没有壳」当成「本机没有能力」；
+- **自检**（任何目录都能跑，有输出 = 已安装）：
+
+  ```bash
+  ls ~/.dsh/skills/worklog/scripts/rotate-session.mjs      # Windows PowerShell 同一条命令可用
+  ```
+
+  没装就先装技能包：`npm i dsh-mesh-skills && node node_modules/dsh-mesh-skills/bin/install.mjs`。
+- **装技能 ≠ 补壳**：`install.mjs` 默认只把技能装到 `~/.dsh/skills/`；要顺手给工作区补壳，加
+  `--workspace <dir>`（可重复）。默认**只补缺失的**，已存在的文件跳过并报告，`--force` 才覆盖，
+  `--dry-run` 只打印计划。补壳是可选便利，**不是轮换的前置条件**。
 
 **七步**（前两步是预检，不过就退 1、什么都不改）：
 
@@ -239,12 +259,13 @@ node .../add-todo.mjs --role docs --entry-file entry.txt --dry-run
 
 ## 13. 工作区工具自检（`tool-doctor.mjs`）
 
-`.worklog/bin/` 下有几个脚本的真实实现**只在技能包里**（`rotate-session` / `roadmap` / `check-team` / `add-todo` / `defects`），工作区那份应当只是**转发壳**。壳是手工复制的——技能安装器只装技能，不生成壳，也没有门禁跨工作区巡检——所以它会静默腐化。
+`.worklog/bin/` 下有几个脚本的真实实现**只在技能包里**（`rotate-session` / `roadmap` / `check-team` / `add-todo` / `defects`），工作区那份应当只是**转发壳**。壳可以用 `install.mjs --workspace <dir>` 补缺，但**存量壳大多是历史上手工复制的**，也没有门禁跨工作区巡检——所以它会静默腐化。
 
 ```bash
 node ~/.dsh/skills/worklog/scripts/tool-doctor.mjs                 # 巡检当前工作区（默认只读）
 node ~/.dsh/skills/worklog/scripts/tool-doctor.mjs --repo <dir>    # 指定工作区
 node ~/.dsh/skills/worklog/scripts/tool-doctor.mjs --apply         # 把判红的换成标准壳（先备份）
+node node_modules/dsh-mesh-skills/bin/install.mjs --workspace <dir> # 补缺失的壳（--dry-run 先看计划）
 ```
 
 **判据**：转发壳（提到技能路径 + `spawnSync`）一律 OK，**允许比标准壳长**（本地定制壳不该被覆盖）；只有「自带实现 / 完全没转发」才判红。

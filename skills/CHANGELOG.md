@@ -17,6 +17,14 @@
 - `worklog/scripts/roadmap.mjs` 的 `--check` 不再因为「相对天数」每过一天自己判红。**根因**：比对是「ROADMAP 的 AUTO:TODO 段 ↔ 当场渲染的段」逐行精确相等，而渲染里带 `进展已过期 <N> 天`——今天 19、明天 20，没人改任何文件门禁自己变红（实测同一工作区有 19 条过期条目在漂移，最久 26 天）。**做法**：比对前对两边都跑导出的纯函数 `normalizeRelativeTime()`，只把 `过期 N 天` 抹成 `过期 <N> 天`；`--write` 落盘仍是真实天数，真漂移（条目增减、标题/状态/日期变化）照旧报红，报错输出展示**原始**两边。相对量清单集中在 `RELATIVE_TIME_PATTERNS`，将来渲染器新增时钟依赖片段只改那一处。**为什么只抹这一条**：把「任意数字 + 天」都抹平，会把标题里的真实改动一起吃掉——归一化漏掉真漂移比误报更难发现。
 - 同一文件的 CLI 入口改为「仅直接执行时跑 `main()`」（`invokedDirectly`），使测试可以直接 `import` 纯函数而不触发整脚本执行；`node roadmap.mjs …` 的行为与退出码不变。
 
+### Added
+
+- `bin/install.mjs` 新增 `--workspace <dir>`（可重复）：给工作区补 `.worklog/bin/` 转发壳（`rotate-session` / `roadmap` / `check-team` / `add-todo` / `defects`）。**为什么需要**：轮换「找不到入口」的根因不是实现缺失（实现一直都在技能包里），而是**各工作区的壳状态不一致**——实测 `saros` / `home-intelligence` 有 `rotate-session.mjs` 壳，`util4freesub` 只有 3 个薄壳，`xiajiang` 连 `.worklog/bin/` 都没有；于是同一条能力在不同工作区的可执行性不同。**行为**：默认**只补缺失的**，已存在的一律跳过并报告（工作区里可能有本地定制壳，覆盖它等于改别人工作区的行为），`--force` 才覆盖，`--dry-run` 只打印计划；只建 `bin/`，不建 `todo/` 等其它目录——安装器不是项目脚手架（那是 `scripts/init-project.mjs`）。壳正文抽到 `worklog/scripts/lib/tool-shell.mjs`，与 `tool-doctor.mjs --apply` 共用同一份模板，避免两处生成器各自漂移后连标记行都不一致。
+
+### Changed
+
+- `worklog/SKILL.md` 的入口统一收敛到**安装后的绝对路径**：§7 用法、§9 轮换、§3 的 `install-hooks` 全部改写成 `node ~/.dsh/skills/worklog/scripts/<tool>.mjs …`，§9 新增「入口在哪」——规范入口 / 可选别名（`.worklog/bin/<tool>.mjs`，带 `// MESH-TOOL-SHELL` 标记）/ 一条自检命令（`ls ~/.dsh/skills/worklog/scripts/rotate-session.mjs`）/ 「装技能 ≠ 补壳」。**为什么**：文档和 waker 的提醒都在教 `node .worklog/bin/rotate-session.mjs`，而这句话只在"恰好有壳"的工作区成立——owner 直说「轮换」时会话找不到入口，正是这条不一致造成的。`.worklog/bin/<tool>.mjs` 因此降级为**可选别名**，不是前提。
+
 ## [0.4.5] - 2026-12-06
 
 ### Added

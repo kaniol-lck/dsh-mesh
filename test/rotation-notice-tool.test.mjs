@@ -16,7 +16,7 @@ import path from 'node:path'
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
 
-import { describeRotationNotice } from '../plugins/mesh-waker/lib/rotation-watchdog.mjs'
+import { CANONICAL_ROTATION_COMMAND, describeRotationNotice } from '../plugins/mesh-waker/lib/rotation-watchdog.mjs'
 
 const BASE = { sessionId: 'session-x', role: 'worker:waker', logMB: 9.3, thresholdMB: 8 }
 
@@ -30,28 +30,31 @@ test('rotation notice: with a tool, it names the command and permits execution',
   assert.ok(text.includes(command), 'the detected command must appear in the notice')
   assert.equal(text.endsWith(`\n${command}`), true)
   // And the "no script" wording must NOT appear: the two shapes are exclusive.
-  assert.doesNotMatch(text, /无轮换脚本|未见轮换脚本|无从获取/)
+  assert.doesNotMatch(text, /无轮换脚本|未见.*轮换脚本|无从获取/)
 })
 
-test('rotation notice: without a tool, it says so and forbids pretending', () => {
+test('rotation notice: without a workspace tool, it says so and still gives the installed entry', () => {
   const text = describeRotationNotice({ ...BASE, tool: { available: false } })
 
-  assert.match(text, /本机未见轮换脚本/)
+  assert.match(text, /本机未见工作区自带的轮换脚本/)
   assert.match(text, /报告 owner/)
   assert.match(text, /不要假装已轮换/)
-  // The unconditional instruction is what misled util4freesub; it must be gone in this branch.
+  // The unconditional instruction (assume a workspace script) is what misled util4freesub; it must
+  // stay gone in this branch — the fallback is the installed entry, not "run the workspace script".
   assert.doesNotMatch(text, /执行轮换脚本/)
-  // And no command is invented.
-  assert.doesNotMatch(text, /node \S+\.m?js/i)
-  assert.equal(text.includes('\n'), false)
+  // T-mxg9ksv3: silence was the *other* failure mode. "No shell in this workspace" is not "this
+  // machine cannot rotate" — the executor always lives in the skill package once installed, so the
+  // notice ends with that path instead of telling the reader to give up.
+  assert.equal(text.trim().endsWith(CANONICAL_ROTATION_COMMAND), true, `unexpected tail: ${text.slice(-80)}`)
+  assert.equal(text.split('\n').length, 2, 'the fallback command sits on its own line')
 })
 
 test('rotation notice: a missing `tool` argument behaves like unavailable', () => {
-  // Conservative default: not knowing whether a tool exists is not evidence that one does.
+  // Conservative default: not knowing whether a workspace ships a script is not evidence that it does.
   const omitted = describeRotationNotice(BASE)
   const explicit = describeRotationNotice({ ...BASE, tool: { available: false } })
 
-  assert.match(omitted, /本机未见轮换脚本/)
+  assert.match(omitted, /本机未见工作区自带的轮换脚本/)
   assert.doesNotMatch(omitted, /执行轮换脚本/)
   assert.equal(omitted, explicit, 'omitting tool must produce exactly the unavailable wording')
 })

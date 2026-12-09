@@ -457,13 +457,13 @@ subagent 的输入，而 mesh 派出去的单，回执走的是另一条通道�
 **怎么读**：
 
 - `GET /mesh/status.rotationOverdue`：当前超阈值的活跃会话行（空数组 = 现在没有）。**空数组不等于看门狗在跑**，要看下一个字段。
-- `GET /mesh/status.rotationWatchdog`：`{enabled, checkedAt, fired, suppressed, lastError, adviceConfigured, toolAvailable}`。`enabled:false` = 压根没开（加了配置才算数），`checkedAt` 停住 = 巡检卡了。**「没有超阈值」与「看门狗根本没跑」必须能区分**，这正是这个字段存在的理由。`toolAvailable:false` = 本机找不到轮换执行器（提醒照发，但没人能执行）；`adviceConfigured:false` = 没配执行指引。
+- `GET /mesh/status.rotationWatchdog`：`{enabled, checkedAt, fired, suppressed, lastError, adviceConfigured, toolAvailable}`。`enabled:false` = 压根没开（加了配置才算数），`checkedAt` 停住 = 巡检卡了。**「没有超阈值」与「看门狗根本没跑」必须能区分**，这正是这个字段存在的理由。`toolAvailable:false` = 本机没探测到工作区自带的执行器（提醒照发，正文会附**安装后的标准入口**）；`adviceConfigured:false` = 没配执行指引。
 
 **收到提醒（`[轮换提醒] …`）之后做什么**：
 
 1. **评估**安全点：这一轮结束了吗？有未保存的成果吗？
 2. **征求 owner 批准**——批准是**唯一**的人工环节；
-3. 批准后**由本会话执行轮换**（执行是自动的，不要等人来跑）。**但先确认本工作区真有执行器**：`skills` 技能包装了就有 `worklog/scripts/rotate-session.mjs`（`init-project` 生成的工作区还有 `.worklog/bin/rotate.mjs` 转发器）。**没有就如实上报「本工作区无轮换脚本，未执行」——不要假装已轮换。**
+3. 批准后**由本会话执行轮换**（执行是自动的，不要等人来跑）。入口用提醒正文给的那条命令即可；规范入口永远是**安装后的绝对路径** `node ~/.dsh/skills/worklog/scripts/rotate-session.mjs`（`skills` 技能包装了就有），工作区的 `.worklog/bin/rotate-session.mjs` 只是可选转发壳。**先确认本机装了技能包**（`ls ~/.dsh/skills/worklog/scripts/rotate-session.mjs`）；确实没装就装，装不上再如实上报——**不要假装已轮换**。
 
 提醒正文自带依据与局限（`依据=日志大小`），别把它当成完整体检：waker 只看日志文件体积，看不到 turn 数与压缩次数；精确指标要用**你所在工作区**自己的会话指标工具（不同工作区可能各有实现，别照搬别处的路径）。
 
@@ -474,7 +474,7 @@ subagent 的输入，而 mesh 派出去的单，回执走的是另一条通道�
 | `rotationWatchdogMs` | `21600000`（6h） | 检查间隔；**`0` 关闭整个巡检** |
 | `rotationWatchdogMB` | `8` | 会话日志达到多少 MB 算「该轮换了」（clamp 1–10000） |
 | `rotationWatchdogCooldownMs` | `86400000`（24h） | 同一会话多久内只提醒一次；冷却**持久化，重启不重置** |
-| `rotationWatchdogAdvice` | `''` | 非空时原样追加到提醒末尾，填**你这台机器**的轮换命令。默认空 = 不带路径（因机而异、会漂）；不配时提醒仍会发，但只能靠收件人自己找到执行器——`/mesh/status.rotationWatchdog.adviceConfigured` 会如实显示 `false` |
+| `rotationWatchdogAdvice` | `''` | 非空时原样替换提醒末尾的命令行，填**你这台机器**的封装（审批门、额外参数）。默认空 = 用探测到的命令，探测不到就用常量 `node ~/.dsh/skills/worklog/scripts/rotate-session.mjs`；`/mesh/status.rotationWatchdog.adviceConfigured` 会如实显示是否配过 |
 
 **注意**：
 - 提醒只投给该工作区的 `coordinator`，**永不改投别人**——协调者解析不到就记账跳过。投错人比漏提醒更坏，错的人可能照着执行。

@@ -66,16 +66,28 @@ export function classifyRotationCandidate({
  * The notice text. It states its own evidence and its own limit, because the reader will otherwise
  * assume waker measured everything — it only measured file size.
  *
- * `tool` is what makes the instruction honest (T-502). Earlier wording said "use THIS REPO's metrics
- * tool" and "have this session run the rotation script", which assumed the recipient's workspace
- * carries one. It often does not: the probe is published but the executor is not, so a coordinator
- * in another workspace was told to run something that does not exist there — the wording turned a
- * packaging gap into a wrong instruction. So the caller passes what it actually found, and the
- * notice has two shapes:
- *   tool.available  -> name the command (advice wins, the detected command is the fallback)
- *   otherwise       -> say plainly that no script is present and tell the reader to report it.
- * Absent `tool` is treated as unavailable: when in doubt, do not claim the rotation can be run.
+ * `tool` says whether a rotation executor was found in THIS workspace (T-502). Earlier wording said
+ * "use THIS REPO's metrics tool" and "have this session run the rotation script", which assumed the
+ * recipient's workspace carries one. It often does not: the probe is published but the executor is
+ * not, so a coordinator in another workspace was told to run something that does not exist there —
+ * the wording turned a packaging gap into a wrong instruction. So the caller passes what it found.
+ *
+ * Both branches now name a command (T-mxg9ksv3): "no script found here" is a fact about the
+ * workspace, NOT evidence that the machine cannot rotate. The rotation executor always lives in the
+ * skills package once it is installed, and every workspace points at the same file — so the fallback
+ * is that installed path, not silence. Silence read as "this machine has no rotation capability",
+ * which was the actual complaint behind "轮换找不到入口". The order is fixed: configured advice >
+ * the detected per-workspace command > the canonical installed entry.
+ *
+ * Absent `tool` is treated as unavailable: when in doubt, do not claim a workspace-local script.
  */
+
+/**
+ * 安装后的规范入口。跨工作区都成立：实现永远在技能包里，工作区里的转发壳只是可选件（可能根本
+ * 不存在）。探测不到工作区自带执行器时，提醒给的就是这一条。
+ */
+export const CANONICAL_ROTATION_COMMAND = 'node ~/.dsh/skills/worklog/scripts/rotate-session.mjs'
+
 export function describeRotationNotice({
   title = null,
   sessionId,
@@ -95,22 +107,26 @@ export function describeRotationNotice({
 
   const available = tool?.available === true
   const detectedCommand = available && typeof tool?.command === 'string' && tool.command.trim() ? tool.command.trim() : ''
-  // Explicit configuration always wins; the detected command is only a fallback, so a deployment
-  // that wants a wrapper (approval gate, extra flags) keeps control.
+  // Explicit configuration always wins; the detected command is next; the canonical installed entry
+  // is the floor. That floor is a constant, not "nothing": a reminder whose only executable step is
+  // "report that you cannot rotate" teaches the reader that the capability is missing.
   const configured = String(advice ?? '').trim() ? String(advice) : ''
-  const command = configured || detectedCommand
-  const adviceLine = command ? `\n${command}` : ''
+  const command = configured || detectedCommand || CANONICAL_ROTATION_COMMAND
+  const adviceLine = `\n${command}`
 
   const evidence =
     '依据=日志大小（waker 只看得到日志体积，看不到 turn / 压缩次数）。' +
-    (available ? '精确指标请用本工作区自带的轮换工具。' : '本机未见轮换脚本，精确指标无从获取。')
+    (available
+      ? '精确指标请用本工作区自带的轮换工具。'
+      : '本机未见工作区自带的轮换脚本，精确指标无从获取；下面给的是安装后的标准入口，不依赖本工作区带壳。')
 
-  // Two shapes, never a single unconditional instruction. "Evaluate -> ask -> run the script" is
-  // only true when a script exists; otherwise the honest next step is to report it, because the
-  // reader must not conclude that nothing needed doing.
+  // Two shapes, never a single unconditional instruction. When a script exists in the workspace,
+  // "evaluate -> ask -> run the script" is complete. When it does not, the executable step is the
+  // installed entry, and the only escape hatch is "the skill is not installed at all" — said
+  // explicitly, so nobody concludes from a missing shell that rotation is impossible.
   const nextStep = available
     ? '下一步：评估安全点 → 征求 owner 批准 → 执行轮换脚本（批准是唯一的人工环节）。'
-    : '下一步：评估安全点 → 报告 owner「本工作区无轮换脚本」，不要假装已轮换。'
+    : '下一步：评估安全点 → 征求 owner 批准 → 执行下面的命令；若本机未安装该技能，先装 dsh-mesh-skills，装不上再报告 owner。不要假装已轮换。'
 
   return `[轮换提醒] ${label}（${sessionId}${rolePart}）日志 ${logMB}MB ≥ 阈值 ${thresholdMB}MB${agePart}${repeat}。${evidence}${nextStep}${adviceLine}`
 }

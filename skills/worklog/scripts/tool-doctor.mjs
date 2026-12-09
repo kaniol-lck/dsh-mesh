@@ -3,8 +3,9 @@
  * tool-doctor.mjs — 找出「本该是薄壳、却长成了完整副本」的工作区工具，并给出修复。
  *
  * 为什么需要它：`.worklog/bin/` 下有几个脚本（rotate-session / roadmap / check-team / add-todo /
- * defects）的真实实现只在技能包里有一份，各工作区那份应当是 20–50 行的转发壳。壳是手工复制的、
- * 没有 installer 生成、也没有门禁跨工作区巡检，于是会静默腐化。
+ * defects）的真实实现只在技能包里有一份，各工作区那份应当是 20–50 行的转发壳。壳可以由
+ * `bin/install.mjs --workspace <dir>` 批量补缺，但**存量壳是历史上手工复制来的**，而且没有门禁
+ * 跨工作区巡检，于是会静默腐化。
  *
  * 实测过的腐化形态（2026-12-05）：两个工作区的 `rotate-session.mjs` 各 567 行、哈希相同，都是同一份
  * 旧实现的两个副本；它们 `import './lib/rotation-feedback.mjs'`，而 `.worklog/bin/lib/` 从未存在过。
@@ -26,15 +27,10 @@ import { existsSync, readdirSync, readFileSync, statSync, writeFileSync, copyFil
 import { homedir } from 'node:os'
 import { join, dirname, resolve } from 'node:path'
 import process from 'node:process'
+import { MANAGED_TOOLS, buildShell, isGeneratedShell } from './lib/tool-shell.mjs'
 
-/** 技能里已有实现、工作区那份应当是壳的脚本。 */
-const MANAGED = {
-  'rotate-session.mjs': 'rotate-session.mjs',
-  'roadmap.mjs': 'roadmap.mjs',
-  'check-team.mjs': 'check-team.mjs',
-  'add-todo.mjs': 'add-todo.mjs',
-  'defects.mjs': 'defects.mjs',
-}
+/** 技能里已有实现、工作区那份应当是壳的脚本（名单与壳正文的唯一来源是 lib/tool-shell.mjs）。 */
+const MANAGED = Object.fromEntries(MANAGED_TOOLS.map((name) => [name, name]))
 
 const USAGE = `tool-doctor.mjs — 找出「本该是壳却长成完整副本」的工作区工具
 
@@ -114,7 +110,7 @@ const SKILL_SCRIPTS = dirname(resolve(process.argv[1] ?? join(homedir(), '.dsh',
 function classify(file) {
   const text = readFileSync(file, 'utf8')
   const lines = text.split(/\r?\n/).length
-  if (/^\/\/ *MESH-TOOL-SHELL/m.test(text)) return { kind: 'shell', lines, text }
+  if (isGeneratedShell(text)) return { kind: 'shell', lines, text }
   const forwards = /spawnSync|execFileSync/.test(text)
   const mentionsSkill = /skills[\\/](worklog|spawn)[\\/]/.test(text) || /WORKLOG_SCRIPTS/.test(text)
   const localImport = /from\s+'\.\/(lib|[^']*\.mjs)'/.test(text) && !/from\s+'\.\/lib\/(text|receipt|digest-claim)\.mjs'/.test(text)
@@ -178,45 +174,13 @@ let changed = 0
 for (const f of diverged) {
   const target = join(binDir, f.file)
   const impl = MANAGED[f.file]
-  const canonicalFile = join(SKILL_SCRIPTS, impl)
-  // 标准壳不在这里硬编码：从技能侧同名实现旁边的壳模板取；没有模板就生成一个最小转发壳。
+  // 标准壳不在这里硬编码：正文来自 lib/tool-shell.mjs（与 bin/install.mjs 共用同一份模板）。
   const backup = `${target}.bak-${stamp}`
   copyFileSync(target, backup)
   const body = buildShell(f.file, impl)
   writeFileSync(target, body, 'utf8')
   changed += 1
   console.log(`  已替换 ${f.file}（原 ${f.lines} 行）→ 薄壳 ${body.split(/\r?\n/).length} 行；备份 ${backup.split('\\').pop()}`)
-  void canonicalFile
 }
 console.log(`\n完成：改写 ${changed} 个文件。运行 \`node .worklog/bin/${diverged[0].file}\` 验证。`)
 process.exit(0)
-
-/** 生成标准转发壳：按 WORKLOG_SCRIPTS → 本仓 skills/ → 已安装技能 三路兜底。 */
-function buildShell(localName, implName) {
-  return `#!/usr/bin/env node
-// MESH-TOOL-SHELL — 这是转发壳，不要在这里写实现。
-// 真实实现在 worklog 技能包里（skills/worklog/scripts/${implName}）。
-// 改实现去技能包；本文件由 tool-doctor.mjs 生成，重新生成会覆盖手改内容。
-import { spawnSync } from 'node:child_process'
-import { existsSync } from 'node:fs'
-import path from 'node:path'
-import { fileURLToPath } from 'node:url'
-import process from 'node:process'
-
-const here = path.dirname(fileURLToPath(import.meta.url))
-const repo = path.resolve(here, '..', '..')
-const candidates = [
-  process.env.WORKLOG_SCRIPTS ? path.join(process.env.WORKLOG_SCRIPTS, '${implName}') : null,
-  path.join(repo, 'skills', 'worklog', 'scripts', '${implName}'),
-  path.join(process.env.HOME || process.env.USERPROFILE || '', '.dsh', 'skills', 'worklog', 'scripts', '${implName}'),
-].filter(Boolean)
-const impl = candidates.find((file) => existsSync(file))
-if (!impl) {
-  console.error('${localName} not found. Install the worklog skill or set WORKLOG_SCRIPTS.')
-  for (const candidate of candidates) console.error('  - ' + candidate)
-  process.exit(1)
-}
-const result = spawnSync(process.execPath, [impl, ...process.argv.slice(2)], { stdio: 'inherit' })
-process.exit(result.status ?? 1)
-`
-}

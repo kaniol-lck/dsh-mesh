@@ -16,6 +16,7 @@
   - 过期释放：一批超过 `DIGEST_QUEUE_STALE_MS`（60 分钟）仍无 `turn/start`（排队消息被删/宿主丢弃）就释放其 id 并记 `digest-queue expired …`，避免「等待消费」退化成「永远不再提醒」；代价是最坏多一次 `[REMINDER]`。
   - 边界（已知限制）：台账仅在进程内存；重启前已入队的批次不再被追踪，但无 `turn/start` 就不会有第二个副本入队，最坏多一次提醒。
 - `test/digest-queue.test.mjs`：纯函数覆盖「18 分钟后仍在队列 → 不再入选」「消费后允许 `[REMINDER]`」「`notifyCount` 封顶仍为 2」「新任务不被旧批次挡住」「过期释放」「receipt 侧同规则」（单测里 10 分钟退避用假时钟，不等真实时间）。`test/task-digest.test.mjs` 增一条集成用例：注入即 `digest-queue queued`，`turn/start` 后 `digest-queue consumed`。
+- **轮换提醒在探测不到执行器时只教「上报」，等于把打包差异说成能力缺失**（T-MXG9KSV3）：`describeRotationNotice()` 的 `tool.available === false` 分支原先只说「本机未见轮换脚本，精确指标无从获取」+「下一步：报告 owner『本工作区无轮换脚本』」。但实现永远在技能包里（`worklog/scripts/rotate-session.mjs`），缺的只是工作区里那个可选的转发壳——装了技能却没装壳的工作区被指去"上报"，读起来就是"本机没有这个能力"。现改为**两条分支都给可执行路径**，优先级固定为「配置的 `rotationWatchdogAdvice` → 本工作区探测到的命令 → 常量 `node ~/.dsh/skills/worklog/scripts/rotate-session.mjs`（安装后的规范入口，跨工作区都成立）」，并说明「若本机未安装该技能，先装 `dsh-mesh-skills`」。判据未动：仍不改投别人、不改冷却、不自动轮换；「不要假装已轮换」保留为兜底句，因为"装不上"确实只该上报。`test/rotation-notice-tool.test.mjs` / `test/rotation-watchdog.test.mjs` 相应调整——**没有删断言**：原来那条「提醒不得出现任何 `node …mjs`」收窄为「只能出现安装后的那一条」，并新增一条断言要求它必须出现。
 
 ## [0.11.1] - 2026-12-06
 

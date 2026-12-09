@@ -25,6 +25,8 @@ import { pathToFileURL } from 'node:url'
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
 
+import { CANONICAL_ROTATION_COMMAND } from '../plugins/mesh-waker/lib/rotation-watchdog.mjs'
+
 const REPO = path.join(import.meta.dirname, '..')
 const ENTRY = path.join(REPO, 'plugins', 'mesh-waker', 'index.js')
 
@@ -39,6 +41,18 @@ const GHOST_COORDINATOR = 'session-rot-ghost'
 const MB = 1024 * 1024
 
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms))
+
+/**
+ * The delivered prompt is a payload object (`{ content: [{ type: 'text', text }] }`), not the raw
+ * string `describeRotationNotice` returned — so "the notice ends with X" must be asserted on the
+ * text part, not on `JSON.stringify(payload)`.
+ */
+function noticeBody(notice) {
+  return (notice?.content ?? [])
+    .filter((part) => part?.type === 'text')
+    .map((part) => part.text)
+    .join('')
+}
 
 async function waitFor(predicate, { timeoutMs = 25_000, intervalMs = 100 } = {}) {
   const deadline = Date.now() + timeoutMs
@@ -477,11 +491,12 @@ test('rotation: the notice states its own evidence and its own limit', async () 
     const text = notice.text ?? JSON.stringify(notice)
     assert.match(text, /依据=日志大小/)
     assert.match(text, /看不到 turn \/ 压缩次数/)
-    // T-502: no executor in this fixture, so the notice must say so rather than point at a tool.
-    assert.match(text, /本机未见轮换脚本/)
-    // No executor here: the conditional branch applies (the executable wording belongs to the
-  // available branch and is covered in rotation-notice-tool.test.mjs).
-  assert.match(text, /下一步：评估安全点 → 报告 owner「本工作区无轮换脚本」/)
+    // T-502: no workspace executor in this fixture, so the notice must say so rather than point at
+    // a workspace-local tool — but T-mxg9ksv3: it must still name an executable entry (the one
+    // installed with the skill package), because silence reads as "rotation is impossible here".
+    assert.match(text, /本机未见工作区自带的轮换脚本/)
+    assert.match(text, /下一步：评估安全点 → 征求 owner 批准 → 执行下面的命令/)
+    assert.ok(text.includes(CANONICAL_ROTATION_COMMAND), 'the installed entry must be named')
     assert.doesNotMatch(text, /不自动轮换|仍人工执行/)
     assert.match(text, new RegExp(BIG_WORKER))
     assert.match(text, /worker:waker/)
@@ -548,6 +563,11 @@ test('rotation: the cooldown ledger drops expired and no-longer-registered sessi
 // The deeper fault is that waker hard-coded a path into a repo it does not own: `.worklog/` belongs
 // to other roles and moves. This pins the rule at the source, so a future edit cannot quietly
 // reintroduce a drifting path.
+//
+// T-mxg9ksv3 narrowed the rule rather than dropping it: the notice now always ends with a command,
+// but the ONLY command it may invent for itself is the installed entry — the same file in every
+// workspace, owned by the skill package. A workspace-local path (and any repo-relative one) is still
+// forbidden; a command fed in by the caller is the caller's business and is covered elsewhere.
 test('rotation: the notice names no repo-internal path or command', async () => {
   const { describeRotationNotice } = await import('../plugins/mesh-waker/lib/rotation-watchdog.mjs')
   const text = describeRotationNotice({
@@ -562,12 +582,14 @@ test('rotation: the notice names no repo-internal path or command', async () => 
   // No repo-internal directory literal, in any spelling.
   assert.doesNotMatch(text, /\.worklog/i)
   assert.doesNotMatch(text, /\.worklog\//)
-  // No script filename either: naming the tool is the same coupling as naming its path, and the
-  // recipient already knows where their own repo keeps it.
+  // No repo-local script name either: "session-rotation" was the same coupling as naming its path
+  // (that script never existed anywhere).
   assert.doesNotMatch(text, /session-rotation/i)
-  // No shell-looking suggestion at all: no "node <something>", no backtick command, no bare .mjs.
-  assert.doesNotMatch(text, /\bnode\s+\S+\.m?js/i)
-  assert.doesNotMatch(text, /\.mjs\b/i)
+  // Every "node <x>" the notice contains must be the installed entry — not a workspace shell, not a
+  // relative path. This is the mechanical version of "one entry, valid in every workspace".
+  const commands = [...text.matchAll(/\bnode\s+(\S+)/g)].map((match) => match[1])
+  assert.deepEqual(commands, ['~/.dsh/skills/worklog/scripts/rotate-session.mjs'])
+  assert.equal(text.trim().endsWith(CANONICAL_ROTATION_COMMAND), true)
 
   // And it still says the two things that make it trustworthy: what it measured, and that it did
   // not rotate anything.
@@ -595,10 +617,12 @@ test('rotation: the notice states the current policy and never the superseded on
   const { describeRotationNotice } = await import('../plugins/mesh-waker/lib/rotation-watchdog.mjs')
   const text = describeRotationNotice({ sessionId: 'session-x', role: 'worker:waker', logMB: 9.3, thresholdMB: 8 })
 
-  // No executor passed, so this is the conditional branch (T-502). The executable wording is
-  // covered in rotation-notice-tool.test.mjs where a tool is supplied.
-  assert.match(text, /下一步：评估安全点 → 报告 owner「本工作区无轮换脚本」/)
+  // No workspace executor passed, so this is the conditional branch (T-502). The executable wording
+  // is covered in rotation-notice-tool.test.mjs where a tool is supplied; what matters here is that
+  // the branch still ends with an executable entry instead of "report that you cannot rotate".
+  assert.match(text, /下一步：评估安全点 → 征求 owner 批准 → 执行下面的命令/)
   assert.match(text, /不要假装已轮换/)
+  assert.equal(text.trim().endsWith(CANONICAL_ROTATION_COMMAND), true)
   // The superseded policy, in the phrasings the old text used.
   assert.doesNotMatch(text, /不自动轮换/)
   assert.doesNotMatch(text, /仍人工执行/)
@@ -607,25 +631,31 @@ test('rotation: the notice states the current policy and never the superseded on
   assert.doesNotMatch(text, /\.worklog/i)
 })
 
-test('rotation: the advice line is absent by default and appended verbatim when set', async () => {
+test('rotation: the advice line falls back to the installed entry and is appended verbatim when set', async () => {
   const { describeRotationNotice } = await import('../plugins/mesh-waker/lib/rotation-watchdog.mjs')
   const base = { sessionId: 'session-x', role: 'worker:waker', logMB: 9.3, thresholdMB: 8 }
 
-  // Default: nothing about HOW to rotate. waker must not assume a tool exists on this machine.
+  // Default: no caller-supplied command. The notice must not point at a workspace-local shell
+  // (it may not exist there), but it must not be silent either — the floor is the installed entry.
   const plain = describeRotationNotice(base)
   assert.equal(plain.includes('rotation-copilot'), false)
-  assert.equal(plain.trim().endsWith('不要假装已轮换。'), true, `unexpected tail: ${plain.slice(-60)}`)
+  assert.equal(plain.trim().endsWith(CANONICAL_ROTATION_COMMAND), true, `unexpected tail: ${plain.slice(-60)}`)
 
-  // Whitespace-only counts as empty: an accidentally blank config must not add a blank line.
-  assert.equal(describeRotationNotice({ ...base, advice: '   ' }).trim().endsWith('不要假装已轮换。'), true)
-  assert.equal(describeRotationNotice({ ...base, advice: null }).includes('\n'), false)
+  // Whitespace-only counts as empty: an accidentally blank config must not add a blank line. The
+  // installed entry is the only command line, exactly once.
+  const blank = describeRotationNotice({ ...base, advice: '   ' })
+  assert.equal(blank, plain)
+  assert.equal(describeRotationNotice({ ...base, advice: null }), plain)
+  assert.equal(plain.split('\n').length, 2, 'one command line, no blank ones')
 
-  // Non-empty: appended on its own line, byte-for-byte as given (no rewriting, no prefixing).
+  // Non-empty: appended on its own line, byte-for-byte as given (no rewriting, no prefixing), and
+  // it REPLACES the fallback rather than stacking on top of it.
   const advice = 'node some/local/tool.mjs --apply   # 本机专用'
   const withAdvice = describeRotationNotice({ ...base, advice })
   assert.equal(withAdvice.endsWith(`\n${advice}`), true, 'the advice must be appended verbatim on its own line')
   assert.equal(withAdvice.split('\n').length, 2)
   assert.match(withAdvice, /本机专用/)
+  assert.equal(withAdvice.includes(CANONICAL_ROTATION_COMMAND), false, 'the configured command wins outright')
 })
 
 test('rotation: the configured advice reaches the delivered notice', async () => {
@@ -646,13 +676,15 @@ test('rotation: the configured advice reaches the delivered notice', async () =>
     assert.ok(notice, 'the reminder must be delivered')
     const text = notice.text ?? JSON.stringify(notice)
     assert.match(text, /node \.\/run-rotation\.mjs --apply/)
-    assert.match(text, /报告 owner「本工作区无轮换脚本」/)
+    assert.match(text, /不要假装已轮换/)
+    assert.equal(noticeBody(notice).trim().endsWith('node ./run-rotation.mjs --apply'), true, 'the configured command is the last line')
+    assert.equal(text.includes(CANONICAL_ROTATION_COMMAND), false, 'and it is not stacked on the fallback')
   } finally {
     h.close()
   }
 })
 
-test('rotation: with no advice configured the delivered notice carries no command', async () => {
+test('rotation: with no advice configured the delivered notice carries the installed entry', async () => {
   const h = await startHarness({
     sessions: [
       { id: COORDINATOR },
@@ -665,9 +697,10 @@ test('rotation: with no advice configured the delivered notice carries no comman
     const notice = await waitFor(() => h.state.prompts.find((prompt) => prompt.sessionId === COORDINATOR))
     assert.ok(notice)
     const text = notice.text ?? JSON.stringify(notice)
-    // The default deployment supplies no command, and waker invents none.
-    assert.doesNotMatch(text, /node \S+\.m?js/i)
-    assert.equal(text.includes('\n'), false, 'no trailing advice line when the config is empty')
+    // The default deployment supplies no command; waker must not reach for a workspace-local shell
+    // (this workspace has none) — it names the installed entry, which is the same file everywhere.
+    assert.equal(noticeBody(notice).trim().endsWith(CANONICAL_ROTATION_COMMAND), true)
+    assert.doesNotMatch(text, /\.worklog/i)
   } finally {
     h.close()
   }
