@@ -57,8 +57,8 @@ const FIXTURE = [
   row({
     id: 'session-ha',
     title: 'home-intelligence · ha',
-    cwd: 'D:\\proj\\home-intelligence',
-    workspace: '--D-proj-home-intelligence--',
+    cwd: 'D:\\path\\to\\home-intelligence',
+    workspace: '--D-path-to-home-intelligence--',
     workspaceSlug: 'home-intelligence',
     live: true,
     turnOpen: true,
@@ -66,24 +66,24 @@ const FIXTURE = [
   row({
     id: 'session-hi-coord',
     title: 'home-intelligence · 协调',
-    cwd: 'D:\\proj\\home-intelligence',
-    workspace: '--D-proj-home-intelligence--',
+    cwd: 'D:\\path\\to\\home-intelligence',
+    workspace: '--D-path-to-home-intelligence--',
     workspaceSlug: 'home-intelligence',
     live: false,
   }),
   row({
     id: 'session-dsh',
     title: 'L1 综合管理',
-    cwd: 'D:\\proj\\dsh-mesh',
-    workspace: '--D-proj-dsh-mesh--',
+    cwd: 'D:\\path\\to\\dsh-mesh',
+    workspace: '--D-path-to-dsh-mesh--',
     workspaceSlug: 'dsh-mesh',
     live: true,
   }),
   row({
     id: 'session-archived',
     title: 'home-intelligence · 协调 2',
-    cwd: 'D:\\proj\\home-intelligence',
-    workspace: '--D-proj-home-intelligence--',
+    cwd: 'D:\\path\\to\\home-intelligence',
+    workspace: '--D-path-to-home-intelligence--',
     workspaceSlug: 'home-intelligence',
     live: false,
     archived: true,
@@ -91,8 +91,8 @@ const FIXTURE = [
   row({
     id: 'session-stranger',
     title: 'unregistered cwd',
-    cwd: 'E:\\proj\\elsewhere',
-    workspace: '--E-proj-elsewhere--',
+    cwd: 'E:\\path\\to\\elsewhere',
+    workspace: '--E-path-to-elsewhere--',
     workspaceSlug: null,
     live: false,
   }),
@@ -112,12 +112,12 @@ test('workspace filter accepts a slug, an absolute cwd (either separator) or the
   const bySlug = selectLocalSessions(FIXTURE, { workspace: 'home-intelligence' })
   assert.deepEqual(ids(bySlug), ['session-ha', 'session-hi-coord'], 'slug match')
 
-  // The failure this guards: DSH logs spell the same directory `D:\proj\…` while a caller hands
-  // back `D:/proj/…`. Raw string equality calls that "no sessions".
-  const byCwd = selectLocalSessions(FIXTURE, { workspace: 'D:/proj/home-intelligence' })
+  // The failure this guards: DSH logs spell the same directory `X:\path\to\…` while a caller hands
+  // back `D:/path/to/…`. Raw string equality calls that "no sessions".
+  const byCwd = selectLocalSessions(FIXTURE, { workspace: 'D:/path/to/home-intelligence' })
   assert.deepEqual(ids(byCwd), ['session-ha', 'session-hi-coord'], 'cwd match survives the separator spelling')
 
-  const byStorage = selectLocalSessions(FIXTURE, { workspace: '--D-proj-home-intelligence--' })
+  const byStorage = selectLocalSessions(FIXTURE, { workspace: '--D-path-to-home-intelligence--' })
   assert.deepEqual(ids(byStorage), ['session-ha', 'session-hi-coord'], 'storage folder name match')
 })
 
@@ -153,9 +153,9 @@ test('limit is clamped, total stays the pre-cap count', () => {
 })
 
 test('sessionCwdKey folds separators, trailing slashes and Windows case — and only on Windows', () => {
-  assert.equal(sessionCwdKey('D:/Proj/App/', 'win32'), 'd:/proj/app')
-  assert.equal(sessionCwdKey('D:\\Proj\\App\\', 'win32'), 'd:/proj/app')
-  assert.equal(sessionCwdKey('D:/Proj/App', 'linux'), 'D:/Proj/App', 'case stays significant off Windows')
+  assert.equal(sessionCwdKey('D:/path/to/App/', 'win32'), 'd:/path/to/app')
+  assert.equal(sessionCwdKey('D:\\path\\to\\App\\', 'win32'), 'd:/path/to/app')
+  assert.equal(sessionCwdKey('D:/path/to/App', 'linux'), 'D:/path/to/App', 'case stays significant off Windows')
   assert.equal(sessionCwdKey('', 'win32'), '')
   assert.equal(sessionCwdKey(null, 'win32'), '')
 })
