@@ -14,6 +14,7 @@
 
 ### Fixed
 
+- `worklog/scripts/rotate-session.mjs` 的安全点预检能看见**子工作树**了，且「查不到」不再等于「不属于本区」。**根因两处**：①干净度只跑主树的 `git status`，而 `.wt/<短名>` 是同一仓的 linked worktree（共用对象库与分支集合）——实测主树 `dirty=0`、`.wt/rotation-config-ui` `dirty=7`，预检仍显示「工作区干净 ✓」并放行；②在飞任务按会话 cwd 归属，而 `/mesh/sessions` 是异步落盘的（派单后 6–10s、会话已归档、跑在别的机器上都查不到），查不到时 cwd 为空串 → 不匹配 → 该任务被当成「别的区」静默丢掉。**做法**：用 `git worktree list --porcelain` 枚举全部工作树并逐棵取脏文件，协调模式**任一树脏即失败**（逐个报路径 + 脏文件数），`--role` 只要求主树 + 该角色自己的树（目录名/分支名等于 `<role>` 或以 `<role>-` 开头）干净、别人树脏进 notes；已合进主树 HEAD 且干净的陈旧树只提示清理（§6.5 用完即删）。在飞任务默认 **fail-closed**：会话索引里查不到的计入本区并点名 `taskId`/`sessionId`，新增 `--allow-unknown-sessions` 才放行且逐条记 notes。顺带：dry-run 也打印 notes（此前只有 `--apply` 才看得见「别的树在改文件」这类提示），工作区归属改按路径边界比较（`public2` 不再算 `public` 的子目录）。测试 `test/rotation-precheck.test.mjs`（5 例，真 `mkdtemp` + `git init` + 真 linked worktree + 假 waker）。
 - `worklog/scripts/roadmap.mjs` 的 `--check` 不再因为「相对天数」每过一天自己判红。**根因**：比对是「ROADMAP 的 AUTO:TODO 段 ↔ 当场渲染的段」逐行精确相等，而渲染里带 `进展已过期 <N> 天`——今天 19、明天 20，没人改任何文件门禁自己变红（实测同一工作区有 19 条过期条目在漂移，最久 26 天）。**做法**：比对前对两边都跑导出的纯函数 `normalizeRelativeTime()`，只把 `过期 N 天` 抹成 `过期 <N> 天`；`--write` 落盘仍是真实天数，真漂移（条目增减、标题/状态/日期变化）照旧报红，报错输出展示**原始**两边。相对量清单集中在 `RELATIVE_TIME_PATTERNS`，将来渲染器新增时钟依赖片段只改那一处。**为什么只抹这一条**：把「任意数字 + 天」都抹平，会把标题里的真实改动一起吃掉——归一化漏掉真漂移比误报更难发现。
 - 同一文件的 CLI 入口改为「仅直接执行时跑 `main()`」（`invokedDirectly`），使测试可以直接 `import` 纯函数而不触发整脚本执行；`node roadmap.mjs …` 的行为与退出码不变。
 

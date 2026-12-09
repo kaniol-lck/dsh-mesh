@@ -169,7 +169,7 @@ node scripts/roadmap.mjs --worklog-dir examples --out examples/ROADMAP.md \
 
 **七步**（前两步是预检，不过就退 1、什么都不改）：
 
-1. **安全点**：本工作区无在飞任务、工作区干净、无未推送提交、门禁绿（`--role` 时只看该 worker 的未结任务，别的会话有单不卡你）；
+1. **安全点**：本工作区无在飞任务、工作树干净、无未推送提交、门禁绿（`--role` 时只看该 worker 的未结任务，别的会话有单不卡你）。两条容易踩的判据：**「工作树」按 `git worktree list` 取全部**——主树 + `.wt/<短名>` 都是同一仓的 linked worktree，子树上 worker 正在改的文件同样会在轮换里丢失，所以协调模式**任一树有未提交改动即失败**，`--role` 时主树与该角色自己的树（目录名/分支名等于 `<role>` 或以 `<role>-` 开头）必须干净、别人树脏只进 notes；**在飞任务按会话 cwd 归属，会话索引里查不到的默认按「本工作区在飞」处理**（fail-closed——索引异步落盘、归档会话、别的机器上的会话都查不到，查不到不等于不属于本区），要放行得显式 `--allow-unknown-sessions`，且放行的每一条都进 notes；
 2. **交接件**：`.worklog/handoff/<slug|role>-<YYYY-MM-DD>.md`，六节必须齐——`当前状态 / 在飞 / 未完成 / 决策 / 下一步建议 / 轮换复盘`；
 3. **新建会话**（显式 `workspacePath`，防静默落到默认工作区）；
 4. **校验**：create 响应回显的 cwd 必须等于工作区根；
@@ -179,9 +179,9 @@ node scripts/roadmap.mjs --worklog-dir examples --out examples/ROADMAP.md \
 
 **`## 轮换复盘` 是必做项**：有坑逐条列「坑 + 落点」；没坑也必须写「无坑」并附你跑过的核对命令/输出。空标题会被预检判红——骨架生成器故意不填它。
 
-**`--role <role>`（worker 轮换）**：老会话取 `workers[role].sessionId`，交接件用 `<role>-<日期>.md`，注册表走 worker 端点。和协调轮换同样的七步，只是安全点只盯本会话。
+**`--role <role>`（worker 轮换）**：老会话取 `workers[role].sessionId`，交接件用 `<role>-<日期>.md`，注册表走 worker 端点。和协调轮换同样的七步，只是安全点只盯本会话，工作树也只看主树 + 该角色自己的树。
 
-**开关**：不带 `--apply` 一律 dry-run（只打印计划）；`--draft-handoff` 先出骨架（与 `--apply` 一起才写盘，`下一步建议`/`轮换复盘` 仍要人工补）；`--keep-old` 建新但不归档老会话；`--skip-gates` 只跳门禁；`--no-wait` / `--retry-delay <ms>` 控归档重试；`--selftest` 在临时目录建一个一次性会话验证「create → 校验 cwd → archive」，**不碰注册表**。
+**开关**：不带 `--apply` 一律 dry-run（只打印计划 + 本次记下的 notes）；`--allow-unknown-sessions` 放行「会话索引里查不到」的在飞任务（默认 fail-closed 拦下，放行也逐条记 notes）；`--draft-handoff` 先出骨架（与 `--apply` 一起才写盘，`下一步建议`/`轮换复盘` 仍要人工补）；`--keep-old` 建新但不归档老会话；`--skip-gates` 只跳门禁；`--no-wait` / `--retry-delay <ms>` 控归档重试；`--selftest` 在临时目录建一个一次性会话验证「create → 校验 cwd → archive」，**不碰注册表**。
 
 **失败处置**：第 3 步之后任何一步失败 → 归档刚建的新会话、注册表保持原样，老会话继续用。归档没成功**不算轮换完成**（退 1），因为侧栏会出现两个同名会话。
 

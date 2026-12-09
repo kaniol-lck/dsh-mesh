@@ -18,7 +18,11 @@
  * 否则从 cwd 向上找 `.worklog/`。
  *
  * 六步（对应文档 §四）：
- *   1. 安全点预检：pending=0、无未提交、无未推送、门禁绿
+ *   1. 安全点预检：pending=0、无未提交、无未推送、门禁绿。
+ *      「无未提交」看的是**本仓全部工作树**（主树 + `.wt/*` 链接工作树，`git worktree list` 枚举）：
+ *      子工作树与主树共用对象库、分支集合，worker 在那里改的文件同样会在轮换里丢失。
+ *      「本工作区在飞」按会话 cwd 归属；**会话索引里查不到的按在飞处理**（fail-closed，
+ *      放行开关 `--allow-unknown-sessions` 会把每一条记进 notes）。
  *   2. 交接件存在性：`.worklog/handoff/<slug>-<YYYY-MM-DD>.md` 且含六节
  *      （含 **`## 轮换复盘`**：本轮踩的坑 + 落点；无坑须写「无坑」+ 证据。owner 2026-11-06 定为必做项）
  *   3. 新建会话（**显式传 workspacePath**——§九 坑 1：不传会静默落到默认工作区）
@@ -33,7 +37,8 @@
  *   · 交接件路径为 `.worklog/handoff/<role>-<YYYY-MM-DD>.md`；
  *   · 新会话标题默认沿用老 worker 会话标题（如 `mesh · docs`）；
  *   · 注册表走 loopback `POST /mesh/workspaces/workers`（refresh+save+即时生效），并复核 GET 可见性。
- *   安全点第 1 步只要求「该会话无未结任务」，不再要求全局 pendingTasks=0（别的会话有单不该卡住轮换）。
+ *   安全点第 1 步只要求「该会话无未结任务」，不再要求全局 pendingTasks=0（别的会话有单不该卡住轮换）；
+ *   工作树干净只要求**主树 + 该角色自己的工作树**，别人树的脏改动只进 notes（不替别人的单做决定）。
  *
  * 失败处置：第 3 步之后任何一步失败 → 归档刚建的新会话、注册表保持原样，老会话继续用。
  */
@@ -262,6 +267,77 @@ function sectionBody(text, name) {  const lines = text.split(/\r?\n/)
   return out.join('\n')
 }
 
+/**
+ * 解析 `git worktree list --porcelain`。
+ *
+ * 每块以空行分隔，首行固定 `worktree <path>`，其余是 `HEAD <sha>` / `branch refs/heads/x` /
+ * `detached` / `bare` / `locked <原因>` / `prunable <原因>`。第一块永远是被 `git -C` 指定的那棵
+ * （主树），轮换以它的 HEAD 当「主线」来判陈旧。
+ */
+function parseWorktreeList(text) {
+  const trees = []
+  let current = null
+  for (const line of String(text ?? '').split(/\r?\n/)) {
+    if (!line.trim()) {
+      if (current) trees.push(current)
+      current = null
+      continue
+    }
+    const match = /^([a-z-]+)\s?(.*)$/.exec(line)
+    if (!match) continue
+    const [, key, value] = match
+    if (key === 'worktree') {
+      if (current) trees.push(current)
+      current = { path: value }
+    } else if (current) {
+      current[key] = value || true
+    }
+  }
+  if (current) trees.push(current)
+  return trees.filter((tree) => typeof tree.path === 'string' && tree.path)
+}
+
+/** 工作树在「本仓视角」下的名字：主树 → `(主树)`，`<repo>/.wt/x` → `.wt/x`，仓外的树 → 绝对路径。 */
+function worktreeLabel(treePath, repoRoot) {
+  const toSlashes = (value) => String(value ?? '').replace(/[\\/]+/g, '/').replace(/\/+$/, '')
+  const tree = toSlashes(treePath)
+  const root = toSlashes(repoRoot)
+  if (!tree) return '(未知)'
+  if (!root) return tree
+  if (tree.toLowerCase() === root.toLowerCase()) return '(主树)'
+  if (tree.toLowerCase().startsWith(root.toLowerCase() + '/')) return tree.slice(root.length + 1)
+  return tree
+}
+
+/** 行里的分支名（去掉 `refs/heads/`）；detached 时为空串。 */
+function branchName(row) {
+  return typeof row?.branch === 'string' ? row.branch.replace(/^refs\/heads\//, '') : ''
+}
+
+/**
+ * 这棵工作树是不是 `--role` 那个 worker 的「本体」。
+ *
+ * 只按名字判（目录名或分支末段 == role，或以 `<role>-` 开头）：轮换脚本拿不到「角色 → 工作树」
+ * 的登记（那属于派单侧，见 §6.5），靠名字是不猜的机械判据；判不准的后果只是把别人的脏树降级
+ * 成 notes——不会误拦别人的轮换，也不会把本角色的脏树放过去（判准即拦）。
+ */
+function isRoleWorktree(row, role, repoRoot) {
+  if (!role) return false
+  const name = worktreeLabel(row.path, repoRoot).split('/').pop() ?? ''
+  const branchTail = branchName(row).split('/').pop() ?? ''
+  const hit = (value) => value === role || value.startsWith(role + '-')
+  return hit(name) || hit(branchTail)
+}
+
+/** 子树路径是否落在工作区根之内。按路径边界比较：`public2` 不是 `public` 的子目录。 */
+function isInsideWorkspace(cwd, workspacePath) {
+  const norm = (value) => String(value ?? '').replace(/[\\/]+/g, '/').replace(/\/+$/, '').toLowerCase()
+  const child = norm(cwd)
+  const root = norm(workspacePath)
+  if (!child || !root) return false
+  return child === root || child.startsWith(root + '/')
+}
+
 const argv = process.argv.slice(2)
 const has = (f) => argv.includes(f)
 const val = (f, d) => {
@@ -287,13 +363,23 @@ if (!argv.length || has('--help') || has('-h')) {
   --draft-handoff  交接件不存在时生成骨架（最近提交 / 在飞任务 / 进行中待办 / 最近 DECISION）。
                    与 --apply 一起才写盘；「下一步建议」「轮换复盘」仍必须人工补，否则预检不放行。
   --skip-gates 跳过第 1 步的门禁（仅调试用）
+  --allow-unknown-sessions
+               会话索引里查不到的在飞任务**默认按「本工作区在飞」处理**（fail-closed：
+               索引异步落盘、归档会话、别的机器上的会话都查不到，查不到不等于不属于本区）。
+               加这个开关才放行，且每条都会写进 notes，不静默。
       --keep-old   建新会话并让它认领，但**不归档**老会话（owner 要求保留原线程时用）。
                    此时两个会话同时存在；新会话已认领 primary，老会话不再接单。
   --no-wait    归档失败不等待重试（默认最多 3 次、每次间隔 60s）
   --retry-delay <ms>  归档重试间隔（默认 60000；总耗时上限约 2 分钟）
   --selftest   在临时工作区建一个一次性会话，校验 cwd 后归档；**不碰注册表**
 
-安全点（worker 模式）：只要求「目标 worker 会话无未结任务」；协调模式仍要求全局 pendingTasks=0。
+安全点（工作树）：「git worktree list」枚举出的**每一棵**（主树 + .wt/<短名> 链接工作树）都要看；
+  子工作树与主树共用一个对象库，worker 在那里改的文件同样会在轮换里丢失。
+  · 协调模式：本工作区（含共享同一仓的子工作树）无在飞任务；**任一工作树有未提交改动即失败**；
+  · worker 模式：只要求「该 worker 会话无未结任务」+ 主树与该角色自己的工作树干净，
+    其它树脏只记 notes（不替别人的单做决定）。
+安全点（在飞任务归属）：按会话 cwd 判定；**会话索引里查不到的按「本工作区在飞」处理**（fail-closed），
+  --allow-unknown-sessions 才放行，且逐条记进 notes。任何情况下不会「查不到 → 静默忽略」。
 归档自验：归档后 GET /mesh/sessions 必须 archived:true，否则记 note 不算静默通过。`)
 
   process.exit(0)
@@ -303,6 +389,9 @@ const apply = has('--apply')
 // --keep-old: create + claim the new session but leave the old thread unarchived.
 const keepOld = has('--keep-old')
 const skipGates = has('--skip-gates')
+// 在飞任务的会话在会话索引里查不到时，默认按「本工作区在飞」拦下（fail-closed）。
+// 只有显式给这个开关才降级成 notes——预检是高危闸门，不能把「查不到」当成「不属于本区」。
+const allowUnknownSessions = has('--allow-unknown-sessions')
 const noWait = has('--no-wait')
 const retryDelay = Number(val('--retry-delay', '60000')) || 60000
 const roleArg = String(val('--role', '') || '').trim()
@@ -564,6 +653,26 @@ if (!has('--selftest')) await (async () => {
     process.exit(2)
   }
   const pendingList = Array.isArray(status.pendingTaskList) ? status.pendingTaskList : []
+  /**
+   * 会话表：一次运行只取一次（下面「老会话存在性」也用同一份），并且**显式要足够大的 limit**。
+   * `/mesh/sessions` 默认分页，本机有数百个会话；默认页里没有的会全被当成「查不到」——
+   * 那会让 fail-closed 从「兜底」变成「噪音」。
+   */
+  let sessionsView = null
+  async function loadSessions() {
+    if (sessionsView) return sessionsView
+    let rows = null
+    try {
+      const res = await fetch(`${BASE}/mesh/sessions?limit=3000`)
+      if (res.ok) {
+        const body = await res.json().catch(() => null)
+        const list = Array.isArray(body) ? body : (body?.sessions ?? null)
+        if (Array.isArray(list)) rows = list
+      }
+    } catch { /* 拿不到 = 不做归属判断，由调用方按保守处理 */ }
+    sessionsView = { ok: rows !== null, rows: rows ?? [] }
+    return sessionsView
+  }
   if (mode === 'worker') {
     const mine = pendingList.filter((t) => String(t.sessionId ?? t.targetSessionId ?? '') === oldSession)
     if (mine.length) problems.push(`worker ${roleArg} 仍有 ${mine.length} 个未结任务（${mine.map((t) => t.taskId).join(', ')}）`)
@@ -572,22 +681,43 @@ if (!has('--selftest')) await (async () => {
   } else {
     // 协调模式：只看**本工作区**的在飞任务。别的工作区（如 xiajiang）有单不该卡住本区轮换
     // ——实测 2026-11-14：一条 xiajiang 的旧 pending 让 dsh-mesh 轮换被永久拦住。
-    let cwdOf = new Map()
-    try {
-      const list = await fetchJson('/mesh/sessions')
-      const sessions = Array.isArray(list?.sessions) ? list.sessions : (Array.isArray(list) ? list : [])
-      cwdOf = new Map(sessions.map((s) => [String(s.id ?? s.sessionId ?? ''), String(s.cwd ?? '')]))
-    } catch { /* 拿不到会话表就退回全局判断（保守） */ }
-    const norm = (p) => String(p ?? '').replace(/[\\/]+/g, '/').replace(/\/+$/, '').toLowerCase()
-    const wsRoot = norm(workspacePath)
-    const mine = cwdOf.size
-      ? pendingList.filter((t) => {
-        const cwd = norm(cwdOf.get(String(t.sessionId ?? '')) ?? '')
-        return cwd.startsWith(wsRoot)
-      })
-      : pendingList
+    // 「本工作区」按路径边界包含全部子工作树：`.wt/<短名>` 的 cwd 在 `<repo>/.wt` 下，属于本区。
+    //
+    // fail-closed（T-MXGAEEM3 洞 2）：会话表是**异步落盘**的（派单后 6–10s 内可能查不到新会话），
+    // 已归档、或跑在别的机器上的会话同样查不到。旧实现按 `cwd === ''` 不匹配就把这条在飞任务丢掉，
+    // 于是「子工作树还在干活」时预检照样放行。**查不到 ≠ 不属于本工作区**：默认按在飞处理，
+    // 只有显式 --allow-unknown-sessions 才降级成逐条 notes——任何情况下都不静默忽略。
+    const view = await loadSessions()
+    const pendingRows = pendingList.map((t) => ({
+      taskId: String(t.taskId ?? '(无 taskId)'),
+      sessionId: String(t.sessionId ?? t.targetSessionId ?? ''),
+    }))
+    let mine = []
+    if (!view.ok) {
+      notes.push('无法读取 GET /mesh/sessions：在飞任务不做归属判断，一律按本工作区处理（保守）')
+      mine = pendingRows
+    } else {
+      const cwdOf = new Map(view.rows.map((s) => [String(s.id ?? s.sessionId ?? ''), String(s.cwd ?? '')]))
+      const unknown = pendingRows.filter((row) => !cwdOf.has(row.sessionId))
+      mine = pendingRows.filter((row) => cwdOf.has(row.sessionId) && isInsideWorkspace(cwdOf.get(row.sessionId), workspacePath))
+      if (unknown.length && allowUnknownSessions) {
+        for (const row of unknown) {
+          notes.push(
+            `会话索引里查不到 ${row.sessionId || '(空 sessionId)'}（${row.taskId}），已按 --allow-unknown-sessions 放行`
+              + '——若它其实属于本工作区，轮换会带走未完成的工作',
+          )
+        }
+      } else if (unknown.length) {
+        problems.push(
+          `有 ${unknown.length} 个在飞任务的会话在会话索引里查不到，按「本工作区在飞」处理（fail-closed）：`
+            + unknown.map((row) => `${row.taskId}（session ${row.sessionId || '空'}，会话索引里查不到）`).join('、')
+            + '。确认它们确实不属于本工作区后加 --allow-unknown-sessions 放行（会逐条记进 notes）',
+        )
+        mine = [...mine, ...unknown]
+      }
+    }
     if (mine.length) {
-      problems.push(`本工作区仍有 ${mine.length} 个在飞任务（${mine.map((t) => t.taskId).join(', ')}）`)
+      problems.push(`本工作区仍有 ${mine.length} 个在飞任务（${mine.map((row) => row.taskId).join(', ')}）`)
     } else {
       console.log('   本工作区无在飞任务 ✓')
       if (pendingList.length) notes.push(`全局另有 ${pendingList.length} 个在飞任务（属于其它工作区，不影响本区轮换）`)
@@ -598,21 +728,101 @@ if (!has('--selftest')) await (async () => {
   if (!oldSession) {
     problems.push(mode === 'worker' ? `worker "${roleArg}" 的 workers.sessionId 为空` : '协调会话未登记（workspaces.json.coordinator 为空）')
   } else {
-    const list = await fetchJson('/mesh/sessions')
-    const rows = list ? (Array.isArray(list) ? list : (list.sessions ?? [])) : []
-    const row = rows.find((x) => (x.id || x.sessionId) === oldSession)
-    if (!list) notes.push('无法读取 GET /mesh/sessions（跳过老会话存在性预检）')
+    const view = await loadSessions()
+    const row = view.ok ? view.rows.find((x) => (x.id || x.sessionId) === oldSession) : null
+    if (!view.ok) notes.push('无法读取 GET /mesh/sessions（跳过老会话存在性预检）')
     else if (!row) problems.push(`老会话 ${oldSession} 不在 GET /mesh/sessions 结果里（已删除？）`)
     else if (row.archived === true) { console.error(`老会话 ${oldSession} 已归档，无需轮换`); process.exit(2) }
     else console.log('   老会话存在且未归档 ✓')
   }
 
-  const gitOut = (args) => {
-    try { return execFileSync('git', args, { encoding: 'utf8', cwd: REPO, timeout: 20000 }).trim() } catch { return '' }
+  const gitOut = (args, cwd = REPO) => {
+    try { return execFileSync('git', args, { encoding: 'utf8', cwd, timeout: 20000 }).trim() } catch { return '' }
   }
-  const dirty = gitOut(['status', '--porcelain'])
-  if (dirty) problems.push(`工作区有未提交改动（${dirty.split(/\r?\n/).length} 项）`)
-  else console.log('   工作区干净 ✓')
+  const gitOk = (args, cwd = REPO) => {
+    try { execFileSync('git', args, { cwd, timeout: 20000, stdio: 'ignore' }); return true } catch { return false }
+  }
+
+  /**
+   * 枚举本仓全部工作树（主树 + `.wt/*` 链接工作树）并逐个取脏文件。
+   *
+   * 为什么必须逐个看（T-MXGAEEM3 洞 1）：`.wt/<短名>` 是**同一仓**的 linked worktree，共用对象库；
+   * 只跑主树的 `git status` 时，worker 正在改的文件对预检完全不可见——实测主树 `dirty=0`、
+   * `.wt/rotation-config-ui` `dirty=7`，预检仍显示「工作区干净 ✓」，轮换照样放行。
+   *
+   * 返回 null 表示拿不到工作树列表（不是 git 工作区），调用方退回只查主树的老行为。
+   */
+  function inspectWorktrees() {
+    const raw = gitOut(['worktree', 'list', '--porcelain'])
+    if (!raw) return null
+    const parsed = parseWorktreeList(raw)
+    if (!parsed.length) return null
+    const mainHead = parsed[0].head || ''
+    const mainBranch = branchName(parsed[0])
+    const trees = parsed.map((row) => {
+      const status = gitOut(['status', '--porcelain'], row.path)
+      const files = status ? status.split(/\r?\n/).filter(Boolean) : []
+      const label = worktreeLabel(row.path, REPO)
+      return {
+        path: row.path,
+        label,
+        head: row.head || '',
+        branch: branchName(row),
+        isMain: label === '(主树)',
+        dirty: files.length,
+        files,
+      }
+    })
+    for (const tree of trees) {
+      // 「陈旧」= HEAD 已合进主树 HEAD（没有独有提交）**且**没有未提交改动。
+      // 有脏改动的树可能正在干活，不能因为分支合并过就当废弃。
+      tree.merged = false
+      if (!tree.isMain && tree.head && mainHead) {
+        tree.merged = tree.head === mainHead || gitOk(['merge-base', '--is-ancestor', tree.head, mainHead])
+      }
+    }
+    return { trees, mainBranch }
+  }
+
+  // 脏文件预览：`M plugins/mesh-waker/client.js, ?? test/x.test.mjs …等 N 个`
+  const previewFiles = (tree) => {
+    const shown = tree.files.slice(0, 4).map((line) => line.trim())
+    return shown.join(', ') + (tree.files.length > shown.length ? ` 等 ${tree.files.length} 个` : '')
+  }
+
+  const worktrees = inspectWorktrees()
+  if (!worktrees) {
+    // 非 git 工作区（或 git 不可用）：退回只查主树，并说明覆盖范围缩小了——不假装已经看全。
+    const dirty = gitOut(['status', '--porcelain'])
+    if (dirty) problems.push(`工作区有未提交改动（${dirty.split(/\r?\n/).length} 项）`)
+    else console.log('   工作区干净 ✓')
+    notes.push('拿不到 `git worktree list`（不是 git 工作区？）→ 只检查了主树，子工作树未被覆盖')
+  } else {
+    const total = worktrees.trees.length
+    const dirtyTrees = worktrees.trees.filter((tree) => tree.dirty > 0)
+    // 协调模式：任一工作树脏即失败；worker 模式：主树 + 本角色自己的工作树，其余只进 notes。
+    const ownDirty = mode === 'worker'
+      ? dirtyTrees.filter((tree) => tree.isMain || isRoleWorktree(tree, roleArg, REPO))
+      : dirtyTrees
+    for (const tree of ownDirty) {
+      problems.push(`工作树有未提交改动：${tree.label}（${tree.dirty} 个文件：${previewFiles(tree)}）`)
+    }
+    for (const tree of dirtyTrees.filter((tree) => !ownDirty.includes(tree))) {
+      notes.push(
+        `别的子工作树有未提交改动：${tree.label}（${tree.dirty} 个文件）—— 不属于这次轮换的范围，未拦截`,
+      )
+    }
+    if (!dirtyTrees.length) console.log(`   工作树干净 ✓（主树 + ${Math.max(total - 1, 0)} 个链接工作树）`)
+    else if (!ownDirty.length) console.log('   本角色相关的工作树干净 ✓（其它子工作树有改动，见 notes）')
+
+    const stale = worktrees.trees.filter((tree) => tree.merged && tree.dirty === 0)
+    if (stale.length) {
+      notes.push(
+        `陈旧工作树（HEAD 无独有提交、已合进主树 ${worktrees.mainBranch || 'HEAD'}，且工作树干净）`
+          + `→ 按 §6.5 用完即删：${stale.map((tree) => tree.label).join('、')}`,
+      )
+    }
+  }
 
   const unpushed = gitOut(['rev-list', '--count', '@{u}..HEAD'])
   if (unpushed && unpushed !== '0') problems.push(`有 ${unpushed} 个未推送提交`)
@@ -724,6 +934,9 @@ if (!has('--selftest')) await (async () => {
   )
 
   if (!apply) {
+    // dry-run 也要把 notes 打出来：否则「预检通过」时看不到任何提示——「别的子工作树正在改文件」
+    // 「会话索引里查不到的任务已放行」这类信息只有 --apply 才可见，等于让人在只有 dry-run 的阶段瞎猜。
+    for (const n of notes) console.log(`注意：${n}`)
     console.log('\ndry-run：未做任何改动（加 --apply 执行）')
     process.exit(0)
   }
