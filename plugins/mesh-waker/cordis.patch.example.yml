@@ -52,6 +52,8 @@
         # Rotation watchdog (T-mx1lsm37): sessions that have outgrown their log get ONE reminder
         # per cooldown window, delivered to the workspace coordinator. Rotating is never automatic
         # (owner 2026-11-29: fix the signal, keep it manual). 0 disables the whole pass.
+        # All three are also editable from Settings -> Plugins -> mesh-waker (T-MXG9UIS5), where
+        # the interval/cooldown are entered in minutes/hours; the values here are the initial ones.
         rotationWatchdogMs: 21600000
         rotationWatchdogMB: 8
         rotationWatchdogCooldownMs: 86400000

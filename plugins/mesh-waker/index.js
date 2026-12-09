@@ -32,7 +32,7 @@ import { classifyTurnEnd, buildReceipt, receiptNoticeText, deriveLivenessState, 
 import { MESH_DISPATCH_TOOL, MESH_ASK_TOOL, DISPATCH_OUTPUT, ASK_OUTPUT, MESH_COMPLETE_TOOL, COMPLETE_OUTPUT, MESH_THREAD_TOOL, THREAD_OUTPUT, MESH_REBIND_TOOL, REBIND_OUTPUT, MESH_CANCEL_TOOL, CANCEL_OUTPUT, MESH_LOCK_TOOL, LOCK_OUTPUT, MESH_TASKS_TOOL, TASKS_OUTPUT, MESH_ACK_TOOL, ACK_OUTPUT, MESH_SESSIONS_TOOL, SESSIONS_OUTPUT, validateToolSchema, buildDispatchMeta } from './lib/tools.mjs'
 import { hubConsoleUrlFor, SESSION_PAGE_DEFAULT, SESSION_PAGE_MAX, paginateSessions, selectLocalSessions, normalizeThread, withTaskHeader, ROLE_UNRECOGNIZED_MAX } from './lib/session.mjs'
 import { resolveTaskText, storeTaskText, compactTaskRows } from './lib/tasks.mjs'
-import { LOG_MAX_BYTES_DEFAULT, clampInterval, resolveUnreadWatchdog, resolveRotationWatchdog, normalizeSha } from './lib/settings.mjs'
+import { LOG_MAX_BYTES_DEFAULT, clampInterval, resolveUnreadWatchdog, resolveRotationWatchdog, resolveRotationWatchdogPatch, normalizeSha } from './lib/settings.mjs'
 import { classifyRotationCandidate, describeRotationNotice, pruneCooldownLedger } from './lib/rotation-watchdog.mjs'
 import { classifyOverdue, describeOverdue } from './lib/unread-watchdog.mjs'
 import { findOutboundSession, readLogTail } from './lib/origin-scan.mjs'
@@ -452,7 +452,24 @@ const SAVED_CONFIG_KEYS = [
   'conversationCooldownMs',
   'unreadWatchdogMs',
   'unreadOverdueMs',
+  // T-MXG9UIS5: the rotation thresholds are editable from the settings card now, so the
+  // config.json fallback (used when the Loader exposes no editable row) must replay them
+  // too — a value the card accepted but the next boot ignored would be worse than no field.
+  'rotationWatchdogMB',
+  'rotationWatchdogMs',
+  'rotationWatchdogCooldownMs',
 ]
+
+/** Saved-config keys that are numbers; everything else is stored as-is (booleans, enums). */
+const NUMERIC_SAVED_CONFIG_KEYS = new Set([
+  'branchReuseHours',
+  'resetAfterHours',
+  'maxWakes',
+  'catchUpDelayMs',
+  'rotationWatchdogMB',
+  'rotationWatchdogMs',
+  'rotationWatchdogCooldownMs',
+])
 
 /**
  * How long after the hub comes up the first unread reconciliation runs (T-mwmcxog4). Deliberately
@@ -752,12 +769,14 @@ function normalize(config) {
   const saved = readSavedConfig()
   for (const key of SAVED_CONFIG_KEYS) {
     if (saved[key] !== undefined) {
-      built[key] = key === 'branchReuseHours' || key === 'resetAfterHours' || key === 'maxWakes' || key === 'catchUpDelayMs'
-        ? Number(saved[key])
-        : saved[key]
+      built[key] = NUMERIC_SAVED_CONFIG_KEYS.has(key) ? Number(saved[key]) : saved[key]
     }
   }
-  return built
+  // The saved file is this plugin's own, but a human may have edited it, and the loop above
+  // copies numbers without looking at them. Re-running the resolver keeps a garbage number
+  // from becoming a watchdog that can never fire (or one that fires every pass) — and it is
+  // the same clamp `/mesh/status` reports, so the card cannot show something else.
+  return { ...built, ...resolveRotationWatchdog(built) }
 }
 
 /** Fingerprints may arrive with colons, spaces or upper case; compare them normalised. */
@@ -4081,6 +4100,10 @@ export function apply(ctx, config) {
     }
     if (patch.sidebarLeft !== undefined) next.sidebarLeft = patch.sidebarLeft !== false
     if (patch.sidebarRight !== undefined) next.sidebarRight = patch.sidebarRight !== false
+    // T-MXG9UIS5: the rotation watchdog thresholds were deployment-only. Validation (and the
+    // accepted ranges) live in lib/settings.mjs so a save cannot accept a value the loader
+    // would rewrite; a bad value throws, which the endpoint turns into a readable `error`.
+    Object.assign(next, resolveRotationWatchdogPatch(patch))
     if (!Object.keys(next).length) throw new Error('nothing to save')
 
     Object.assign(c, next)
@@ -10284,6 +10307,17 @@ export function apply(ctx, config) {
                 }
               })(),
               ...state,
+              // T-MXG9UIS5: the thresholds this instance is ACTUALLY using, so the settings card
+              // can show them instead of guessing. They are read from `c` — a save reassigns it at
+              // once — rather than from state.rotationWatchdog, which only describes the last pass
+              // and would be missing or stale before the first one runs. Existing fields keep their
+              // meaning; these three are additive.
+              rotationWatchdog: {
+                ...(state.rotationWatchdog ?? {}),
+                mb: c.rotationWatchdogMB,
+                intervalMs: c.rotationWatchdogMs,
+                cooldownMs: c.rotationWatchdogCooldownMs,
+              },
               throttled: throttleSummary(),
               historyCached: history.size,
             }),

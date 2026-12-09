@@ -50,6 +50,20 @@ export function resolveUnreadWatchdog(config = {}) {
 }
 
 /**
+ * The three rotation-watchdog thresholds (default + accepted range) as ONE table (T-MXG9UIS5).
+ *
+ * Two callers must agree on these numbers: `resolveRotationWatchdog` (the loader, which clamps and
+ * must never fail) and `resolveRotationWatchdogPatch` (a save from the settings card, which must
+ * reject a typo instead of silently substituting a default). Two hand-written copies of "1–10000"
+ * is exactly how a card starts accepting values the loader then rewrites.
+ */
+export const ROTATION_WATCHDOG_LIMITS = {
+  rotationWatchdogMs: { fallback: 21_600_000, min: 0, max: 86_400_000 },
+  rotationWatchdogMB: { fallback: 8, min: 1, max: 10_000 },
+  rotationWatchdogCooldownMs: { fallback: 86_400_000, min: 0, max: 30 * 86_400_000 },
+}
+
+/**
  * The rotation watchdog (T-mx1lsm37).
  *
  * `watchdogMs` 0 disables the timer entirely (and the check returns before touching the disk), so
@@ -64,12 +78,47 @@ export function resolveRotationWatchdog(config = {}) {
   // not carry a path that could drift (T-mx1nsuk7).
   const rawAdvice = config?.rotationWatchdogAdvice
   const advice = rawAdvice === undefined || rawAdvice === null ? '' : String(rawAdvice)
+  const clamped = (key) => {
+    const { fallback, min, max } = ROTATION_WATCHDOG_LIMITS[key]
+    return clampDuration(config?.[key], fallback, min, max)
+  }
   return {
-    rotationWatchdogMs: clampDuration(config?.rotationWatchdogMs, 21_600_000, 0, 86_400_000),
-    rotationWatchdogMB: clampDuration(config?.rotationWatchdogMB, 8, 1, 10_000),
-    rotationWatchdogCooldownMs: clampDuration(config?.rotationWatchdogCooldownMs, 86_400_000, 0, 30 * 86_400_000),
+    rotationWatchdogMs: clamped('rotationWatchdogMs'),
+    rotationWatchdogMB: clamped('rotationWatchdogMB'),
+    rotationWatchdogCooldownMs: clamped('rotationWatchdogCooldownMs'),
     rotationWatchdogAdvice: advice,
   }
+}
+
+/**
+ * Validate the three thresholds as they arrive from the settings card (T-MXG9UIS5).
+ *
+ * Why this exists next to `resolveRotationWatchdog`: a deployment value that is wrong should
+ * degrade to the default at boot (that path must never throw), but a save is a direct instruction
+ * from the owner, and silently clamping `-5` to `1` or turning `"abc"` into `8` would make the card
+ * lie about what it stored. So this one throws a readable error and returns only the keys the
+ * caller actually supplied (a partial save must not rewrite the other two).
+ *
+ * Rounding matches `clampDuration` exactly, so a saved number never disagrees with the number the
+ * next boot computes from it. `null` / `''` / booleans / arrays are rejected rather than coerced:
+ * `Number(null)` and `Number('')` are both `0`, which is a *legitimate* value for the two duration
+ * keys ("disabled") — coercing there would turn an empty input into "turn the watchdog off".
+ */
+export function resolveRotationWatchdogPatch(patch = {}) {
+  const next = {}
+  for (const [key, { min, max }] of Object.entries(ROTATION_WATCHDOG_LIMITS)) {
+    const raw = patch?.[key]
+    if (raw === undefined) continue
+    if (raw === null || raw === '' || typeof raw === 'boolean' || Array.isArray(raw)) {
+      throw new Error(`${key} must be a number (got ${JSON.stringify(raw)})`)
+    }
+    const parsed = Number(raw)
+    if (!Number.isFinite(parsed)) throw new Error(`${key} must be a finite number (got ${JSON.stringify(raw)})`)
+    const value = Math.round(parsed)
+    if (value < min || value > max) throw new Error(`${key} must be between ${min} and ${max} (got ${value})`)
+    next[key] = value
+  }
+  return next
 }
 
 /**

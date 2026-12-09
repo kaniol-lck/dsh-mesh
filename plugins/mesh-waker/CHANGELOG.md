@@ -14,6 +14,12 @@
   - **空结果带 `note`**：一句话说清「本次查询无结果 ≠ 本机没有别的会话」，并给出下一步（放宽过滤 / 读 REST）。
   - `mesh_dispatch` 三条报错/提示里的 `list_local_sessions`（本机并不存在这个工具）改为指向 `mesh_sessions`。
   - `test/mesh-sessions.test.mjs`：`selectLocalSessions()` 纯函数覆盖空过滤 / workspace 过滤（slug、cwd、存储目录名三种写法）/ live 过滤 / 含归档 / limit 夹取，另断言 `mesh_sessions` 的**输入参数与输出 schema** 都通过宿主的 JSON Schema 子集校验（T-236 那类「注册静默失败」的守卫）。
+- **轮换看门狗的三个阈值可以在设置卡片里改了**（T-MXG9UIS5）：`rotationWatchdogMB` / `rotationWatchdogMs` / `rotationWatchdogCooldownMs` 原先只能改部署补丁，`/mesh/status` 也不回显，owner 想调「多少 MB 算该轮换了」必须去机器上翻 `cordis.patch.yml`。现在：
+  - 卡片（设置 → 插件 → mesh-waker）新增「轮换阈值（MB）」「扫描间隔（分钟）」「提醒静默（小时）」三项，按分钟/小时输入、保存时换算成毫秒（`0` 仍是「关闭」，文案写明）。
+  - `POST /mesh/config` 接受这三项，校验与 `lib/settings.mjs` 的 clamp **同一张范围表**：越界 / 负数 / `NaN` / `null` / 空串 / 布尔一律报错并指出键名（不静默落成默认值——卡片存了个看不见的「8」比拒绝更糟），合法值按 `clampDuration` 同样的规则取整，因此保存值与下次启动算出的值永远一致。
+  - 持久化走 DSH 的 `configEditor.edit`（保存后插件将重载，卡片提示已改为此文案）；Loader 没有可编辑行时仍按既有回退链落到 `~/.dsh/mesh-waker/config.json`，这三个键已加进回放白名单，重启后仍然生效。
+  - `GET /mesh/status.rotationWatchdog` 新增 `mb` / `intervalMs` / `cooldownMs`（当前生效值，第一次巡检之前也有），既有字段语义不变。
+  - 启动时读回的三个值会再过一遍 `resolveRotationWatchdog`：手改配置写出越界数字时按 clamp 生效，状态页显示的就是实际用的值。
 
 ### Fixed
 

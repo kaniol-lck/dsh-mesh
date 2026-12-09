@@ -128,6 +128,49 @@ function formatStamp(value) {
   return pad(date.getMonth() + 1) + '-' + pad(date.getDate()) + ' ' + pad(date.getHours()) + ':' + pad(date.getMinutes()) + ':' + pad(date.getSeconds())
 }
 
+/**
+ * Rotation-watchdog units (T-MXG9UIS5).
+ *
+ * The card edits minutes and hours because that is what a human thinks in, while the config keys
+ * are milliseconds. Kept as pure module-scope functions (and exposed through the VM test hook) so
+ * the conversion is testable without a browser — the same reason formatDuration lives at this
+ * level rather than inside the component.
+ *
+ * A field that does not hold a usable number converts to `null`, never `NaN`: the caller sends the
+ * null through, the server answers with a readable "must be a number (got null)", and the user sees
+ * why the save failed. `JSON.stringify(NaN)` would have produced that same null by accident, but
+ * relying on it means the reason lives in the serialiser rather than in this function.
+ */
+function rotationFieldToMs(value, perUnit) {
+  const parsed = Number(value)
+  if (value === null || value === undefined || value === '' || !Number.isFinite(parsed) || parsed < 0) return null
+  return Math.round(parsed * perUnit)
+}
+
+function rotationMsToField(value, perUnit) {
+  const parsed = Number(value)
+  if (value === null || value === undefined || value === '' || !Number.isFinite(parsed) || parsed < 0) return null
+  return Math.round(parsed / perUnit)
+}
+
+/** 「扫描间隔（分钟）」 <-> `rotationWatchdogMs`. */
+function rotationMinutesToMs(minutes) {
+  return rotationFieldToMs(minutes, 60_000)
+}
+
+function rotationMsToMinutes(ms) {
+  return rotationMsToField(ms, 60_000)
+}
+
+/** 「提醒静默（小时）」 <-> `rotationWatchdogCooldownMs`. */
+function rotationHoursToMs(hours) {
+  return rotationFieldToMs(hours, 3_600_000)
+}
+
+function rotationMsToHours(ms) {
+  return rotationMsToField(ms, 3_600_000)
+}
+
 /** Group tasks by batchId (ungrouped at the bottom), newest batch first. */
 function groupTasksByBatch(tasks) {
   const rows = Array.isArray(tasks) ? tasks.slice() : []
@@ -238,6 +281,12 @@ try {
             sessionTitle: data.config?.sessionTitle ?? 'mesh 收件箱',
             resetAfterHours: String(data.config?.resetAfterHours ?? 12),
             maxWakes: String(data.config?.maxWakes ?? 50),
+            // T-MXG9UIS5: the thresholds the watchdog is really using. `/mesh/status` reports them
+            // even before the first pass, so a fresh install shows the defaults (8 MB / 360 分钟 /
+            // 24 小时) instead of an empty box that would overwrite them with nothing.
+            rotationWatchdogMB: String(data.rotationWatchdog?.mb ?? 8),
+            rotationWatchdogMinutes: String(rotationMsToMinutes(data.rotationWatchdog?.intervalMs ?? 21_600_000) ?? 360),
+            rotationWatchdogHours: String(rotationMsToHours(data.rotationWatchdog?.cooldownMs ?? 86_400_000) ?? 24),
           })
           setError(null)
         } catch (err) {
@@ -278,11 +327,21 @@ try {
               sessionTitle: draft.sessionTitle,
               resetAfterHours: Number(draft.resetAfterHours),
               maxWakes: Number(draft.maxWakes),
+              // T-MXG9UIS5: minutes/hours -> the milliseconds the watchdog reads. An unusable
+              // field becomes null, which the server rejects with a readable error (never NaN).
+              rotationWatchdogMB: Number(draft.rotationWatchdogMB),
+              rotationWatchdogMs: rotationMinutesToMs(draft.rotationWatchdogMinutes),
+              rotationWatchdogCooldownMs: rotationHoursToMs(draft.rotationWatchdogHours),
             }),
           })
+          // A persisted save normally went through the Loader's config editor, which is what
+          // triggers the plugin reload; the fallback paths set `reason` instead, and those only
+          // take effect on the next start — saying "插件将重载" there would be a false promise.
           setNotice(
             result.persisted
-              ? '已保存并写入 profile 配置。'
+              ? result.reason
+                ? '已保存（回退方式：' + result.reason + '），重启后生效。'
+                : '已保存，插件将重载（轮换阈值等普通字段在重载后按新值生效）。'
               : '已在本实例生效，但未能写回配置：' + (result.reason || 'unknown') + '（重启后可能丢失）',
           )
           await load()
@@ -464,6 +523,33 @@ try {
         h(Field, { label: '会话标题' }, ui.input({ value: draft.sessionTitle, onChange: (event) => setDraft({ ...draft, sessionTitle: event.target.value }) })),
         h(Field, { label: '轮转（小时）' }, ui.input({ value: draft.resetAfterHours, onChange: (event) => setDraft({ ...draft, resetAfterHours: event.target.value }) })),
         h(Field, { label: '轮转（次数）' }, ui.input({ value: draft.maxWakes, onChange: (event) => setDraft({ ...draft, maxWakes: event.target.value }) })),
+        // T-MXG9UIS5: the rotation watchdog thresholds. Minutes/hours on screen, milliseconds in
+        // the config — the conversion is in rotationMinutesToMs / rotationHoursToMs above.
+        h(
+          Field,
+          { label: '轮换阈值（MB）' },
+          ui.input({
+            value: draft.rotationWatchdogMB,
+            onChange: (event) => setDraft({ ...draft, rotationWatchdogMB: event.target.value }),
+          }),
+        ),
+        h(
+          Field,
+          { label: '扫描间隔（分钟）' },
+          ui.input({
+            value: draft.rotationWatchdogMinutes,
+            onChange: (event) => setDraft({ ...draft, rotationWatchdogMinutes: event.target.value }),
+          }),
+        ),
+        h(
+          Field,
+          { label: '提醒静默（小时）' },
+          ui.input({
+            value: draft.rotationWatchdogHours,
+            onChange: (event) => setDraft({ ...draft, rotationWatchdogHours: event.target.value }),
+          }),
+        ),
+        h('div', { style: styles.hint }, '以上三项来自轮换看门狗：扫描间隔填 0 = 关闭（不再检查会话日志大小）。'),
         h(
           'div',
           { style: { display: 'flex', gap: 8, alignItems: 'center', marginTop: 2 } },
@@ -3276,5 +3362,15 @@ try {
 // VM test hook: harnesses that evaluate this file without React (see the dynamic-id test)
 // opt in by defining the global, so runtime behaviour and globals stay unchanged.
 if (typeof globalThis !== 'undefined' && typeof globalThis.__meshWakerTestHook === 'function') {
-  globalThis.__meshWakerTestHook({ staleVersionNotice, formatTaskStatus, formatDuration, formatStamp, groupTasksByBatch })
+  globalThis.__meshWakerTestHook({
+    staleVersionNotice,
+    formatTaskStatus,
+    formatDuration,
+    formatStamp,
+    groupTasksByBatch,
+    rotationMinutesToMs,
+    rotationMsToMinutes,
+    rotationHoursToMs,
+    rotationMsToHours,
+  })
 }

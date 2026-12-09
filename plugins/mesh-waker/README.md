@@ -50,7 +50,7 @@ dsh plugin --profile web add dsh-mesh-waker
 ## 它提供什么
 
 - **唤醒端点**：`/mesh/wake`，校验 HMAC 与时间窗；错误签名直接拒绝，不消耗会话；
-- **设置页**：中枢地址、信任级别（strict / normal / full）、按设备信任、收件箱目录、投递方式、启动补收；
+- **设置页**：中枢地址、信任级别（strict / normal / full）、按设备信任、收件箱目录、投递方式、启动补收、轮换看门狗阈值（阈值 MB / 扫描间隔 / 提醒静默）；
 - **收件箱**：右栏「开始」里的「Mesh 信箱」卡片 + 左侧侧边栏整页视图，按会话聚合、悬停预览、点击跳转、按收发着色；
 - **本地历史缓存**：中枢只保留 7 天消息，插件把见过的消息镜像到本地 `history.json`，不过期；
 - **会话绑定**：会话 ↔ mesh conversation 的映射分「唤醒路由」与「面板显示」两个字段，互不干扰；
@@ -130,9 +130,9 @@ dsh plugin --profile web add dsh-mesh-waker
 | `unboundDeliveryMode` | `auto-create` | 未绑定 conversation 的处置：`auto-create`（在收件箱工作区建一个会话并绑定，同对话复用）或 `park`（标已读、进 `unbound.jsonl` 等人工绑定） |
 | `unboundAutoCreateMaxPerHour` | `6` | 每小时最多自动建几个会话；超限退回 park 并 WARN。计数持久化在 `unbound-auto-create.json`，重启不清零 |
 | `restartGraceMs` | `300000` | 重启后判定「确实没活过」的宽限期：期间不判 `lost`，期满仍无生命迹象才发回执 |
-| `rotationWatchdogMs` | `21600000` | 轮换看门狗的检查间隔（clamp 0–86400000ms；0 = 关闭；T-mx1lsm37）：定期看已登记会话的日志大小，超过阈值就提醒该工作区的协调者 |
-| `rotationWatchdogMB` | `8` | 会话日志达到多少 MB 算「该轮换了」（clamp 1–10000）。waker 只看得到大小，精确指标归 `session-rotation.mjs` |
-| `rotationWatchdogCooldownMs` | `86400000` | 同一会话在多少毫秒内只提醒一次（持久化，重启不重置） |
+| `rotationWatchdogMs` | `21600000` | 轮换看门狗的检查间隔（clamp 0–86400000ms；0 = 关闭；T-mx1lsm37）：定期看已登记会话的日志大小，超过阈值就提醒该工作区的协调者。**设置页可改**（「扫描间隔（分钟）」） |
+| `rotationWatchdogMB` | `8` | 会话日志达到多少 MB 算「该轮换了」（clamp 1–10000）。waker 只看得到大小，精确指标归 `session-rotation.mjs`。**设置页可改**（「轮换阈值（MB）」） |
+| `rotationWatchdogCooldownMs` | `86400000` | 同一会话在多少毫秒内只提醒一次（持久化，重启不重置）。**设置页可改**（「提醒静默（小时）」） |
 | `rotationWatchdogAdvice` | `''` | 追加到轮换提醒末尾的一行提示，供部署方填**本机**的轮换命令；默认空 = 不追加。waker 不含任何仓库路径（那会漂），也不假设工具存在（T-mx1nsuk7）|
 
 ### 限速与节流
@@ -544,7 +544,7 @@ pending ──turn/start──▶ started ──turn/end / mesh_complete──�
 
 设置页按功能分五章、每章可折叠：**接入**（中枢登记/控制台/唤醒端口/接入向导占位）、**唤醒行为**（信任级别、投递方式、`maxWakes`、`resetAfterHours`、启动补收、投递模式、发送方指定、按设备信任）、**界面**（`entryLabel`、收件箱目录、本机会话归档）、**任务与回执**（回执状态、任务库保留策略、去任务面板）、**维护**（本地缓存、清缓存、轮换令牌、右栏状态）。
 
-- **可编辑**：`saveConfig` 白名单内的字段（`trust` / `delivery` / `maxWakes` / `resetAfterHours` / `catchUpOnStart` / `boundDeliveryMode` / `allowSenderDeliveryMode` / `workspacePath` 等）在 UI 里直接改，保存走 `POST /mesh/config`，成功提示「已保存」、失败显示服务端原文；保存后重新拉 `/mesh/status`，控件值以服务端为准。
+- **可编辑**：`saveConfig` 白名单内的字段（`trust` / `delivery` / `maxWakes` / `resetAfterHours` / `catchUpOnStart` / `boundDeliveryMode` / `allowSenderDeliveryMode` / `workspacePath` / 轮换看门狗三阈值等）在 UI 里直接改，保存走 `POST /mesh/config`，成功提示「已保存，插件将重载」、失败显示服务端原文；保存后重新拉 `/mesh/status`，控件值以服务端为准（轮换阈值读 `status.rotationWatchdog.mb / intervalMs / cooldownMs`，卡片按分钟/小时显示，保存时换算成毫秒）。
 - **只读**：不在白名单里的项（如 `entryLabel`、`tasksRetentionDays`、`tasksMaxRows`）灰显并在 tooltip 标注「需改配置文件并重启」，不做成假可编辑。
 - 布局：每行 flex（`min-height:32px`、`gap:16px`），标题/说明 `flex:1; min-width:0; overflow:hidden; text-overflow:ellipsis; white-space:nowrap`，控件 `flex-shrink:0`，完整文本放行级 `title`。
 
