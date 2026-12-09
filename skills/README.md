@@ -41,6 +41,25 @@ dsh-mesh-skills install --dest ./skills # 自定义目录
 > **工作区不要再自带脚本副本。** 需要哪项能力就装技能，工作区 `AGENTS.md` 只写「用哪个技能、怎么调」。
 > 副本一旦出现就会各自演化（实测：`roadmap.mjs` 在两个仓已分叉成不同哈希）。
 
+## 触发键（`triggers`）
+
+技能**只有 `description` 命中时才会被加载**：正文里写再多能力，没命中就等于不存在。
+所以每个 `SKILL.md` 的 frontmatter 都要声明用户真会说出口的 `triggers`，且**每个词都要出现在
+`description` 里**——新增章节时顺手回填触发键，否则新能力永远等不到加载它的那句话。
+
+```yaml
+---
+name: worklog
+triggers: [轮换, rotate-session, 交接, tool-doctor, check-team, 缺陷回流, 待办, 路线图]
+description: …（上面每一个词都要在这句里出现）
+---
+```
+
+- 流式 `[a, b]`（可换行）与块式 `- a` 都支持；大小写不敏感，中文按子串匹配；
+- 3–10 个，写命令名或用户原话，不要堆同义词「覆盖」；
+- 门禁：`node scripts/check-skill-triggers.mjs`（`--json` 机读、`--root <dir>` 指定树），
+  与 `plugin check` 其余门禁同一条 CI job。
+
 ## 发布说明
 
 - 版本见 `CHANGELOG.md`；当前 `0.1.0`（MVP，**尚未 `npm publish`**，发布需 owner 明确批准）；

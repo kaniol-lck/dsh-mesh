@@ -92,6 +92,14 @@ jobs:
       - name: Skills synced to this machine
         run: node scripts/check-skills-synced.mjs
 
+      # 技能触发键：技能只在 `description` 命中时才会被加载，而 description 从不随着
+      # SKILL.md 新增章节更新——`worklog` 的 §9/§10/§13 写着 rotate-session / check-team /
+      # tool-doctor，description 里却一个词都没有：能力在、触发词不在，等于没有。
+      # 补那几处描述只是止血；这道门禁要求每个 skills/*/SKILL.md 声明 triggers，
+      # 且每个词都出现在 description 里，新章节不回填触发键就红。
+      - name: Skill triggers reach the description
+        run: node scripts/check-skill-triggers.mjs
+
       - name: No duplicate tool implementations
         run: node scripts/check-duplicates.mjs
 

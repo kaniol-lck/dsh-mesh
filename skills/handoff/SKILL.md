@@ -1,6 +1,7 @@
 ---
 name: handoff
-description: 把工作区 + 上下文摘要 + 依赖清单打成带 sha256 的 bundle，经 mesh blob 通道交给另一台机器/另一个 agent；接收方自动校验依赖，缺什么按两轮协议回问。当需要换机器继续干活、把会话上下文交给别的 agent、或大改动分两阶段由不同 agent 完成时使用。
+triggers: [handoff, 交接, 换机器, bundle, 依赖校验, 另一台机器]
+description: 把工作区 + 上下文摘要 + 依赖清单打成带 sha256 的 handoff bundle，经 mesh blob 通道交给另一台机器/另一个 agent；接收方自动做依赖校验，缺什么按两轮协议回问。当需要换机器继续干活、把会话上下文交接给别的 agent、或大改动分两阶段由不同 agent 完成时使用。
 whenToUse: 换机器继续同一件事；把一块工作交接给另一个 agent；两台机器之间搬工作区但不想手打包；收到 handoff bundle 需要解包并校验依赖
 ---
 

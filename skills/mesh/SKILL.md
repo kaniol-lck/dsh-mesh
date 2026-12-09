@@ -1,7 +1,8 @@
 ---
 name: mesh
-description: 局域网 agent 中枢 dsh-mesh 的协作约定：开工查收件箱、找在线伙伴、发离线可靠消息、维护共享黑板。当任务涉及 mesh、dsh-mesh、跨机器 agent、hermes、共享黑板，或需要与其他 agent 交换消息时使用。
-whenToUse: 会话开始时检查有没有别的 agent 留言；需要找另一台机器/另一个 agent 协作或交接；需要把结论、环境变更、待办共享出去；或用户提到 mesh / 其他电脑 / 其他 agent / Hermes / 常开主机时
+triggers: [收件箱, 黑板, 发消息, 多会话分工, 角色投影, 轮换看门狗, hermes]
+description: 局域网 agent 中枢 dsh-mesh 的协作约定：开工查收件箱、找在线伙伴、发消息、维护共享黑板、多会话分工与角色投影，以及该轮换却没人提时的轮换看门狗。当任务涉及 mesh、dsh-mesh、跨机器 agent、hermes、共享黑板，或需要与其他 agent 交换消息、交接会话时使用。
+whenToUse: 会话开始时检查有没有别的 agent 留言；需要找另一台机器/另一个 agent 协作或交接；需要把结论、环境变更、待办共享出去；收到 `[轮换提醒]` 要看轮换看门狗的依据与局限；或用户提到 mesh / 其他电脑 / 其他 agent / Hermes / 常开主机时
 ---
 
 # dsh-mesh 协作约定

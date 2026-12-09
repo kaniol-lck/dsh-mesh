@@ -1,7 +1,8 @@
 ---
 name: worklog
-description: 给多会话/多 agent 项目用的轻量台账工具链：todo/<角色>.md 记最小任务，WORKLOG.md 记叙事与决策，roadmap.mjs 渲染总览与阶段性关口，defects.mjs 做缺陷回流统计。当需要跨会话分工、跟踪「谁在做什么/什么卡住了/什么算做完」、或想机械判定「哪些做完=能力闭环」时使用。
-whenToUse: 多个 agent 会话并行做一个项目；需要可审计的任务台账；需要把路线图/里程碑自动生成；需要统计反复出现的同类问题以决定何时立规
+triggers: [轮换, rotate-session, 交接, tool-doctor, check-team, 缺陷回流, 待办, 路线图]
+description: 给多会话/多 agent 项目用的轻量台账工具链：`todo/<角色>.md` 记待办与验收、`WORKLOG.md` 记叙事与决策、`roadmap.mjs` 生成路线图与阶段性关口、`defects.mjs` 做缺陷回流统计；也管会话轮换（`rotate-session`：交接件、轮换反馈、安全点）、登记表对账（`check-team`）、写待办（`add-todo`）与工作区工具自检（`tool-doctor`）。当需要跨会话分工、机械判定「哪些做完=能力闭环」、把会话交接给新会话，或要轮换/自检工作区工具时使用。
+whenToUse: 多个 agent 会话并行做一个项目；需要可审计的任务台账；需要把路线图/里程碑自动生成；需要统计反复出现的同类问题以决定何时立规；用户说「轮换 / 交接会话」或 `[轮换提醒]` 已到；怀疑工作区工具是过期副本
 ---
 
 # worklog：agent 项目的台账与总览

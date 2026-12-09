@@ -22,10 +22,11 @@ node test/waker-endpoints.test.js     # waker 端点测试
 node scripts/check-paths.mjs          # 路径/内网拓扑门禁（必须 0）
 python scripts/check-secrets.py       # 凭据扫描（必须 0）
 node scripts/check-loadable.mjs       # 客户端 bundle 可加载性
+node scripts/check-skill-triggers.mjs # 技能触发键：triggers 每个词都要在 description 里（必须 0）
 python scripts/release.py --preflight # 发版预检（改到发布相关时）
 ```
 
-CI 会在 push / PR 时跑其中前两项，失败即挡在合并之前。
+CI 会在 push / PR 时跑其中的门禁，失败即挡在合并之前。
 
 ## 提交规范
 
