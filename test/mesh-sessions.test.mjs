@@ -33,6 +33,7 @@ import {
   sessionCwdKey,
 } from '../plugins/mesh-waker/lib/session.mjs'
 import { MESH_SESSIONS_TOOL, SESSIONS_OUTPUT, validateToolSchema } from '../plugins/mesh-waker/lib/tools.mjs'
+import { roleKindFor } from '../plugins/mesh-waker/lib/role-line.mjs'
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..')
 const INDEX = readFileSync(path.join(ROOT, 'plugins', 'mesh-waker', 'index.js'), 'utf8')
@@ -190,6 +191,28 @@ test('the output schema passes the host JSON Schema subset guard', () => {
   const result = validateToolSchema(SESSIONS_OUTPUT)
   assert.deepEqual(result.issues, [], 'a type array or a stray key here would silently keep the tool unregistered (T-236)')
   assert.ok(SESSIONS_OUTPUT.schema.required.includes('note') === false, '`note` is present only on an empty match')
+})
+
+test('every row carries role, and its four states come from the one resolver', () => {
+  assert.ok(
+    SESSIONS_OUTPUT.schema.properties.sessions.items.properties.role,
+    'a row that cannot say which layer a session is on repeats the incident this tool exists for',
+  )
+  // The four values are the contract: a `.wt` session used to be reported (and called) a member.
+  assert.equal(roleKindFor({ isPrimaryRouter: true }), 'primary')
+  assert.equal(roleKindFor({ role: 'waker' }), 'worker:waker')
+  assert.equal(roleKindFor({ derived: true }), 'derived')
+  assert.equal(roleKindFor({}), 'member')
+})
+
+test('the handler reuses identityFor instead of growing a second derived rule', () => {
+  const handler = INDEX.slice(INDEX.indexOf('function meshSessions('))
+  const body = handler.slice(0, handler.indexOf('\n  /** mesh_tasks'))
+  assert.match(body, /identityFor\(session\.id/, 'the layer comes from the one identity resolver')
+  assert.match(body, /identity\.roleKind/, 'and from the one kind resolver, not a local copy')
+  assert.match(body, /role,/, 'the row projection exposes it')
+  assert.ok(!/isStrictlyUnderDir|outermostRootOf|role === 'derived'/.test(body), 'the derived rule must not be duplicated inside the tool')
+  assert.match(body, /role unresolved/, 'a row whose role cannot be resolved is logged, not silently mislabelled')
 })
 
 test('the handler throws on a failed probe instead of answering "no sessions"', () => {

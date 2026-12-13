@@ -390,6 +390,10 @@ dsh 启动约 12 秒后，插件自动扫一次未读并唤醒（跳过 `no_repl
 | 执行 | 在自己的工作区干活、提交、写回执 | 不擅自改别人的活 |
 | 验收 | 复核产物（git diff / 测试 / 命令输出） | 不只看回执 `summary` 就判过 |
 
+> 除这三种之外还有一层：**专项 L1**（角色行与 `mesh_sessions` 的 `role` 里标 `derived`）——按单派生、
+> cwd 落在某个已注册工作区子目录（典型 `<repo>/.wt/<名>`）的会话。它在自己这一单内做预处理/派单/验收，
+> 交付物与回执回父会话；**`worker` 一词只指注册表 `workers[]` 里的常设角色**，专项会话不叫 worker。
+
 ### 三个入口
 
 - **工具（推荐）**：`mesh_dispatch({ target, text, taskId, batchId, receipt, deadline, createIfMissing })` —— 带 `taskId` 才有回执；没有现成会话时用 `createIfMissing` 起一个；

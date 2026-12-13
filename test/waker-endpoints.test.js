@@ -8181,11 +8181,15 @@ async function main() {
   // ---- T-394: authoritative session identity (registry only, never titles) ----
   await runCase('identity: the registry decides who the coordinator is', async (boot) => {
     const cwd = path.join(os.tmpdir(), 'Projects', 'ident-repo', 'public')
+    // A one-task L1 runs in a worktree below the registered root; the directory is real so the
+    // realpath comparison in identityFor() sees the same path for both sides.
+    fs.mkdirSync(path.join(cwd, '.wt', 'derived-role'), { recursive: true })
     const h = await boot({
       seedSessions: [
         { id: 'session-ident-coord', title: 'mesh · 协调', cwd },
         { id: 'session-ident-waker', title: 'ident-repo · waker', cwd },
         { id: 'session-ident-plain', title: 'just a session', cwd },
+        { id: 'session-ident-derived', title: 'one-task L1', cwd: path.join(cwd, '.wt', 'derived-role') },
       ],
       prepareHome: (home) => {
         const dir = path.join(home, '.dsh', 'mesh-waker')
@@ -8213,6 +8217,7 @@ async function main() {
     const coord = await request(h.base, '/mesh/session/identity?session=session-ident-coord')
     const worker = await request(h.base, '/mesh/session/identity?session=session-ident-waker')
     const plain = await request(h.base, '/mesh/session/identity?session=session-ident-plain')
+    const derived = await request(h.base, '/mesh/session/identity?session=session-ident-derived')
     const unknown = await request(h.base, '/mesh/session/identity?session=session-nope')
     const ok =
       coord.json?.ok === true &&
@@ -8237,12 +8242,24 @@ async function main() {
       plain.json?.routingRole === 'none' &&
       plain.json?.primaryRouterSessionId === 'session-ident-coord' &&
       plain.json?.role === null &&
+      plain.json?.roleKind === 'member' &&
+      plain.json?.derived === false &&
+      // A session in a worktree below the root is a derived one-task L1 of that workspace: it
+      // reports the parent, whose primary it answers to, and it is not a coordinator itself.
+      derived.json?.ok === true &&
+      derived.json?.workspace === 'ident-repo' &&
+      derived.json?.derived === true &&
+      derived.json?.roleKind === 'derived' &&
+      derived.json?.role === null &&
+      derived.json?.parent === 'session-ident-coord' &&
+      derived.json?.isCoordinator === false &&
+      derived.json?.primaryRouterSessionId === 'session-ident-coord' &&
       unknown.json?.ok === false &&
       /session not found/.test(unknown.json?.reason ?? '')
     report(
       'identity: the registry decides who the coordinator is',
       ok,
-      `coord=${coord.json?.isCoordinator} worker=${worker.json?.isCoordinator}/${worker.json?.role ?? '-'} plain=${plain.json?.isCoordinator} unknown=${unknown.json?.ok}`,
+      `coord=${coord.json?.isCoordinator} worker=${worker.json?.isCoordinator}/${worker.json?.role ?? '-'} plain=${plain.json?.isCoordinator}/${plain.json?.roleKind ?? '-'} derived=${derived.json?.roleKind ?? '-'}/${derived.json?.workspace ?? '-'} unknown=${unknown.json?.ok}`,
     )
   })
 

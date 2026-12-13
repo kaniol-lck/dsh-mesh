@@ -34,31 +34,70 @@ function oneLine(value) {
 }
 
 /**
+ * The layer a session occupies, in one spelling, from registry facts only.
+ *
+ * Four outcomes and nothing else (`role` is the registry worker name, never a title):
+ *   `primary`      — approved primary of the workspace;
+ *   `worker:<role>` — registered in `workers[<role>].sessionId`;
+ *   `derived`      — a one-task L1 running *inside* a registered workspace (a worktree such as
+ *                    `<repo>/.wt/<name>`, or the shared `.wt`); it owns one brief, not the project;
+ *   `member`       — in a workspace but none of the above.
+ *
+ * The order is the contract: a derived session that is also the primary of its parent workspace
+ * is reported as `primary`, and a registered worker never degrades to `derived`. One function
+ * answers "which layer?" for the role line and for `mesh_sessions`, so the two cannot drift.
+ *
+ * @param {{ isPrimaryRouter?: boolean, role?: string|null, derived?: boolean }} input
+ * @returns {'primary'|'derived'|'member'|string}
+ */
+export function roleKindFor({ isPrimaryRouter, role, derived = false } = {}) {
+  if (isPrimaryRouter === true) return 'primary'
+  const registered = oneLine(role)
+  // `derived` is reserved: it names a layer, never a registry role, so a value spelled like it
+  // means the caller passed the kind through the `role` field (identityFor's older shape).
+  if (registered === 'derived') return 'derived'
+  if (registered) return `worker:${registered}`
+  if (derived === true) return 'derived'
+  return 'member'
+}
+
+/**
  * The role line prepended to an injected task. Returns '' when the workspace is unknown.
  *
- * Branch order is primary → registered worker → member. `role` is null for an unregistered
- * member; that is the member branch, not a reason to skip the line entirely (the line's whole
- * job is to tell a session it is *not* the lead).
+ * Branch order is primary → registered worker → derived → member, resolved by `roleKindFor()`.
+ * `role` is null for an unregistered member; that is the member branch, not a reason to skip the
+ * line entirely (the line's whole job is to tell a session it is *not* the lead). `derived` is
+ * the one-task L1 case: a session whose cwd lives inside a registered workspace (the typical
+ * `<repo>/.wt/<name>` worktree) — it exercises the pre-flight/dispatch/acceptance of its own
+ * brief and reports the deliverable back to its parent, so calling it a worker or a member is
+ * the exact mislabel that made a sibling L1 treat it as one of its executors.
  *
- * @param {{ role?: string|null, workspace?: string|null, isPrimaryRouter?: boolean,
- *           primaryRouterSessionId?: string|null }} input
+ * @param {{ role?: string|null, roleKind?: string, derived?: boolean, workspace?: string|null,
+ *           isPrimaryRouter?: boolean, primaryRouterSessionId?: string|null }} input
  * @returns {string}
  */
-export function buildRoleLine({ role, workspace, isPrimaryRouter, primaryRouterSessionId } = {}) {
+export function buildRoleLine({ role, roleKind, derived = false, workspace, isPrimaryRouter, primaryRouterSessionId } = {}) {
   const slug = oneLine(workspace)
   if (!slug) return ''
-  if (isPrimaryRouter === true) {
+  const kind = oneLine(roleKind) || roleKindFor({ isPrimaryRouter, role, derived })
+  if (kind === 'primary') {
     return (
       `[角色] workspace=${slug} role=primary。你负责派单与验收：` +
       'mesh 派出的任务会以**新回合**把回执送回来——本回合派完即可结束，不要用 wait_agent 等它、不要轮询。'
     )
   }
-  const registered = oneLine(role)
-  if (registered) {
+  if (kind.startsWith('worker:')) {
+    const registered = kind.slice('worker:'.length)
     return (
       `[角色] workspace=${slug} role=worker(${registered})。你只对本单负责：` +
       '不自行扩大范围、不自行派活、不自行验收；完成用 mesh_complete 回执。' +
       '可以用 subagent 做本轮调研，但交付物必须落盘、回执必须由你自己发（subagent 的产出活不过本回合）。'
+    )
+  }
+  if (kind === 'derived') {
+    return (
+      `[角色] workspace=${slug} role=derived（专项 L1：本单的预处理/派单/验收归你，` +
+      '交付物与回执回父会话；未经 brief 允许不要再派单）。'
     )
   }
   const primary = oneLine(primaryRouterSessionId) || 'unknown'

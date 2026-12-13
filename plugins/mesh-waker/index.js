@@ -27,10 +27,10 @@ import { zstdDecompressSync } from 'node:zlib'
 
 // ── Pure helpers moved to lib/ (T-292); re-exported below so external imports are stable.
 import { truncateText, truncateUtf8, previewText, inlineBodyText, humanDuration, durationToMs, cleanTaskSubject, resolveTaskSubject, messageText } from './lib/text.mjs'
-import { buildRoleLine, composeTaskText, composePartsWithRoleLine } from './lib/role-line.mjs'
+import { buildRoleLine, composeTaskText, composePartsWithRoleLine, roleKindFor } from './lib/role-line.mjs'
 import { classifyTurnEnd, buildReceipt, receiptNoticeText, deriveLivenessState, buildBatchReceipt } from './lib/receipt.mjs'
 import { MESH_DISPATCH_TOOL, MESH_ASK_TOOL, DISPATCH_OUTPUT, ASK_OUTPUT, MESH_COMPLETE_TOOL, COMPLETE_OUTPUT, MESH_THREAD_TOOL, THREAD_OUTPUT, MESH_REBIND_TOOL, REBIND_OUTPUT, MESH_CANCEL_TOOL, CANCEL_OUTPUT, MESH_LOCK_TOOL, LOCK_OUTPUT, MESH_TASKS_TOOL, TASKS_OUTPUT, MESH_ACK_TOOL, ACK_OUTPUT, MESH_SESSIONS_TOOL, SESSIONS_OUTPUT, validateToolSchema, buildDispatchMeta } from './lib/tools.mjs'
-import { hubConsoleUrlFor, SESSION_PAGE_DEFAULT, SESSION_PAGE_MAX, paginateSessions, selectLocalSessions, normalizeThread, withTaskHeader, ROLE_UNRECOGNIZED_MAX } from './lib/session.mjs'
+import { hubConsoleUrlFor, SESSION_PAGE_DEFAULT, SESSION_PAGE_MAX, paginateSessions, selectLocalSessions, normalizeThread, withTaskHeader, ROLE_UNRECOGNIZED_MAX, isStrictlyUnderDir, outermostRootOf } from './lib/session.mjs'
 import { resolveTaskText, storeTaskText, compactTaskRows } from './lib/tasks.mjs'
 import { LOG_MAX_BYTES_DEFAULT, clampInterval, resolveUnreadWatchdog, resolveRotationWatchdog, resolveRotationWatchdogPatch, normalizeSha } from './lib/settings.mjs'
 import { classifyRotationCandidate, describeRotationNotice, pruneCooldownLedger } from './lib/rotation-watchdog.mjs'
@@ -2466,17 +2466,30 @@ export function apply(ctx, config) {
       return { ...session, workspaceSlug: (key && slugByCwd.get(key)) || null }
     })
     const page = selectLocalSessions(rows, args)
-    const list = page.sessions.map((session) => ({
-      sessionId: session.id,
-      title: session.title ?? null,
-      cwd: session.cwd ?? null,
-      workspace: session.workspace ?? null,
-      workspaceSlug: session.workspaceSlug ?? null,
-      live: Boolean(session.live),
-      turnOpen: Boolean(session.turnOpen),
-      archived: Boolean(session.archived),
-      lastActivityAt: session.lastActivityAt ?? null,
-    }))
+    const list = page.sessions.map((session) => {
+      // `role` is the layer, from the one resolver (identityFor → roleKindFor): primary /
+      // worker:<role> / derived / member. A row whose role cannot be resolved is reported as
+      // `member` — this is a display column and must not fail the listing (T-MXLSZR7P).
+      let role = 'member'
+      try {
+        const identity = identityFor(session.id, session.cwd ?? null, session)
+        if (identity.ok) role = identity.roleKind ?? 'member'
+      } catch (error) {
+        fileLog(`mesh_sessions: role unresolved for ${session.id}: ${error.message}`)
+      }
+      return {
+        sessionId: session.id,
+        title: session.title ?? null,
+        cwd: session.cwd ?? null,
+        workspace: session.workspace ?? null,
+        workspaceSlug: session.workspaceSlug ?? null,
+        role,
+        live: Boolean(session.live),
+        turnOpen: Boolean(session.turnOpen),
+        archived: Boolean(session.archived),
+        lastActivityAt: session.lastActivityAt ?? null,
+      }
+    })
     const out = { ok: true, total: page.total, count: list.length, limit: page.limit, sessions: list }
     if (!page.total) {
       out.note =
@@ -2910,43 +2923,87 @@ export function apply(ctx, config) {
     return hit ? hit[0] : null
   }
 
-  /** The one thing a session may not infer: which workspace it belongs to and whether it leads it. */
-  function identityFor(sessionId, cwdHint = null) {
-    const session = listLocalSessions().find((item) => item.id === sessionId) ?? null
-    if (!session) return { ok: false, sessionId, reason: 'session not found on this machine' }
-    // A session created moments ago may not have its cwd in the log yet; use the hint.
-    const cwd = session.cwd ?? cwdHint ?? null
-    refreshWorkspacesFromDisk()
-    const matches = cwd
-      ? Object.entries(workspaces.workspaces)
-          .filter(([, entry]) => entry.cwd && workspaceKeyPath(entry.cwd) === workspaceKeyPath(cwd))
-          .map(([slug]) => slug)
-      : []
-    if (matches.length === 0) return { ok: false, sessionId, cwd, reason: `no registered workspace matches cwd ${cwd ?? '(none)'}` }
-    if (matches.length > 1) return { ok: false, sessionId, cwd, reason: `cwd matches several workspaces: ${matches.join(', ')}` }
-    const slug = matches[0]
-    const entry = workspaces.workspaces[slug]
-    // Coordinator is a registry fact and nothing else: not the session title, not the DSH
-    // workspace title (both have produced false positives). T-395: being *approved* in
-    // coordinators[] is what counts; legacy entries without the array still compare the field.
+  /**
+   * This session's routing position in one workspace — read-only, registry facts only.
+   *
+   * Coordinator is a registry fact and nothing else: not the session title, not the DSH
+   * workspace title (both have produced false positives). T-395: being *approved* in
+   * `coordinators[]` is what counts; a legacy entry without the array compares the scalar
+   * `coordinator` field, and an *expired* array must read as "no coordinator" rather than fall
+   * back to the stale scalar. Expiry runs on a copy: a read never writes (the mutation
+   * endpoints persist the cleanup).
+   */
+  function routingPositionFor(workspaceSlug, sessionId) {
+    const entry = workspaces.workspaces?.[workspaceSlug]
+    if (!entry) return { isCoordinator: false, isPrimary: false, coordinatorStatus: 'none', primaryRouterSessionId: null }
     const members = normalizeCoordinators(entry.coordinators ?? [])
-    // Expire on a copy: an expired lease or TTL means "not a coordinator" without writing
-    // during a read (the mutation endpoints persist the cleanup).
     expireCoordinators(members, { now: Date.now(), pendingTtlMs: c.coordinatorPendingTtlMs })
     const member = members.find((item) => item.sessionId === sessionId) ?? null
-    // The scalar field is only a legacy fallback for entries that never used coordinators[]
-    // (an expired array must read as "no coordinator", not fall back to the stale scalar).
     const legacyPrimary = !Array.isArray(entry.coordinators) && entry.coordinator === sessionId
     const coordinatorStatus = member ? member.status : legacyPrimary ? 'approved' : 'none'
     const isCoordinator = coordinatorStatus === 'approved'
     const isPrimary = member ? member.isPrimary === true && isCoordinator : legacyPrimary
     // Report the *current* primary, not the stale scalar left in the file after an expiry.
     const primaryMember = primaryOf(members)
-    const coordinatorSessionId = primaryMember
+    const primaryRouterSessionId = primaryMember
       ? primaryMember.sessionId
       : !Array.isArray(entry.coordinators)
         ? (entry.coordinator ?? null)
         : null
+    return { isCoordinator, isPrimary, coordinatorStatus, primaryRouterSessionId }
+  }
+
+  /** The workspace's current primary router, or null. Used for a derived session's parent. */
+  function primaryRouterOf(workspaceSlug) {
+    return routingPositionFor(workspaceSlug, '').primaryRouterSessionId
+  }
+
+  /**
+   * The one thing a session may not infer: which workspace it belongs to and whether it leads it.
+   *
+   * A session's cwd can also sit *inside* a registered workspace without being that workspace: a
+   * one-task L1 (专项 L1) runs in a worktree such as `<repo>/.wt/<name>`, or — this repo's
+   * dispatch convention — in the shared `.wt`. Registry-only, in this order:
+   *
+   *   1. an exact cwd match decides where the routing position is read from;
+   *   2. a session approved as a coordinator of the workspace it sits *under* holds that
+   *      workspace's routing position (the routing position outranks the nesting — a primary
+   *      running in a worktree is still the primary);
+   *   3. a registered worker keeps `worker(<role>)`;
+   *   4. otherwise a cwd strictly below a registered root makes the session `derived`, and the
+   *      **outermost** such root is the workspace it reports (`outermostRootOf` explains why the
+   *      nearest one is wrong: a wrapper like `.wt` is registered as its own workspace, but it is
+   *      not a project);
+   *   5. everything else is a member.
+   *
+   * "Below a registered root" is the only test: no prefix guessing on directory names. A
+   * subdirectory of a project and a worktree are indistinguishable here, and that is acceptable —
+   * both are one brief, not the project.
+   *
+   * @param {string} sessionId
+   * @param {string|null} [cwdHint] cwd captured at creation (the log may not carry it yet)
+   * @param {object|null} [sessionRow] an already-listed row, so `mesh_sessions` need not rescan
+   */
+  function identityFor(sessionId, cwdHint = null, sessionRow = null) {
+    const session = sessionRow ?? listLocalSessions().find((item) => item.id === sessionId) ?? null
+    if (!session) return { ok: false, sessionId, reason: 'session not found on this machine' }
+    // A session created moments ago may not have its cwd in the log yet; use the hint.
+    const cwd = session.cwd ?? cwdHint ?? null
+    refreshWorkspacesFromDisk()
+    const cwdKey = cwd ? workspaceKeyPath(cwd) : ''
+    const roots = Object.entries(workspaces.workspaces ?? {})
+      .filter(([, rootEntry]) => rootEntry?.cwd)
+      .map(([rootSlug, rootEntry]) => ({ slug: rootSlug, key: workspaceKeyPath(rootEntry.cwd) }))
+    const matches = cwd ? roots.filter((root) => root.key === cwdKey).map((root) => root.slug) : []
+    if (matches.length > 1) return { ok: false, sessionId, cwd, reason: `cwd matches several workspaces: ${matches.join(', ')}` }
+    const derivedParent = cwdKey ? outermostRootOf(roots, cwdKey) : null
+    const ownSlug = matches[0] ?? derivedParent?.slug ?? null
+    if (!ownSlug) return { ok: false, sessionId, cwd, reason: `no registered workspace matches cwd ${cwd ?? '(none)'}` }
+    const own = routingPositionFor(ownSlug, sessionId)
+    const parentPosition = derivedParent && derivedParent.slug !== ownSlug ? routingPositionFor(derivedParent.slug, sessionId) : null
+    const position = !own.isCoordinator && parentPosition?.isCoordinator ? parentPosition : own
+    const positionSlug = position === own ? ownSlug : derivedParent.slug
+    const { isCoordinator, isPrimary, coordinatorStatus, primaryRouterSessionId: coordinatorSessionId } = position
     // T-mwwdyc7i: `role` is display/compat only. The registry is the source of truth —
     // `workers[role].sessionId` is an explicit registration and the ONLY source of a role. The
     // title is never read here: it is user-renamable display text, and guessing a role from it
@@ -2963,22 +3020,36 @@ export function apply(ctx, config) {
       if (registered.length > 1) return { role: null, source: 'registry-ambiguous' }
       return { role: null, source: 'none' }
     })()
+    const isDerived = !isCoordinator && !role.role && role.source !== 'registry-ambiguous' && Boolean(derivedParent)
+    // A derived session reports the parent: that is the layer whose primary it answers to.
+    const workspaceSlug = isDerived ? derivedParent.slug : positionSlug
+    const parent = isDerived
+      ? derivedParent.slug === ownSlug
+        ? coordinatorSessionId
+        : primaryRouterOf(derivedParent.slug)
+      : null
+    const reportedPrimary = isDerived ? parent : coordinatorSessionId
     return {
       ok: true,
       sessionId,
       cwd,
-      workspace: slug,
+      workspace: workspaceSlug,
       // T-468: the routing-position names a session should use. `isCoordinator` /
       // `coordinatorSessionId` stay as deprecated aliases so old callers keep working.
       isPrimaryRouter: isCoordinator,
-      primaryRouterSessionId: coordinatorSessionId,
+      primaryRouterSessionId: reportedPrimary ?? null,
       routingRole: isCoordinator ? (isPrimary ? 'primary' : 'member') : 'none',
       isCoordinator,
       coordinatorStatus,
       isPrimary,
-      coordinatorSessionId,
+      coordinatorSessionId: reportedPrimary ?? null,
       role: role.role,
       roleSource: role.source,
+      // The layer itself, one spelling shared with the role line and `mesh_sessions`.
+      roleKind: roleKindFor({ isPrimaryRouter: isCoordinator, role: role.role, derived: isDerived }),
+      derived: isDerived,
+      // Who a derived session reports to (`'unknown'` when the parent has no primary), else null.
+      parent: isDerived ? (parent || 'unknown') : null,
     }
   }
 
@@ -3007,6 +3078,8 @@ export function apply(ctx, config) {
       }
       return buildRoleLine({
         role: identity.role,
+        roleKind: identity.roleKind,
+        derived: identity.derived,
         workspace: identity.workspace,
         isPrimaryRouter: identity.isPrimaryRouter,
         primaryRouterSessionId: identity.primaryRouterSessionId,

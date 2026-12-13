@@ -11,7 +11,8 @@ import assert from 'node:assert/strict'
 import { readFileSync } from 'node:fs'
 import { test } from 'node:test'
 
-import { buildRoleLine, composeTaskText } from '../plugins/mesh-waker/lib/role-line.mjs'
+import { buildRoleLine, composeTaskText, roleKindFor } from '../plugins/mesh-waker/lib/role-line.mjs'
+import { isStrictlyUnderDir, outermostRootOf } from '../plugins/mesh-waker/lib/session.mjs'
 
 test('primary: dispatch and accept in another turn, never wait_agent', () => {
   const line = buildRoleLine({ workspace: 'dsh-mesh', isPrimaryRouter: true, primaryRouterSessionId: 'session-a' })
@@ -44,6 +45,47 @@ test('unregistered member: not the primary here, dispatch goes to the primary', 
 test('member without a known primary says unknown instead of inventing an id', () => {
   const line = buildRoleLine({ workspace: 'dsh-mesh', isPrimaryRouter: false, primaryRouterSessionId: null })
   assert.match(line, /role=member primary=unknown。/)
+})
+
+test('derived: a one-task L1 of this workspace — preprocessing/dispatch/acceptance, no nesting', () => {
+  const line = buildRoleLine({ workspace: 'dsh-mesh', roleKind: 'derived', primaryRouterSessionId: 'session-a' })
+  assert.match(line, /^\[角色\] workspace=dsh-mesh role=derived（专项 L1：/)
+  assert.match(line, /本单的预处理\/派单\/验收归你/, 'it owns its own brief')
+  assert.match(line, /交付物与回执回父会话/, 'and reports to its parent, not to the primary it is not')
+  assert.match(line, /未经 brief 允许不要再派单/, 'no nested dispatch without the brief saying so')
+  assert.ok(!/role=worker|role=member/.test(line), 'a derived session must not be handed the worker/member wording')
+  // The same line whether the layer arrives as a kind or as the `derived` flag (one resolver).
+  assert.equal(buildRoleLine({ workspace: 'dsh-mesh', derived: true, primaryRouterSessionId: 'session-a' }), line)
+})
+
+test('roleKindFor: four layers, in the contract order', () => {
+  assert.equal(roleKindFor({ isPrimaryRouter: true, role: 'docs', derived: true }), 'primary', 'the routing position outranks everything')
+  assert.equal(roleKindFor({ role: 'docs', derived: true }), 'worker:docs', 'a registered worker never degrades to derived')
+  assert.equal(roleKindFor({ derived: true }), 'derived')
+  assert.equal(roleKindFor({ role: 'derived' }), 'derived', 'the layer may also arrive through the role field')
+  assert.equal(roleKindFor({}), 'member')
+  assert.equal(roleKindFor(), 'member')
+})
+
+test('derived cwd: strictly below a registered root, and the outermost root is the workspace', () => {
+  const ROOT = 'd:/path/to/dsh-mesh/public'
+  // `wt` is registered because dispatch uses `.wt` as a cwd; it is a wrapper, not a project.
+  const roots = [
+    { slug: 'dsh-mesh', key: ROOT },
+    { slug: 'wt', key: `${ROOT}/.wt` },
+  ]
+  assert.equal(outermostRootOf(roots, `${ROOT}/.wt`)?.slug, 'dsh-mesh', 'the shared .wt reports the project')
+  assert.equal(outermostRootOf(roots, `${ROOT}/.wt/derived-role`)?.slug, 'dsh-mesh', 'a worktree inside .wt reports the project')
+  assert.equal(outermostRootOf(roots, ROOT), null, 'the root itself is not derived (primary/member semantics stay)')
+  assert.equal(outermostRootOf(roots, 'd:/path/to/dsh-mesh/public-other'), null, 'segment-wise, not string-prefix')
+  assert.equal(outermostRootOf(roots, 'd:/path/to/elsewhere/.wt'), null, 'below an unregistered directory is not derived')
+  assert.equal(outermostRootOf([], `${ROOT}/x`), null)
+  assert.equal(isStrictlyUnderDir(`${ROOT}/.wt`, ROOT), true)
+  assert.equal(isStrictlyUnderDir(`${ROOT}\\.wt\\x`, ROOT), true, 'separator spelling does not matter')
+  assert.equal(isStrictlyUnderDir(ROOT, ROOT), false, 'never the root itself')
+  assert.equal(isStrictlyUnderDir(`${ROOT}2/x`, ROOT), false, 'a sibling with the same prefix is outside')
+  assert.equal(isStrictlyUnderDir('', ROOT), false)
+  assert.equal(isStrictlyUnderDir(`${ROOT}/x`, ''), false)
 })
 
 test('unknown workspace: empty string, no guessing', () => {

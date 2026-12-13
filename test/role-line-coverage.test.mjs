@@ -263,14 +263,18 @@ async function startHarness({ sessions = [], registry = null, config = {} } = {}
 
   const sessionIndex = {}
   for (const session of sessions) {
+    // `cwdRelative` places a session *below* the workspace root (a `.wt/<name>` worktree), which is
+    // how the derived layer is recognized; the directory is real so the realpath comparison agrees.
+    const cwd = session.cwd ?? (session.cwdRelative ? path.join(inbox, ...session.cwdRelative) : inbox)
+    fs.mkdirSync(cwd, { recursive: true })
     const dir = path.join(sessionsRoot, 'ws-test', session.id)
     fs.mkdirSync(dir, { recursive: true })
     const log = path.join(dir, 'session.v4.jsonl.zstd')
     const header = zstdCompressSync(
-      Buffer.from(`${JSON.stringify({ type: 'session/open', data: { cwd: session.cwd ?? inbox } })}\n`),
+      Buffer.from(`${JSON.stringify({ type: 'session/open', data: { cwd } })}\n`),
     )
     fs.writeFileSync(log, Buffer.concat([header, Buffer.alloc((session.mb ?? 0) * 1024 * 1024)]))
-    sessionIndex[session.id] = { mtime: fs.statSync(log).mtimeMs, title: session.title ?? null, cwd: session.cwd ?? inbox }
+    sessionIndex[session.id] = { mtime: fs.statSync(log).mtimeMs, title: session.title ?? null, cwd }
   }
   fs.writeFileSync(path.join(tokenDir, 'sessions-index.json'), JSON.stringify(sessionIndex))
   const tokenFile = path.join(tokenDir, 'token')
@@ -495,6 +499,60 @@ test("live: a created session's first prompt carries the identity line and then 
     assert.match(text, /^\[身份\] sessionId=/, `unexpected head: ${text.slice(0, 140)}`)
     assert.match(text, /\n\[角色\] workspace=ws-role /, 'the role line must follow the identity line')
     assert.match(text, /去做这件事/)
+  } finally {
+    h.close()
+  }
+})
+
+test('live: a session in a worktree under the workspace is a derived L1, not a member', async () => {
+  const DERIVED = 'session-role-derived'
+  const h = await startHarness({
+    sessions: [
+      { id: COORD, title: 'coord' },
+      // The regression this pins: `.wt/<name>` is below the registered root, and used to resolve as
+      // "no workspace" → `member` — which is exactly how a sibling L1 read it as an executor.
+      { id: DERIVED, title: 'one-task L1', cwdRelative: ['.wt', 'derived-role'] },
+    ],
+    registry: registryFor,
+  })
+  try {
+    const result = await h.tool('mesh_dispatch').execute(
+      { target: DERIVED, text: 'one brief', taskId: 'T-ROLE-3' },
+      { sessionId: COORD },
+    )
+    assert.equal(result.ok, true)
+    const text = promptText(h.state.prompts.at(-1))
+    assert.match(text, /^\[角色\] workspace=ws-role role=derived（专项 L1：/, `unexpected head: ${text.slice(0, 160)}`)
+    assert.match(text, /交付物与回执回父会话/)
+    assert.match(text, /one brief/)
+  } finally {
+    h.close()
+  }
+})
+
+test('live: mesh_sessions reports all four layers, derived included', async () => {
+  const DERIVED = 'session-role-derived'
+  const PLAIN = 'session-role-plain'
+  const h = await startHarness({
+    sessions: [
+      { id: COORD, title: 'coord' },
+      { id: WORKER, title: 'worker' },
+      { id: DERIVED, title: 'one-task L1', cwdRelative: ['.wt', 'derived-role'] },
+      { id: PLAIN, title: 'plain' },
+    ],
+    registry: registryFor,
+  })
+  try {
+    const page = await h.tool('mesh_sessions').execute({}, { sessionId: COORD })
+    const roleOf = new Map(page.sessions.map((session) => [session.sessionId, session.role]))
+    assert.equal(roleOf.get(COORD), 'primary')
+    assert.equal(roleOf.get(WORKER), 'worker:waker')
+    assert.equal(roleOf.get(DERIVED), 'derived', 'a worktree session is not a member')
+    assert.equal(roleOf.get(PLAIN), 'member')
+    assert.equal(page.sessions.length, 4)
+    // The whole point of the column: a caller can tell the one-task L1 from an executor without
+    // reading titles, which are display text.
+    for (const session of page.sessions) assert.equal(typeof session.role, 'string')
   } finally {
     h.close()
   }

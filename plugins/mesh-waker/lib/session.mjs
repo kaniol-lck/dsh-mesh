@@ -60,6 +60,48 @@ export function sessionCwdKey(value, platform = process.platform) {
 }
 
 /**
+ * True when `cwdKey` names a directory **strictly inside** `rootKey` — a child, never the root
+ * itself. Path-segment comparison, not string prefix: `…/repo-other` must not count as inside
+ * `…/repo`. Separators are folded, so a key produced by `workspaceKeyPath()` (backslashes on
+ * Windows) and one produced by `sessionCwdKey()` (forward slashes) compare the same way; case
+ * folding stays the caller's job, because only the caller knows whether the platform folds it.
+ */
+export function isStrictlyUnderDir(cwdKey, rootKey) {
+  const child = String(cwdKey ?? '').replace(/[\\/]+/g, '/').replace(/\/+$/, '')
+  const root = String(rootKey ?? '').replace(/[\\/]+/g, '/').replace(/\/+$/, '')
+  if (!child || !root || child === root) return false
+  return child.startsWith(`${root}/`)
+}
+
+/**
+ * The registered root a **derived** session belongs to: the *outermost* strict ancestor, or null.
+ *
+ * Outermost rather than nearest on purpose. A directory like `<repo>/.wt` gets registered as its
+ * own workspace the first time anything uses it as a dispatch cwd; if "nearest" won, every
+ * worktree under it would report that wrapper as its workspace and answer `parent=unknown`
+ * forever. The outermost registered ancestor is the project the work actually belongs to.
+ *
+ * `roots` is `[{ slug, key }]` with keys already normalized by the caller (`workspaceKeyPath()`
+ * in the plugin). Ties on path length — only possible for unrelated roots — break on slug so the
+ * answer is deterministic.
+ */
+export function outermostRootOf(roots, cwdKey) {
+  let best = null
+  for (const root of Array.isArray(roots) ? roots : []) {
+    if (!root?.slug || !isStrictlyUnderDir(cwdKey, root.key)) continue
+    const key = String(root.key ?? '')
+    if (!best) {
+      best = { ...root, key }
+      continue
+    }
+    if (key.length < best.key.length || (key.length === best.key.length && String(root.slug) < String(best.slug))) {
+      best = { ...root, key }
+    }
+  }
+  return best
+}
+
+/**
  * Filter + cap the local session list for the `mesh_sessions` tool (T-MXGB0XOY).
  *
  * Pure on purpose: the bug this tool exists for was an inference ("I cannot see any other

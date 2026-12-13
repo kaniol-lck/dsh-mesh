@@ -8,6 +8,12 @@
 
 ### Added
 
+- **专项会话在身份里标 `derived`（专项 L1），不再落成 `member`**（T-MXLSZR7P；owner 2026-12-13 定的规则：工作区新建会话默认 L1，只有显式分配才降为 L3 或升为 primary）：按单派生的专项会话（角色卡 `l1-special`）在其单内做预处理/派单/验收，但身份机制只认「cwd 是否等于某个注册工作区」，于是 `.wt`（派活 cwd 被登记成独立工作区）下的会话永远是 `member` —— 别的 L1 顺手把专项会话叫成 worker，owner 问「专项会话是 L1 还是 worker」时机制给不出答案。现在：
+  - `identityFor()` 解析顺序改为 **primary → 注册 worker → derived → member**：cwd **严格落在**某个已注册工作区根目录之下（`<repo>/.wt/<名>`、或派活 cwd 用过的共享 `.wt`；归一化后不等于该根）即 `derived`，并取**最外层**注册根作为 `workspace`、该工作区当前 primary 作为 `parent`（没有则 `unknown`）。不做前缀猜测：判断只看「是不是已注册根的严格子目录」，`public-other` 这类同前缀兄弟不算；cwd 恰为根仍是原语义。primary/worker 仍优先：primary 在自己的工作树里、或会话被登记为 worker 时，不降级成 derived。
+  - `buildRoleLine()` 增加 derived 分支（顺序 primary → worker → derived → member）：`[角色] workspace=<slug> role=derived（专项 L1：本单的预处理/派单/验收归你，交付物与回执回父会话；未经 brief 允许不要再派单）。`
+  - `mesh_sessions` 每行新增 `role`（`primary` / `worker:<role>` / `derived` / `member`），与角色行共用 `roleKindFor()` 这一个解析器；解析不出按 `member` 显示并记日志（展示列不拖垮列表）。`GET /mesh/session/identity` 新增 `roleKind` / `derived` / `parent`；对专项会话 `primaryRouterSessionId` 指向父工作区的 primary。
+  - **合同变化（旧断言按新语义改，不删）**：`.wt` 下的会话从「无 workspace / `member`」变为「`workspace=<父 slug>` / `derived`」；`role` 字段仍只来自注册表 `workers[]`，因此专项会话的 `role` 仍是 `null`，四态由 `roleKind` 表达。
+  - **回归用例**：`test/role-line.test.mjs`（derived 分支 + `roleKindFor` 四态 + `<repo>` / `<repo>/.wt` / `<repo>/.wt/<名>` / 同前缀兄弟四种 cwd）、`test/mesh-sessions.test.mjs`（`role` 四态与「复用 identityFor、不复制 derived 规则」）、`test/role-line-coverage.test.mjs`（实跑：`.wt/<名>` 会话收到 `role=derived`；`mesh_sessions` 一次列出四种层）、`test/waker-endpoints.test.js`（身份端点的 derived 字段）。
 - **`mesh_sessions`：让会话能「看见本机还有谁」，并堵住「查不到 = 不存在」的推论**（T-MXGB0XOY）：一个会话查 `list_agents`（只列自己派生的 subagent）与 `mesh_peers`（只列 hub 上的机器级 agent），两边都没看到同工作区的另外 6 个本机会话，于是得出「没有别人可派 → 我直接改」。两个工具都没撒谎，缺的是回答**本机**这个问题的那一个，而「看不见」被当成了「不存在」，进而被用来给自己扩权。现在：
   - 新增工具 `mesh_sessions({workspace?, live?, includeArchived?, limit?})`：数据源是 `listLocalSessions()`（与 `GET /mesh/sessions` 同源），每行 `sessionId`/`title`/`cwd`/`workspace`/`workspaceSlug`/`live`/`turnOpen`/`archived`/`lastActivityAt`；`workspace` 同时接受注册表 slug、绝对 cwd 与 `workspace` 字段里的存储目录名（路径比较走 `sessionCwdKey()`，大小写/斜杠/尾分隔符不参与判定）；`total` 是过滤后总数、`count` 是返回行数。**永远不返回远端 agent**。
   - **探针失败就报错，返回空列表被明确禁止**：`cachedLocalSessions()` 在异常时答 `[]`，那正是「看不见」的形状，所以这里直接 `throw`，并写明「不能据此认为本机没有别的会话」。

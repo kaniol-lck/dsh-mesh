@@ -535,6 +535,7 @@ export const MESH_SESSIONS_TOOL = {
     'An empty result means "no session matched this query" — NOT "this machine has no other sessions" and NOT "the tool is broken": ' +
     'widen the filter (drop workspace/live, raise limit, includeArchived) or read GET /mesh/sessions before concluding anything. ' +
     'Never treat "I could not see a session" as permission to do the work yourself; if you still cannot confirm, say so instead of guessing. ' +
+    'Each row carries `role`: `primary` / `worker:<role>` / `derived` (a one-task L1 whose cwd sits under a registered workspace, e.g. a `.wt/<name>` worktree) / `member` — resolved from the workspace registry, never from a title. ' +
     'Rows are ordered by last activity. Remote agents are never returned.',
   parameters: {
     workspace: {
@@ -575,6 +576,9 @@ export const SESSIONS_OUTPUT = {
             workspace: { oneOf: [{ type: 'string' }, { type: 'null' }] },
             // The mesh registry slug for that cwd, null when the cwd is not registered.
             workspaceSlug: { oneOf: [{ type: 'string' }, { type: 'null' }] },
+            // The layer this session occupies, from identityFor()/roleKindFor():
+            // `primary` | `worker:<role>` | `derived` | `member`.
+            role: { oneOf: [{ type: 'string' }, { type: 'null' }] },
             live: { type: 'boolean' },
             turnOpen: { type: 'boolean' },
             archived: { type: 'boolean' },

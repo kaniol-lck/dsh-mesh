@@ -237,10 +237,14 @@ curl.exe -s "http://127.0.0.1:8795/mesh/session/identity?session=<自己的 sess
 # primary 路由位：{"ok":true,"sessionId":"session-…","cwd":"D:\\…\\public","workspace":"dsh-mesh","routingRole":"primary","isPrimaryRouter":true,"primaryRouterSessionId":"session-…","isCoordinator":true,"coordinatorSessionId":"session-…","role":null}
 # worker 会话：{"ok":true,…,"routingRole":"none","isPrimaryRouter":false,"primaryRouterSessionId":"session-…","isCoordinator":false,"coordinatorSessionId":"session-…","role":"waker"}
 # 普通会话：  {"ok":true,…,"routingRole":"none","isPrimaryRouter":false,"primaryRouterSessionId":"session-…","isCoordinator":false,"coordinatorSessionId":"session-…","role":null}
+# 专项 L1：   {"ok":true,…,"workspace":"dsh-mesh","roleKind":"derived","derived":true,"parent":"session-…","routingRole":"none","isPrimaryRouter":false,"role":null}   ← cwd 在 .wt/<名> 之下
 # 查不到时：  {"ok":false,"sessionId":"…","reason":"session not found on this machine"}   ← 不猜、不给默认值
 ```
 
-- **默认新建的会话不是 primary 路由位**，除非注册表显式登记；`role` 从标题 `<项目> · <角色>` 解析，解析不出为 `null`。
+- **默认新建的会话不是 primary 路由位**，除非注册表显式登记；`role` **只**来自注册表 `workers[<role>].sessionId`（**不看标题**，标题是显示文本），解析不出为 `null`。
+- **`roleKind` 是「哪一层」的唯一拼写**（`primary` / `worker:<role>` / `derived` / `member`），角色行与 `mesh_sessions` 的 `role` 列都走同一个解析器（`lib/role-line.mjs` 的 `roleKindFor()`），因此两边不会给出互相矛盾的答案。
+- **专项 L1 = `derived`**：cwd 落在某个**已注册工作区根目录之下**（不是等于；典型 `<repo>/.wt/<名>`，也包括派活 cwd 用过的共享 `.wt`）时，该会话是本工作区的一个**专项 L1**：`workspace` 报**最外层**注册根（wrapper 目录即便自己也被登记成工作区，也不会抢走父层）、`parent` 报该工作区当前 primary（没有则 `unknown`）、`derived:true`。cwd 恰好等于注册根仍是 primary/member 语义；`role` 保留注册表值（专项会话通常为 `null`）。
+- 注册 worker 的优先级高于 `derived`、approved 的 primary 又高于 worker：一支按单派生、同时被登记成 worker 的会话仍报 `worker(<role>)`；一个 primary 在自己的工作树里仍报 `primary`。
 - **命名（未发布）**：`coordinator` / `isCoordinator` / `coordinatorSessionId` 是**旧名**，语义 = 「primary 路由位」；新代码请用 `routingRole`（`primary` / `member` / `none`）、`isPrimaryRouter`、`primaryRouterSessionId`。旧字段**保留且值不变**，只是 `deprecated alias`，下个主题版本移除；`/mesh/coordinator/*` 端点与注册表字段名本轮不改。
 - waker 自己创建的会话（`/mesh/sessions/create`、`mesh_dispatch --create`、收件箱会话等）会在**首个 prompt** 前带一行身份头，之后不再重复：
   `[身份] sessionId=<id> workspace=<slug> routingRole=primary|member|none isPrimaryRouter=true|false primaryRouterSessionId=<id|none>`
@@ -273,6 +277,7 @@ curl.exe -X POST http://127.0.0.1:8795/mesh/coordinator/heartbeat -d '{"session"
     现在 approve 按成员的 `permanent` 决定：`permanent:true → leaseUntil:null`，否则仍是有限租约；该字段随注册表持久化（重启后仍在），`coordinatorsView` 也会回显它。
 - **不按标题派生**：coordinator 只来自 `coordinators[]`（claim/approve）或旧文件的标量字段；旧标量指向归档/不存在会话时清空，标题只做显示——用户改名不会改变路由位；
 - 身份端点据此回答：`isPrimaryRouter` = 在 **approved** 的 `coordinators[]` 中（旧名 `isCoordinator`）；`routingRole` 为 `primary`（approved 且 `isPrimary`）、`member`（approved 非 primary）或 `none`；另返回 `coordinatorStatus`、`isPrimary`、`primaryRouterSessionId`（旧名 `coordinatorSessionId`）。
+- 另返回 `roleKind` / `derived` / `parent`（见上「专项 L1 = `derived`」）；对专项会话，`primaryRouterSessionId` 与 `coordinatorSessionId` 指向**父工作区**的 primary。
 
 ### 角色卡自动注入（B 档，未发布）
 
@@ -304,6 +309,7 @@ curl.exe -X POST http://127.0.0.1:8795/mesh/coordinator/heartbeat -d '{"session"
 - **唯一豁免**：工作区锁释放后的补投（`flushWaitingTasks`）。那段文本在挂起时已由 `composeTaskText()` 拼好 `[角色]` 行，再走 `deliverText()` 会多出一行；豁免在 `test/role-line-coverage.test.mjs` 的 `TRANSPORT_WHITELIST` 里带理由登记。
 - **机械校验**：`test/role-line-coverage.test.mjs` 扫 `plugins/mesh-waker/index.js` 源码，任何不在 `deliverText` 内、又不在白名单里的 `promptWithResume(` 调用都会**让测试变红**；白名单里过期的条目同样变红（避免死豁免遮住下一条裸调用）。`lib/*.mjs` 里出现传输层名字同样变红。
 - **实跑校验**：同一测试文件驱动真实路径（`mesh_dispatch`、digest、轮换提醒、会话创建），断言**投递出去的正文以 `[角色] ` 开头**。
+- **四个分支，顺序固定**：`primary` → `worker(<role>)` → `derived` → `member`。`derived` 是专项 L1：正文写 `[角色] workspace=<slug> role=derived（专项 L1：本单的预处理/派单/验收归你，交付物与回执回父会话；未经 brief 允许不要再派单）。` —— 它既不是 worker（那不是它的注册角色），也不是 member（它会预处理/派单/验收自己这一单）；把它叫成 member 正是「兄弟 L1 把专项会话当执行会话使唤」的来源。
 - **为什么不是「记得加」**：这个保证曾经是一句记忆，而记忆是错的。现在它是「传输层只有一个调用者」这个结构性质 —— 新投递点想绕过它，不是忘记一行文案，而是必须改掉一个会让测试变红的调用。
 - 工作区解析不出来时仍返回空串（记 `role-line skipped … reason=…`），正文逐字不变：一行装饰文案不该有能力阻断投递。
 
@@ -457,7 +463,7 @@ batch 聚合通知（以及 batch alert）投给该 batch 的**第一个 request
 | `mesh_tasks`（工具） | `{session?, include?:'meta'\|'text', status?:'unacked'\|'all', limit?}`：列发给调用方会话（或显式 `session`）的任务；默认只列 `ackedAt` 为空且未 settled 的；`include:'text'` 带正文，正文文件缺失时该条 `textMissing:true` 不报错；输出 `count` / `unackedCount` 与列表同源 |
 | `mesh_tasks`（工具） | `{session?, include?:'meta'\|'text', status?:'unacked'\|'all', limit?}`：列发给调用方会话（或显式 `session`）的任务；默认 `unacked` = `ackedAt` 为空且未关闭——包含进行中的任务**和已 settled 但回执未签收的任务**（`receiptDigest`），每条带 `receiptStatus`/`settledAt`/`acked`；`include:'text'` 带正文，正文文件缺失时该条 `textMissing:true` 不报错；输出 `count` / `unackedCount` 与列表同源 |
 | `mesh_ack`（工具） | `{ids: string[], force?: boolean}`：批量签收（≤50），只写任务行 `ackedAt`/`ackBy`——**不产生回执、不注入、不等待**；返回 `{acked, skipped:[{id, reason}]}`（`not-found`/`not-mine`/`already-acked`/`settled`）。默认只能签收自己会话的任务，`force:true` 供协调代签（会让 worker 不再被提醒）。**签收 ≠ 完成**，任务仍需 `mesh_complete`；`dismissClaim:true` 是另一件事——**派单方**显式停掉该任务的 claim 看门狗（返回 `{dismissed, skipped}`，目标会话自 dismiss 会被拒 `dismiss-is-requester-side`） |
-| `mesh_sessions`（工具） | `{workspace?, live?, includeArchived?, limit?}`：列**本机**会话，与 `GET /mesh/sessions` 同一数据源（`listLocalSessions()`），**不走 hub、不返回远端 agent**；每行 `sessionId`/`title`/`cwd`/`workspace`/`workspaceSlug`/`live`/`turnOpen`/`archived`/`lastActivityAt`；`workspace` 收注册表 slug、绝对 cwd 或 `workspace` 字段里的存储目录名；默认不含归档、按最后活动倒序；`limit` 默认 50（夹取 1–200），`total` 是过滤后总数、`count` 是返回行数；**无匹配时返回 `note`**，明说「本机没有匹配的会话」——空数组只代表本次查询无结果，不代表本机没有别的会话。探针抛错时**报错而不返回空列表**（「查不到」不能变成「不存在」） |
+| `mesh_sessions`（工具） | `{workspace?, live?, includeArchived?, limit?}`：列**本机**会话，与 `GET /mesh/sessions` 同一数据源（`listLocalSessions()`），**不走 hub、不返回远端 agent**；每行 `sessionId`/`title`/`cwd`/`workspace`/`workspaceSlug`/`role`/`live`/`turnOpen`/`archived`/`lastActivityAt`；`role` 是层（`primary` / `worker:<role>` / `derived` / `member`，与身份端点/角色行同一个解析器；解析不出按 `member` 显示并记日志，不让一列展示值拖垮列表）；`workspace` 收注册表 slug、绝对 cwd 或 `workspace` 字段里的存储目录名；默认不含归档、按最后活动倒序；`limit` 默认 50（夹取 1–200），`total` 是过滤后总数、`count` 是返回行数；**无匹配时返回 `note`**，明说「本机没有匹配的会话」——空数组只代表本次查询无结果，不代表本机没有别的会话。探针抛错时**报错而不返回空列表**（「查不到」不能变成「不存在」） |
 | `GET /mesh/workspaces` | 本机工作区注册表（只读）：`{machine, count, workspaces}`；每条带 `cwdExists`（`true`/`false`；UNC 或无法判定时为 `null`，并附 `cwdExistsReason`，见 T-mws1zens）与 `lock` |
 | `POST /mesh/workspaces/prune` | 体 `{apply?, force?}`（loopback）：清掉 `cwd` 已不存在的僵尸工作区。**默认 dry-run**，返回 `{dryRun:true, stale:[{slug,cwd,reason,workerCount,workers,coordinatorCount,coordinators}], skipped:[…], removed:[]}`；`{apply:true}` 才写，写前备份 `workspaces.json.bak-prune-<yyyyMMdd-HHmmss>`。保守判据：UNC 路径 `skipped: unc`、`ephemeral` 条目跳过、有 workers/coordinators 成员的默认不删（`skipped: has-members`，要 `force:true`）；只删注册表条目，`ws/<slug>/` 下的任务与回执**不删**。 |
 | `GET /mesh/threads` | 线程列表：`{ thread, targetSessionId, targetTitle, count, lastTaskId, updatedAt, taskIds[] }`（`taskIds` 从任务库派生，按 createdAt 升序） |
@@ -976,5 +982,3 @@ MIT
 3. 插件的 `cordis.patch.yml` 是**明文落盘**（还有各种 `.bak`），写进去就长期存在，也容易随备份、截图或排障日志外流。
 
 管理动作一律在控制台完成，它自己有登录会话与 CSRF 校验；插件这边只保留只读跳转。
-
-
