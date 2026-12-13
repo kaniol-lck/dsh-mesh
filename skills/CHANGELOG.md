@@ -11,6 +11,7 @@
 - `scripts/check-skill-triggers.mjs`：技能触发键门禁——每个 `skills/*/SKILL.md` 的 frontmatter 必须声明 `triggers`（流式 `[a, b]` 或块式 `- a` 都读，不引入 YAML 依赖），**每个词都要出现在 `description` 里**（大小写不敏感，中文按子串匹配），`name` 还要等于目录名；另支持 `--json` / `--root`，与 `check-changelog` 同一套退出码。**为什么需要（根因）**：技能**只有 description 命中时才会被加载**，而 description 是「能力概述」写法、从不随正文新增章节更新——`worklog` 的 §9/§10/§13 写着 `rotate-session` / `check-team` / `tool-doctor`，description 里却只有「台账 / 路线图 / 缺陷统计」，于是被告知「轮换」的会话根本不知道轮换脚本存在；`mesh` §19 的轮换看门狗同样没有对应词。补那几处描述只是止血，**治本 = 触发键变成显式声明 + 机械校验**：以后新增章节不回填触发键就判红，不用等下一次「能力在、触发词不在」。已挂进 CI 的 `plugin check` 同一条 job，并在 `skills/README.md` 与 `CONTRIBUTING.md` 登记命令。
 - 四个技能（`mesh` / `handoff` / `worklog` / `spawn`）的 frontmatter 增加 `triggers`（各 6–8 个），description 按「何时用 + 能做什么」改写并把全部触发词写进去：`worklog` 补「轮换 / rotate-session / 交接 / tool-doctor / check-team / 缺陷回流 / 待办 / 路线图」，`mesh` 补「收件箱 / 黑板 / 发消息 / 多会话分工 / 角色投影 / 轮换看门狗」。
 - `test/skill-triggers.test.mjs`（9 例）：本仓四个技能全过；触发词不在 description 时退 1 且消息含该词；缺 `triggers` / 空数组 / `name` 与目录不一致分别判红；块式列表与大小写不敏感可用；`--json` 结构可解析；`skills/` 不存在时退 2 而不是假通过。
+- `mesh` 技能 §17 补「默认层级是 L1」：工作区新建会话除非被显式分配（进 `workers[]` / brief 明写 / `coordinators[]` approved）一律按 L1 工作；按单派生的专项会话 = **专项 L1**（身份行与 `mesh_sessions` 标 `derived`），不是 L3；`worker` 一词只指注册表 `workers[]`。**为什么**：机制此前只认 primary / 注册 worker / member，`.wt/*` 专项会话永远落 `member`，兄弟 L1 据此把它当执行者叫成 worker。
 
 ### Fixed
 
