@@ -48,6 +48,7 @@ const RULES = [
   { id: 'required-property-missing', re: /missing required property "/, need: ['missing required property "X"'] },
   { id: 'write-parent-path', re: /parent path segment is not a directory/, need: ['parent path segment is not a directory'] },
   { id: 'file-changed', re: /file changed since it was read/, need: ['file changed since it was read'] },
+  { id: 'apply-patch-rejected', re: /Patch rejected before any change/, need: ['Patch rejected before any change'] },
   { id: 'read-not-found', re: /cannot read .*not found|: binary file/, need: ['cannot read'] },
   { id: 'unknown-tool-ps', re: /unknown tool "ps"/, need: ['unknown tool "ps"'] },
   { id: 'unknown-tool-mesh-send', re: /unknown tool "mesh_send"/, need: ['unknown tool "mesh_send"'] },

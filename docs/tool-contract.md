@@ -2,7 +2,7 @@
 # 工具契约（高频失败的对策）
 
 > 技能讲**流程**，本页讲**契约**：每次写文件、跑命令、调工具都要守的硬规则。
-> 维护：2026-12-07 · 复查周期 120 天 · 由 `node scripts/check-tool-contract.mjs` 检查（章节、时效、失败台账覆盖）。
+> 维护：2026-12-14 · 复查周期 120 天 · 由 `node scripts/check-tool-contract.mjs` 检查（章节、时效、失败台账覆盖）。
 > 判据：失败台账的 top 签名必须在本页 §4 有对应行；出现新的高频失败 → 先补本页，再改习惯。
 
 ## 1. 写文件（edit / write）
@@ -46,6 +46,7 @@
 | `invalid arguments: missing required property "X"` | 必填参数别省：`write` 要 `content`（+`file_path`），`pwsh` 要 `description`；连续调用时每个调用都要重写，别沿用上一个的参数 |
 | `cannot resolve ... parent path segment is not a directory` | 检查父目录；别写到文件路径下 |
 | `file changed since it was read` | 重新 `read` 再改 |
+| `apply_patch: Patch rejected before any change` | 整包校验没过 = 一处都没改：先 `read` 报错点名那段原文，逐字重写 hunk（保留行首空格与 `+`/`-`）；多处改动拆小包逐个过 |
 | `cannot read ... not found` / `binary file` | 先确认路径（`glob`/`ls`）；二进制别用文本工具 |
 | `unknown tool "ps"` / `unknown tool "mesh_send"` 等短名 | 用宿主实际暴露的名：命令 `pwsh`，mesh 工具带 `mcp__mesh__` 前缀；别凭记忆自造工具名 |
 | `refusing to send a message to yourself` | `to` 必须是另一个 agent；自测用临时 agent |
