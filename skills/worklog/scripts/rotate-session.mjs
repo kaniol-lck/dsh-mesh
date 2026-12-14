@@ -43,7 +43,7 @@
  * 失败处置：第 3 步之后任何一步失败 → 归档刚建的新会话、注册表保持原样，老会话继续用。
  */
 import { readFileSync, writeFileSync, existsSync, copyFileSync, readdirSync } from 'node:fs'
-import { join, dirname } from 'node:path'
+import { join, dirname, relative, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { homedir } from 'node:os'
 import { execFileSync } from 'node:child_process'
@@ -859,6 +859,9 @@ if (!has('--selftest')) await (async () => {
   const today = new Date().toLocaleDateString('sv-SE')
   const handoffName = mode === 'worker' ? `${roleArg}-${today}.md` : `${slug}-${today}.md`
   const handoff = join(WORKLOG_DIR, 'handoff', handoffName)
+  // 投给新会话的正文里要一个能直接读的路径（同 rotation-feedback 的 relPath 教训：写绝对路径
+  // 既长又暴露本机拓扑，写 basename 又找不到）。它和尾巴文件是两件东西，路径必须分开给。
+  const handoffRelPath = relative(resolve(WORKLOG_DIR, '..'), handoff).replaceAll('\\', '/')
   const handoffProblems = () => {
     const out = []
     const text = readFileSync(handoff, 'utf8')
@@ -1079,7 +1082,7 @@ if (!has('--selftest')) await (async () => {
     // 老会话尾巴（未结任务/未签收回执/进行中待办）必须交到新会话，否则成孤儿
     // （实测：L1 评估的回执投给旧协调，旧协调归档后 3 条建议无人接）。
     if (oldSession && created) {
-      const feedback = buildRotationFeedback({ worklogDir: WORKLOG_DIR, meshHome: MESH_HOME, slug, oldSession, created, mode, roleArg, today })
+      const feedback = buildRotationFeedback({ worklogDir: WORKLOG_DIR, meshHome: MESH_HOME, slug, oldSession, created, mode, roleArg, today, handoffRelPath: existsSync(handoff) ? handoffRelPath : null })
       console.log(`7) 轮换反馈：${feedback.total} 项 -> ${feedback.relPath}`)
       if (mode !== 'worker') {
         // 新协调是 bootstrap claim 的 10 分钟租约，先续一次（周期续租是另一个缺口，见 todo）。
@@ -1095,6 +1098,7 @@ if (!has('--selftest')) await (async () => {
         mode,
         roleArg,
         oldSession,
+        handoffRelPath: existsSync(handoff) ? handoffRelPath : null,
         feedbackRelPath: feedback.relPath,
         feedbackTotal: feedback.total,
         selfArchiveDeferred,
@@ -1130,7 +1134,7 @@ if (!has('--selftest')) await (async () => {
       if (!delivered) {
         // 交接件没送到 = 轮换没完成：新会话不知道要接手什么，不能只记 note 就说成功。
         handoffUndelivered = true
-        notes.push(`新会话需手工读 ${feedback.relPath}`)
+        notes.push(`新会话需手工读交接件 ${handoffRelPath} 与老会话尾巴 ${feedback.relPath}`)
       }
     }
 

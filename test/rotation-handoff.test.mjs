@@ -9,7 +9,7 @@
  */
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { mkdtempSync, mkdirSync, rmSync, writeFileSync } from 'node:fs'
+import { mkdtempSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { buildRotationHandoffText, isSelfRotation } from '../skills/worklog/scripts/lib/rotation-handoff.mjs'
@@ -25,18 +25,65 @@ test('isSelfRotation: only when both ids are present and equal', () => {
   assert.equal(isSelfRotation('  session-a  ', 'session-a'), true)
 })
 
-test('handoff text: names the new role and where the handoff lives', () => {
+test('handoff text: 交接件与老会话尾巴是两个文件、各带路径', () => {
+  // 2026-12-14 事故：正文把 rotation-feedback 叫成「交接件」，真交接件（六节正文）从未出现，
+  // 新协调读到 0 项的尾巴就宣布「交接件为空」，§二第一条（网易云三件）被漏读。
+  const handoffRel = '.worklog/handoff/xiajiang-2026-12-14.md'
+  const feedbackRel = '.worklog/handoff/rotation-feedback-2026-12-14.md'
   const text = buildRotationHandoffText({
     slug: 'xiajiang',
     oldSession: 'session-a2208ccb',
-    feedbackRelPath: '.worklog/handoff/rotation-feedback-2026-11-30.md',
-    feedbackTotal: 3,
+    handoffRelPath: handoffRel,
+    feedbackRelPath: feedbackRel,
+    feedbackTotal: 0,
   })
   assert.match(text, /你是 xiajiang 的新协调/)
-  assert.match(text, /rotation-feedback-2026-11-30\.md（3 项）/)
   assert.match(text, /已 release/)
+  // ①「交接件」这一条只指向真交接件，尾巴 0 项不影响它
+  const handoffLine = text.split('\n').find((line) => line.includes('交接件（必读）'))
+  assert.ok(handoffLine, '正文必须有一条「交接件（必读）」')
+  assert.ok(handoffLine.includes(handoffRel), `交接件行没有真交接件路径: ${handoffLine}`)
+  assert.ok(!handoffLine.includes(feedbackRel), `交接件行错指尾巴文件: ${handoffLine}`)
+  // ② 尾巴单独一条、带路径、明说自己不是交接件
+  const feedbackLine = text.split('\n').find((line) => line.includes('老会话尾巴'))
+  assert.ok(feedbackLine, '正文必须有一条「老会话尾巴」')
+  assert.ok(feedbackLine.includes(feedbackRel), `尾巴行没有尾巴路径: ${feedbackLine}`)
+  assert.match(feedbackLine, /（0 项/)
+  assert.match(feedbackLine, /不是交接件/)
+  assert.match(text, /不代表交接件为空/)
   // 不需要移交归档时，不能出现归档命令（否则新会话会重复归档）。
   assert.doesNotMatch(text, /sessions\/archive/)
+})
+
+test('handoff text: 交接件缺失时明说异常，不把尾巴说成交接件', () => {
+  const text = buildRotationHandoffText({
+    slug: 'home-intelligence',
+    oldSession: 'session-x',
+    feedbackRelPath: '.worklog/handoff/rotation-feedback-2026-12-14.md',
+    feedbackTotal: 0,
+  })
+  assert.match(text, /交接件缺失（这是异常，不要开始干活，先报告）/)
+  assert.match(text, /没有定位到/)
+  assert.match(text, /这只是尾巴清单/)
+  // 缺交接件时不能有任何一行仍说「交接件（必读）」，更不能把尾巴当成交接件
+  assert.doesNotMatch(text, /交接件（必读）/)
+})
+
+test('handoff text: 顺序＝交接件 → 尾巴 → 归档命令', () => {
+  const text = buildRotationHandoffText({
+    slug: 'dsh-mesh',
+    oldSession: 'session-b153346b',
+    handoffRelPath: '.worklog/handoff/dsh-mesh-2026-12-14.md',
+    feedbackRelPath: '.worklog/handoff/rotation-feedback-2026-12-14.md',
+    feedbackTotal: 2,
+    selfArchiveDeferred: true,
+    base: 'http://127.0.0.1:8795',
+  })
+  const handoffAt = text.indexOf('交接件（必读）')
+  const feedbackAt = text.indexOf('老会话尾巴')
+  const archiveAt = text.indexOf('归档老会话')
+  assert.ok(handoffAt >= 0 && archiveAt >= 0, '三条都必须存在')
+  assert.ok(handoffAt < feedbackAt && feedbackAt < archiveAt, `顺序错: 交接件@${handoffAt} 尾巴@${feedbackAt} 归档@${archiveAt}`)
 })
 
 test('handoff text: worker mode names the role', () => {
@@ -45,7 +92,8 @@ test('handoff text: worker mode names the role', () => {
     mode: 'worker',
     roleArg: 'docs',
     oldSession: 'session-x',
-    feedbackRelPath: '.worklog/handoff/rotation-feedback-2026-11-30.md',
+    handoffRelPath: '.worklog/handoff/docs-2026-12-14.md',
+    feedbackRelPath: '.worklog/handoff/rotation-feedback-2026-12-14.md',
   })
   assert.match(text, /新 worker docs/)
 })
@@ -54,6 +102,7 @@ test('handoff text: carries the archive command when self-archiving is impossibl
   const text = buildRotationHandoffText({
     slug: 'xiajiang',
     oldSession: 'session-a2208ccb',
+    handoffRelPath: '.worklog/handoff/xiajiang-2026-11-30.md',
     feedbackRelPath: '.worklog/handoff/rotation-feedback-2026-11-30.md',
     selfArchiveDeferred: true,
     base: 'http://127.0.0.1:8795',
@@ -70,6 +119,7 @@ test('handoff text: an old turn that is still open gets a way out (cancel, then 
   const text = buildRotationHandoffText({
     slug: 'dsh-mesh',
     oldSession: 'session-b153346b',
+    handoffRelPath: '.worklog/handoff/dsh-mesh-2026-12-05.md',
     feedbackRelPath: '.worklog/handoff/rotation-feedback-2026-12-05.md',
     selfArchiveDeferred: true,
     base: 'http://127.0.0.1:8795',
@@ -95,10 +145,15 @@ test('rotation feedback: returns a repo-relative path, never undefined', () => {
       created: 'session-new',
       mode: 'coordinator',
       today: '2026-12-05',
+      handoffRelPath: '.worklog/handoff/dsh-mesh-2026-12-05.md',
     })
     assert.equal(feedback.relPath, '.worklog/handoff/rotation-feedback-2026-12-05.md')
     assert.equal(feedback.openTodos, 1)
     assert.notEqual(feedback.relPath, undefined)
+    // 尾巴文件首行自曝身份：只打开这个文件的新会话，不能把「0 项」当成「交接为空」。
+    const firstLine = readFileSync(feedback.path, 'utf8').split(/\r?\n/)[0]
+    assert.match(firstLine, /不是交接件/)
+    assert.ok(firstLine.includes('.worklog/handoff/dsh-mesh-2026-12-05.md'), `首行没指向交接件: ${firstLine}`)
   } finally {
     rmSync(root, { recursive: true, force: true })
   }

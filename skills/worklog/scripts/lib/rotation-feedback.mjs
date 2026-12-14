@@ -31,6 +31,7 @@ export function buildRotationFeedback({
   mode,
   roleArg,
   today,
+  handoffRelPath = null,
   outDir = join(worklogDir, 'handoff'),
 }) {
   if (!oldSession) throw new Error('oldSession is required')
@@ -55,7 +56,11 @@ export function buildRotationFeedback({
     }
   }
   const total = openTasks.length + unacked.length + openTodos.length
+  // 文件自曝身份：只打开这个文件的新会话，不能把「0 项尾巴」读成「交接为空」（2026-12-14 事故）。
+  const handoffHint = handoffRelPath ?? `.worklog/handoff/${mode === 'worker' ? roleArg : slug}-${today}.md`
   const out = [
+    `> 本文件只列老会话尾巴（未结任务 / 未签收回执 / 进行中待办），**不是交接件**；交接件见 ${handoffHint}。`,
+    '',
     `# 轮换反馈 · ${today}`,
     '',
     `> 旧会话 \`${oldSession}\` → 新会话 \`${created}\`（workspace \`${slug}\`）。`,
